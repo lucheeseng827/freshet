@@ -1,0 +1,16 @@
+{
+  "edit": "stg_orders renames its computed column amount to amount_usd and revenue reads the new name, keeping its own output",
+  "must": {
+    "stg_orders": "a column is named amount_usd, not amount"
+  },
+  "over": {
+    "engine": {
+      "order_status": "amount is gone, and its old name is nowhere in the query now, so the proof cannot read it back as renamed: every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "its SQL names amount_usd now; with no rename read, a fingerprint cannot tell that from a change to what it computes"
+    },
+    "funnel": {
+      "order_status": "amount is gone, and its old name is nowhere in the query now, so the proof cannot read it back as renamed: every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "its SQL names amount_usd now; with no rename read, a fingerprint cannot tell that from a change to what it computes"
+    }
+  }
+}

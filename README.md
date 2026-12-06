@@ -10,10 +10,10 @@ and prices the plan. It never runs a query: your orchestrator does that.
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/lucheeseng827/freshet?sort=semver)](https://github.com/lucheeseng827/freshet/releases)
 
-**Status: released.** The current release is **0.3.0**, a tagged source release with
-its notes on the [release page](https://github.com/lucheeseng827/freshet/releases) and in
-[`CHANGELOG.md`](CHANGELOG.md). Nothing is published to crates.io, PyPI or Docker Hub
-yet: build from the tagged source ([Install](#install)).
+**Status: released.** The current release is **0.3.1**, with its notes on the
+[release page](https://github.com/lucheeseng827/freshet/releases) and in
+[`CHANGELOG.md`](CHANGELOG.md). It is the first published to crates.io, PyPI and Docker Hub
+([Install](#install)); 0.3.0 and earlier build from their tagged source.
 
 Get started at **[freshet.mancube.net/docs](https://freshet.mancube.net/docs/)**.
 
@@ -30,19 +30,35 @@ Get started at **[freshet.mancube.net/docs](https://freshet.mancube.net/docs/)**
 
 ## Install
 
-Freshet is released as source. From a checkout of a release tag:
+Each release from 0.3.1 on is published by this repository's release workflow, built from
+the tagged source:
+
+```sh
+cargo install --locked freshet-cli                          # the `freshet` binary
+cargo install --locked freshet-serve --features http,watch  # the daemon
+cargo install --locked freshet-state-server                 # hosted state you run yourself
+docker run --rm -v "$PWD:/work" mancube/freshet plan --project models --state state.json
+pip install freshet-planner   # the planner in-process from Python: prebuilt wheels, no Rust needed
+pip install freshet-sdk freshet-plan freshet-airflow freshet-dagster freshet-translate
+```
+
+The image, `mancube/freshet` for linux/amd64 and linux/arm64, holds `freshet`,
+`freshet-serve` and `freshet-state-server` with its console. It is signed, with build
+provenance: [SECURITY.md](SECURITY.md#verifying-a-release) gives the check. The libraries
+are on crates.io too: `freshet-core`, `-sql`, `-state` and `-api` (the planner core),
+and `freshet-incremental`, `-fingerprint`, `-render`, `-embed` and `-dbt`.
+
+0.3.0 and earlier build from a checkout of their release tag:
 
 ```sh
 git clone --branch v0.3.0 https://github.com/lucheeseng827/freshet && cd freshet
 cargo install --locked --path crates/freshet-cli    # the `freshet` binary
-cargo install --locked --path crates/freshet-serve  # the daemon
+cargo install --locked --path crates/freshet-serve --features http,watch   # the daemon
 docker build -t freshet .                           # the CLI, daemon and state server on scratch
 pip install ./crates/freshet-py                     # Python bindings, freshet-planner (needs a Rust toolchain)
 pip install ./sdks/python ./integrations/plan ./integrations/airflow   # daemon client, plan reader, Airflow adapter
 pip install ./integrations/dagster ./integrations/translate            # Dagster adapter, SQL translation for a move
 ```
-
-No prebuilt binaries, images or packages are published yet.
 
 ## Try it
 

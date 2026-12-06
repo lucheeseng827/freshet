@@ -22,6 +22,24 @@ Until 1.0, the latest published `0.x` minor is supported.
 | latest `0.x` | ✅ |
 | older | ❌ |
 
+## Verifying a release
+
+The release workflow (`.github/workflows/release.yml`) builds every published artifact
+from the tagged source on GitHub's runners. The image is signed keylessly with
+[Sigstore](https://www.sigstore.dev/), by that workflow's identity at the release
+tag, and its build provenance is stored in this repository's attestations. For release
+`v0.4.0`:
+
+```sh
+cosign verify docker.io/mancube/freshet:0.4.0 \
+  --certificate-identity https://github.com/lucheeseng827/freshet/.github/workflows/release.yml@refs/tags/v0.4.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://docker.io/mancube/freshet:0.4.0 --repo lucheeseng827/freshet
+```
+
+The Python packages are uploaded to PyPI by trusted publishing from the same
+workflow, which PyPI records on each file.
+
 ## Security model — read before you deploy
 
 Freshet parses SQL and never executes it: no surface opens a warehouse connection.

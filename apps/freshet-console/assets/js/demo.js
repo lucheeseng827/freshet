@@ -62,11 +62,11 @@ function history(r, models, count, spanDays, now) {
     } else if (r() < 0.3) {
       const m = pick(r, models.filter((x) => INCREMENTAL.has(x)));
       if (m) snap.watermarks[m] = ledger(r, now);
-      context = { client: "freshet/0.1.0", command: "restate --commit", model: m, partitions: 1 + Math.floor(r() * 4) };
+      context = { client: "freshet/0.3.0", command: "restate --commit", model: m, partitions: 1 + Math.floor(r() * 4) };
     } else {
       const n = 1 + Math.floor(r() * 5);
       for (let i = 0; i < n; i++) snap.fingerprints[pick(r, models)] = u64(r);
-      context = { client: "freshet/0.1.0", command: "plan --commit", models_rebuilt: n + Math.floor(r() * 3) };
+      context = { client: "freshet/0.3.0", command: "plan --commit", models_rebuilt: n + Math.floor(r() * 3) };
     }
     if (v === Math.floor(count * 0.6) && snap.fingerprints.rpt_ops_weekly != null) {
       delete snap.fingerprints.rpt_ops_weekly;

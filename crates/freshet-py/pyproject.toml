@@ -13,13 +13,19 @@ build-backend = "maturin"
 [project]
 name = "freshet-planner"
 description = "The Freshet backfill planner as a Python module: the minimal, column-pruned set of models (and partitions) a change must rebuild."
+readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "Apache-2.0" }
+keywords = ["sql", "lineage", "backfill", "dbt", "incremental"]
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
 dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://freshet.mancube.net"
+Repository = "https://github.com/lucheeseng827/freshet"
 
 [tool.maturin]
 features = ["extension-module"]

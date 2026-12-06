@@ -476,6 +476,22 @@ impl RowScanner<'_> {
     }
 }
 
+/// The alias a FROM item is given, of whatever kind the item is.
+pub(crate) fn alias_of(factor: &TableFactor) -> Option<&TableAlias> {
+    match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. } => alias.as_ref(),
+    }
+}
+
 /// The SELECTs whose projections make up a set operation's output, in order.
 fn collect_branch_selects<'a>(body: &'a SetExpr, out: &mut Vec<&'a Select>) {
     match body {
@@ -533,6 +549,12 @@ pub struct Item {
     /// Every name its expression mentions, qualifiers included, once per mention and in
     /// ASCII lower case, as [`Shape::mentions`] counts them.
     pub mentions: Vec<String>,
+    /// The input column it passes on, as written, when its expression is only a
+    /// reference to one (`amount`, `o.amount`), whatever it is named.
+    pub passes: Option<String>,
+    /// How many items follow it in its SELECT, a `*` and items the skeleton keeps
+    /// included: the columns whose positions it decides.
+    pub after: usize,
 }
 
 /// A query's projection, laid out for comparing two versions of it.
@@ -557,6 +579,9 @@ pub struct Shape {
     /// A whole row is read somewhere other than a value-producing item: in a filter, a
     /// join, or a subquery inside an expression's own SELECT list.
     pub whole_rows_elsewhere: bool,
+    /// How many value-producing SELECTs the query has: one when it has no CTE and no
+    /// derived table, so that its items are its output.
+    pub selects: usize,
 }
 
 /// Lay out `query`'s projection, or `None` for a query the column diff does not reason
@@ -596,6 +621,7 @@ pub fn shape(query: &Query) -> Option<Shape> {
         star: masker.star,
         mentions: reads.mentions,
         whole_rows_elsewhere: reads.whole_rows > masker.whole_rows,
+        selects: masker.selects,
     })
 }
 
@@ -820,7 +846,14 @@ impl Masker<'_> {
                 continue;
             }
             let occurrence = seen.entry(name.clone()).or_default();
-            self.items.push(Item { select: index, occurrence: *occurrence, name, expr: expr.to_string(), mentions });
+            let passes = match expr {
+                Expr::Identifier(id) => Some(id.value.clone()),
+                Expr::CompoundIdentifier(ids) => ids.last().map(|i| i.value.clone()),
+                _ => None,
+            };
+            let expr = expr.to_string();
+            let after = select.projection.len() - idx - 1;
+            self.items.push(Item { select: index, occurrence: *occurrence, name, expr, mentions, passes, after });
             *occurrence += 1;
             *keep.last_mut().expect("pushed above") = false;
         }

@@ -75,13 +75,32 @@ removed one renamed (the same SQL, columns, materialization and inputs, and no c
 macro) is changed `renamed from` it with no changed column, and a model that reads it
 under its new name and is otherwise unchanged is not changed at all, unless it is a
 view, a materialized view or a materialization Freshet does not know: the warehouse may
-have made it from SQL that names the old relation.
+have made it from SQL that names the old relation. A column renamed with its expression
+unchanged (its old name read back from the columns the model had) changes no column, and
+a model that only switched to its new name is not changed, under the same exceptions,
+when every model that reads it joins nothing NATURALly and names neither name or only
+switched.
+
+A model renamed and edited at once has a fingerprint no removed model has, but what
+reads it can show which model it was. A model that reads it, with the new model read
+under a removed one's name, fingerprints as it did: it read the removed model where it
+now reads the new one. The new model is `renamed from` that model, and edited, when:
+
+* what reads it shows that one removed model, and no other new model is shown for it;
+* the two are built alike (the same materialization), from the same inputs, with no
+  changed macro.
+
+Its edit is then read against the removed model's columns, and its readers follow it
+under the same exceptions as a renamed model's.
 
 The planner core then marks every output column of a changed model as changed —
 unless the edit only changes, adds or reorders projection items (or a `select *` gained
 a column), in which case the **column diff** narrows it to the columns the edit reaches,
-matched by name and followed by name through every CTE; a reorder reaches none. Any
-structural edit, a removed or renamed column, a new column named as something the
+matched by name and followed by name through every CTE; a reorder, or a new column
+ahead of others, reaches none, but a model that reads the moved columns by position (a
+column list, a `*`, a whole row) changes whole. Any
+structural edit, a removed column (or a renamed one not followed as above), a new
+column named as something the
 query already reads, or a changed column that later feeds a filter, join or grouping,
 means every column. `freshet plan`, `freshet-serve` and the bindings narrow a redefined
 model with the same proof (`freshet_fingerprint::columns`), against the shape their

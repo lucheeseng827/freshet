@@ -1074,8 +1074,9 @@ pub struct CodeChangePlan {
     /// fingerprints, and the ledger settled for everything the plan rebuilt.
     pub next_state: StateSnapshot,
     /// Models renamed since `prior`, each built under its new name with no column
-    /// changed, and the models that follow them: those are not in `redefined`, since
-    /// only the name they read moved ([`freshet_fingerprint::follow_renames`]).
+    /// changed (or, renamed and edited, with the columns its edit reaches), and the
+    /// models that follow them: those are not in `redefined`, since only the name they
+    /// read moved ([`freshet_fingerprint::follow_renames`]).
     pub renames: Renames,
 }
 
@@ -1122,8 +1123,11 @@ pub fn narrow_with(
 
 /// [`narrow_with`], once [`freshet_fingerprint::follow_renames`] has found `renames`
 /// and taken the models that follow them out of `redefined`. A renamed model is its old
-/// self under a new name: it is built, but reaches no column of what reads it. A model
-/// that follows one gets a new shape, since the one it had names the old model.
+/// self under a new name: it is built, but reaches no column of what reads it. So is a
+/// renamed column, of a model whose readers follow it. A model renamed and edited at
+/// once is built, and reaches the columns its edit does, proven against the shape it was
+/// built with under its old name. A model that follows any of these gets a new shape,
+/// since the one it had names the old one.
 pub fn narrow_renamed(
     project: &Project,
     prior: &StateSnapshot,
@@ -1133,6 +1137,8 @@ pub fn narrow_renamed(
     mut shape_of: impl FnMut(&str, &Model) -> Option<String>,
 ) -> Narrowed {
     let mut out = Narrowed::default();
+    // Models that read a redefined one by position, whose columns moved.
+    let mut by_position: BTreeSet<String> = BTreeSet::new();
     for name in project.names() {
         let model = project.get(name).expect("names() yields known models");
         let edited = redefined.contains(name);
@@ -1148,14 +1154,26 @@ pub fn narrow_renamed(
             }
         }
         if edited {
-            let reached = if renames.renamed.contains_key(name) {
-                Some(BTreeSet::new())
+            use freshet_fingerprint::columns::{reach, read_by_position, Reach};
+            // A renamed column is proven only where what reads it follows it.
+            let proven = if renames.renamed.contains_key(name) {
+                Some(Reach::default())
             } else {
-                use freshet_fingerprint::columns::changed_columns;
-                prior.shapes.get(name).and_then(|then| changed_columns(then, &model.sql, model, folding).ok())
+                // A model renamed and edited is read against the shape it had then.
+                let then = prior.shapes.get(renames.was(name).unwrap_or(name));
+                then.and_then(|then| reach(then, &model.sql, model, folding, &[]).ok())
+                    .filter(|r| r.renamed.is_empty() || renames.columns.contains_key(name))
             };
-            out.columns.insert(name.clone(), reached.unwrap_or_else(|| model.output_columns()));
+            if proven.as_ref().is_some_and(|r| r.reordered) {
+                by_position.extend(read_by_position(project, name, folding));
+            }
+            out.columns.insert(name.clone(), proven.map_or_else(|| model.output_columns(), |r| r.columns));
         }
+    }
+    // Columns that moved change what a model reading them by position reads: all of it.
+    for name in by_position {
+        let columns = project.get(&name).expect("a reader is a model").output_columns();
+        out.columns.insert(name, columns);
     }
     out
 }
@@ -1179,7 +1197,9 @@ pub fn narrow_renamed(
 /// A model renamed since `prior` is built under its new name, and a model that reads it
 /// under that name and is otherwise as it was is not redefined
 /// ([`freshet_fingerprint::follow_renames`]), so a rename rebuilds the renamed model
-/// alone.
+/// alone. So does a renamed column, when every model that reads its model follows it.
+/// A model renamed and edited at once is read the same way when a model reading it shows
+/// which model it was, and rebuilds what its edit reaches.
 pub fn plan_code_change(
     project: &Project,
     prior: &StateSnapshot,
@@ -1727,9 +1747,9 @@ mod tests {
         let edited = plan(renamed("select a, b + 2 as b from raw", "table", Some(&next))).unwrap();
         assert_eq!(rebuilt(&edited), BTreeSet::from(["stg_lines", "reads_b"]));
 
-        // Renamed and edited at once is a new model, not a renamed one: all it is read for.
+        // Renamed and edited at once, read against the shape it had under its old name.
         let both = plan(renamed("select a, b + 2 as b from raw", "table", Some(&state))).unwrap();
-        assert_eq!(rebuilt(&both), BTreeSet::from(["stg_lines", "reads_a", "reads_b"]));
+        assert_eq!(rebuilt(&both), BTreeSet::from(["stg_lines", "reads_b"]));
     }
 
     /// The warehouse keeps a view's SQL, which reads the old name until the view is made
@@ -1766,6 +1786,94 @@ mod tests {
         assert_eq!(c.renames.followed, BTreeSet::from(["mart".to_string()]));
         assert_eq!(c.redefined, BTreeSet::from(["stg_lines".to_string()]));
         assert_eq!(c.plan.models, ["stg_lines"]);
+    }
+
+    /// `stg`, named `stg` and computing `b` as `b`, and what reads it; `a_view` is a view.
+    fn named(stg: &str, b: &str, prior: Option<&StateSnapshot>) -> PlanRequest {
+        let mut r: PlanRequest = serde_json::from_value(serde_json::json!({
+            "sources": { "raw": ["a", "b"] },
+            "models": [
+                {"name": stg, "sql": format!("select a, {b} as b from raw")},
+                {"name": "sums_a", "sql": format!("select sum(a) as total from {stg}")},
+                {"name": "reads_b", "sql": format!("select b from {stg}")},
+                {"name": "a_view", "sql": format!("select a as x from {stg}"), "materialization": "view"},
+            ],
+        }))
+        .unwrap();
+        r.prior_state = prior.cloned();
+        r
+    }
+
+    /// A model renamed and edited at once is shown by what reads it to be the removed
+    /// one: it is built, and reaches what its edit does, against the shape it had then.
+    /// What reads only columns the edit left alone is re-keyed, unless it is a view.
+    #[test]
+    fn a_model_renamed_and_edited_rebuilds_what_its_edit_reaches() {
+        let state = plan(named("stg", "b + 1", None)).unwrap().next_state.unwrap();
+        let resp = plan(named("stg_lines", "b + 2", Some(&state))).unwrap();
+        assert_eq!(rebuilt(&resp), BTreeSet::from(["stg_lines", "reads_b", "a_view"]));
+        let next = resp.next_state.unwrap();
+        let cold = plan(named("stg_lines", "b + 2", None)).unwrap().next_state.unwrap();
+        assert_eq!(next.fingerprints, cold.fingerprints, "re-keyed under the new names");
+        assert_eq!(next.shapes, cold.shapes, "each shape is of the version planned");
+        assert!(rebuilt(&plan(named("stg_lines", "b + 2", Some(&next))).unwrap()).is_empty());
+
+        // With no shape of the old model there is nothing to read the edit against.
+        let unshaped = StateSnapshot { shapes: BTreeMap::new(), ..state };
+        let resp = plan(named("stg_lines", "b + 2", Some(&unshaped))).unwrap();
+        assert_eq!(rebuilt(&resp), BTreeSet::from(["stg_lines", "sums_a", "reads_b", "a_view"]));
+    }
+
+    /// A column renamed in a model renamed and edited is not followed: what reads it was
+    /// recorded reading the removed model, so every column of the new one counts.
+    #[test]
+    fn a_column_renamed_in_a_model_renamed_and_edited_counts_every_column() {
+        let state = plan(named("stg", "b", None)).unwrap().next_state.unwrap();
+        let mut request = named("stg_lines", "b", Some(&state));
+        request.models[0].sql = "select a as a2, b as b from raw".into();
+        request.models[1].sql = "select sum(a2) as total from stg_lines".into();
+        request.models[3].sql = "select a2 as x from stg_lines".into();
+        let resp = plan(request).unwrap();
+        assert_eq!(rebuilt(&resp), BTreeSet::from(["stg_lines", "sums_a", "reads_b", "a_view"]));
+        // reads_b follows the pair, so it is rebuilt for what stg_lines changed: all of it.
+        let reads_b = &resp.models.iter().find(|m| m.name == "reads_b").unwrap().reason;
+        let downstream = match reads_b {
+            WireReason::Downstream { because_of, via_columns } => because_of == "stg_lines" && via_columns == &["b"],
+            WireReason::DirectlyChanged => false,
+        };
+        assert!(downstream, "{reads_b:?}");
+    }
+
+    /// `stg` passing `a` on as `a_as`, and its readers reading it so; `a_view` is a view.
+    fn with_column(a_as: &str, prior: Option<&StateSnapshot>) -> PlanRequest {
+        let stg = format!("select a as {a_as}, b + 1 as b from raw");
+        let mut r: PlanRequest = serde_json::from_value(serde_json::json!({
+            "sources": { "raw": ["a", "b"] },
+            "models": [
+                {"name": "stg", "sql": stg},
+                {"name": "sums_a", "sql": format!("select sum({a_as}) as total from stg")},
+                {"name": "reads_b", "sql": "select b from stg"},
+                {"name": "a_view", "sql": format!("select {a_as} as x from stg"), "materialization": "view"},
+            ],
+        }))
+        .unwrap();
+        r.prior_state = prior.cloned();
+        r
+    }
+
+    /// A column renamed and otherwise as it was reaches nothing: the model is built, what
+    /// reads neither name is not, and what only switched to the new name is re-keyed,
+    /// unless it is a view, which the warehouse made from SQL that names the old one.
+    #[test]
+    fn a_renamed_column_rebuilds_its_model_and_the_views_that_name_it() {
+        let state = plan(with_column("a", None)).unwrap().next_state.unwrap();
+        let resp = plan(with_column("a_renamed", Some(&state))).unwrap();
+        assert_eq!(rebuilt(&resp), BTreeSet::from(["stg", "a_view"]));
+        let next = resp.next_state.unwrap();
+        let cold = plan(with_column("a_renamed", None)).unwrap().next_state.unwrap();
+        assert_eq!(next.fingerprints, cold.fingerprints, "re-keyed under the new names");
+        assert_eq!(next.shapes, cold.shapes, "each shape is of the version planned");
+        assert!(rebuilt(&plan(with_column("a_renamed", Some(&next))).unwrap()).is_empty());
     }
 
     /// A restatement that died owes its partitions in the ledger of every model it was

@@ -21,7 +21,8 @@
 //!   name elsewhere, where the new column could capture a reference that meant
 //!   another one: then the proof gives up;
 //! - an item that is gone gives up, for the same reason the other way round: a
-//!   reference to its name would now find another column;
+//!   reference to its name would now find another column; unless it is *renamed*, see
+//!   below;
 //! - items in another order reach nothing by moving, since a SELECT's order is read by
 //!   position only where the proof gives up anyway (a column list renaming by
 //!   position, `GROUP BY 1`, a set operation, a whole row).
@@ -35,6 +36,20 @@
 //! anything whose row semantics the scan does not model. Following by name only
 //! over-approximates: an unrelated item that mentions a same-named column counts as
 //! reached.
+//!
+//! ## A renamed column
+//!
+//! A gone item whose expression one new item in the same SELECT has, under a name the
+//! digest's key for it reads back to, is that item renamed: its values are as they were,
+//! so it reaches nothing, and [`reach`] says it was renamed. The old name is read back
+//! from what the new item passes on (`amount_cents as amount` was `amount_cents`) or
+//! from names a caller knows the model's columns had. A rename is only read in a query
+//! with one value-producing SELECT and no `*`, whose items are its output: the new name
+//! must be an output column, the old one must not be, and the query may name the new one
+//! nowhere else, nor the old one, unless the item is that input column, unqualified (a
+//! reference to it elsewhere then reads the column, as it did; `p.a` may be a struct
+//! field, and a reference to `a` could find the output column). Whether what reads the model can
+//! follow the rename is for the caller to say: [`changed_columns`] gives up on one.
 //!
 //! ## The digest
 //!
@@ -52,7 +67,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
-use freshet_core::Model;
+use freshet_core::{Model, Project};
 use freshet_sql::Folding;
 use sqlparser::ast::Query;
 
@@ -134,7 +149,8 @@ impl SqlShape {
 /// `folding` reads them) that an edit since the version `before` digests can reach, or
 /// why that cannot be proven. Empty when the edit only moved columns: the model itself
 /// still rebuilds, since its columns' order is part of its relation, but no column's
-/// values changed.
+/// values changed. A model that reads it by position reads other columns all the same:
+/// [`reach`] says when columns moved, and [`read_by_position`] whether anything cares.
 ///
 /// A digest made with no folding and an edit read with one compare soundly: folding
 /// spells a name the way an unfolded query could, so equal spellings mean equal names
@@ -146,6 +162,66 @@ pub fn changed_columns(
     model: &Model,
     folding: Folding,
 ) -> Result<BTreeSet<String>, &'static str> {
+    let reach = reach(before, sql, model, folding, &[])?;
+    if !reach.renamed.is_empty() {
+        return Err(REMOVED);
+    }
+    Ok(reach.columns)
+}
+
+/// What an edit reaches: see [`reach`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// The output columns whose values the edit can change.
+    pub columns: BTreeSet<String>,
+    /// Output columns the edit only renamed: each one's name now, and the name it had.
+    /// Their values are as they were, so they are not in `columns`, but whatever named
+    /// one by its old name no longer reads it.
+    pub renamed: BTreeMap<String, String>,
+    /// Columns kept (or renamed) are at other positions: in another order, or after a
+    /// new column. Their values are as they were, so they are not in `columns`, but a
+    /// model that reads this one by position ([`read_by_position`]) now reads other
+    /// columns where it read them.
+    pub reordered: bool,
+}
+
+/// The models that read `model` in `project` and could read its columns by position,
+/// so that moving them changes what they read: each gives a relation a column list
+/// (`from stg as s(x, y)`), selects a `*`, reads a whole row (a `*` in a subquery that
+/// is compared or returns a value, `(a, b) in (select * from stg)`, is one; what
+/// `EXISTS` asks of is not), or has a query the scan does not read (a set operation, or
+/// SQL that does not parse). Names are read as `folding` reads them.
+pub fn read_by_position(project: &Project, model: &str, folding: Folding) -> BTreeSet<String> {
+    use sqlparser::ast::{TableFactor, Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    struct ColumnLists(bool);
+    impl Visitor for ColumnLists {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            self.0 |= sqlscan::alias_of(factor).is_some_and(|a| !a.columns.is_empty());
+            ControlFlow::Continue(())
+        }
+    }
+
+    let by_position = |name: &String| {
+        let Some(query) = project.get(name).and_then(|m| sqlscan::parse_folded(&m.sql, folding)) else { return true };
+        let Some(shape) = sqlscan::shape(&query) else { return true };
+        let mut lists = ColumnLists(false);
+        let _ = query.visit(&mut lists);
+        lists.0
+            || shape.star
+            || shape.whole_rows_elsewhere
+            || shape.flows.iter().any(|(_, names)| names.contains(WHOLE_ROW))
+    };
+    project.downstream_of(model).filter(|name| by_position(name)).cloned().collect()
+}
+
+/// [`changed_columns`], reading a renamed column as one (see the module docs) rather
+/// than giving up on it. `names` are names the model's output columns may have had,
+/// besides what its items pass on: the columns of its last version, when the caller
+/// knows them.
+pub fn reach(before: &str, sql: &str, model: &Model, folding: Folding, names: &[&str]) -> Result<Reach, &'static str> {
     let then = Digest::decode(before).ok_or(UNREAD)?;
     let query = sqlscan::parse_folded(sql, folding).ok_or(UNPARSED)?;
     // Only the references are read here, so no CTE needs treating as inlined.
@@ -173,6 +249,7 @@ pub fn changed_columns(
         return Err(UNREAD);
     }
     let mut kept = 0;
+    let mut fresh: Vec<&Item> = Vec::new();
     for item in &now.items {
         match was.get(&key(item)) {
             Some(&expr) => {
@@ -181,19 +258,36 @@ pub fn changed_columns(
                     reached.insert(item.name.clone());
                 }
             }
-            None => {
-                reached.insert(item.name.clone());
-                added.insert(item.name.to_ascii_lowercase());
-                for m in &item.mentions {
-                    *own.entry(m).or_default() += 1;
-                }
-            }
+            None => fresh.push(item),
         }
     }
-    if kept != was.len() {
-        return Err(REMOVED);
+    let (renamed, paired) =
+        if kept == was.len() { Default::default() } else { renames(&then, &now, &fresh, model, names)? };
+    for item in fresh {
+        if !renamed.contains_key(&item.name) {
+            reached.insert(item.name.clone());
+        }
+        added.insert(item.name.to_ascii_lowercase());
+        for m in &item.mentions {
+            *own.entry(m).or_default() += 1;
+        }
     }
     let mut moved = !then.items.iter().map(|&(k, _)| k).eq(now.items.iter().map(key));
+    // Each item now as `then` had it, a renamed one under the key it had; `None` if new.
+    let had: Vec<Option<u64>> = now
+        .items
+        .iter()
+        .map(key)
+        .map(|k| if was.contains_key(&k) { Some(k) } else { paired.get(&k).copied() })
+        .collect();
+    // A new item followed in its SELECT by one that was there (kept, renamed, or left in
+    // the skeleton) moves that one along, as kept items in another order move.
+    let ahead = now.items.iter().zip(&had).enumerate().any(|(i, (item, was))| {
+        let new_after =
+            now.items[i + 1..].iter().zip(&had[i + 1..]).filter(|(l, w)| w.is_none() && l.select == item.select);
+        was.is_none() && item.after > new_after.count()
+    });
+    let mut reordered = ahead || !then.items.iter().map(|&(k, _)| k).eq(had.iter().flatten().copied());
 
     let outputs = outputs(now.star, model);
     if then.outputs != outputs {
@@ -214,6 +308,8 @@ pub fn changed_columns(
         if left.values().any(|n| *n > 0) {
             return Err(REMOVED);
         }
+        // Kept columns stay where they were only if new ones all come after them.
+        reordered |= !outputs.starts_with(&then.outputs);
     }
     for name in &added {
         let mentioned = now.mentions.get(name).copied().unwrap_or(0);
@@ -250,7 +346,56 @@ pub fn changed_columns(
     if columns.is_empty() && !reached.is_empty() {
         return Err("the edit reaches no output column by name");
     }
-    Ok(columns)
+    Ok(Reach { columns, renamed, reordered })
+}
+
+/// Each item of `then` that `now` no longer has, read as one of the `fresh` items
+/// renamed (its name now, and the name it had; and its key now, and the key it had),
+/// or [`REMOVED`] when one cannot be: see the module docs.
+#[allow(clippy::type_complexity)]
+fn renames(
+    then: &Digest,
+    now: &sqlscan::Shape,
+    fresh: &[&Item],
+    model: &Model,
+    names: &[&str],
+) -> Result<(BTreeMap<String, String>, BTreeMap<u64, u64>), &'static str> {
+    if now.selects != 1 || now.star {
+        return Err(REMOVED);
+    }
+    let keys: BTreeSet<u64> = now.items.iter().map(key).collect();
+    let outputs: BTreeSet<&str> = model.columns.iter().map(|c| c.name.as_str()).collect();
+    let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+    let mut paired: BTreeMap<u64, u64> = BTreeMap::new();
+    for &(gone, expr) in then.items.iter().filter(|(k, _)| !keys.contains(k)) {
+        // Each new item it could be, by its index in `fresh`, and the name it had.
+        let mut found: BTreeSet<(usize, &str)> = BTreeSet::new();
+        for (i, item) in fresh.iter().enumerate().filter(|(_, item)| hash_str(&item.expr) == expr) {
+            for name in item.passes.iter().map(String::as_str).chain(names.iter().copied()) {
+                if (0..then.items.len()).any(|occurrence| key_of(item.select, occurrence, name) == gone) {
+                    found.insert((i, name));
+                }
+            }
+        }
+        let [(i, old)] = found.into_iter().collect::<Vec<_>>()[..] else { return Err(REMOVED) };
+        let (item, new) = (fresh[i], fresh[i].name.as_str());
+        let lower = old.to_ascii_lowercase();
+        // Only an item that is the old column, unqualified, reads what a reference to it
+        // elsewhere reads; `payload.amount_cents` may be a struct field, and was the output
+        // column a reference could find before.
+        let named_elsewhere = item.expr != old
+            && now.mentions.get(&lower).copied().unwrap_or(0) > item.mentions.iter().filter(|m| **m == lower).count();
+        if new == old
+            || !outputs.contains(new)
+            || outputs.contains(old)
+            || named_elsewhere
+            || renamed.insert(new.to_string(), old.to_string()).is_some()
+        {
+            return Err(REMOVED);
+        }
+        paired.insert(key(item), gone);
+    }
+    Ok((renamed, paired))
 }
 
 /// A digest read back: see the module docs.
@@ -320,10 +465,14 @@ fn outputs(star: bool, model: &Model) -> Vec<u64> {
 /// Where an item sits and its name: its SELECT, which of the items there with its
 /// name it is, and the name.
 fn key(item: &Item) -> u64 {
+    key_of(item.select, item.occurrence, &item.name)
+}
+
+fn key_of(select: usize, occurrence: usize, name: &str) -> u64 {
     let mut h = DefaultHasher::new();
-    h.write_u64(item.select as u64);
-    h.write_u64(item.occurrence as u64);
-    item.name.hash(&mut h);
+    h.write_u64(select as u64);
+    h.write_u64(occurrence as u64);
+    name.hash(&mut h);
     h.finish()
 }
 
@@ -486,6 +635,169 @@ mod tests {
     fn a_removed_or_renamed_item_changes_every_column() {
         assert!(changed("select id, a, b from t", "select id, a from t", &["id", "a"]).is_err());
         assert!(changed("select id, a from t", "select id, a as c from t", &["id", "c"]).is_err());
+    }
+
+    /// [`reach`] of `prev` edited to `cur`, `cols` the output columns of both and `names`
+    /// what the caller knows the columns were called.
+    fn reached(
+        prev: &str,
+        prev_cols: &[&str],
+        cur: &str,
+        cols: &[&str],
+        names: &[&str],
+    ) -> Result<Reach, &'static str> {
+        let before = digest(prev, &model(prev_cols, &[]))?;
+        reach(&before, cur, &model(cols, &[]), Folding::AsWritten, names)
+    }
+
+    fn renamed(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(now, then)| (now.to_string(), then.to_string())).collect()
+    }
+
+    /// A column passed on under another name holds what it held: renamed, reaching
+    /// nothing. Its old name is read back from what it passes on, wherever it sits and
+    /// however it is qualified; a reference to the input column elsewhere still reads it.
+    #[test]
+    fn a_column_passed_on_under_a_new_name_is_renamed() {
+        let r =
+            reached("select id, a, b from t", &["id", "a", "b"], "select id, a as c, b from t", &["id", "c", "b"], &[]);
+        assert_eq!(r.unwrap(), Reach { columns: set(&[]), renamed: renamed(&[("c", "a")]), reordered: false });
+
+        let (prev, cur) = ("select t.id, t.a, b + 1 as b from t", "select t.id, t.a as c, b + 1 as b from t");
+        let r = reached(prev, &["id", "a", "b"], cur, &["id", "c", "b"], &[]).unwrap();
+        assert_eq!(r.renamed, renamed(&[("c", "a")]));
+
+        // Renamed and another column edited: that one is reached.
+        let r = reached(
+            "select id, a, b from t",
+            &["id", "a", "b"],
+            "select id, a as c, b * 2 as b from t",
+            &["id", "c", "b"],
+            &[],
+        );
+        assert_eq!(r.unwrap(), Reach { columns: set(&["b"]), renamed: renamed(&[("c", "a")]), reordered: false });
+
+        // The input column read elsewhere is the input column still.
+        let r = reached(
+            "select id, a, a * 2 as d from t",
+            &["id", "a", "d"],
+            "select id, a as c, a * 2 as d from t",
+            &["id", "c", "d"],
+            &[],
+        );
+        assert_eq!(r.unwrap().renamed, renamed(&[("c", "a")]));
+
+        // Not a rename where the proof cannot read one, so changed_columns gives up.
+        assert!(changed("select id, a from t", "select id, a as c from t", &["id", "c"]).is_err());
+    }
+
+    /// Columns kept in another order reach nothing, but say they moved, as do columns
+    /// a new one came before; one renamed in place, or added after them, moves none.
+    #[test]
+    fn columns_in_another_order_say_so() {
+        let cols = ["id", "a", "b"];
+        let r = reached("select id, a, b from t", &cols, "select id, b, a from t", &["id", "b", "a"], &[]).unwrap();
+        assert_eq!((r.columns, r.reordered), (set(&[]), true));
+        let r =
+            reached("select id, a, b from t", &cols, "select b, a as c, id from t", &["b", "c", "id"], &[]).unwrap();
+        assert_eq!((r.renamed.len(), r.reordered), (1, true));
+        let r =
+            reached("select id, a, b from t", &cols, "select id, a as c, b from t", &["id", "c", "b"], &[]).unwrap();
+        assert!(!r.reordered, "renamed in place");
+        let r =
+            reached("select id, a, b from t", &cols, "select id, a, b, c from t", &["id", "a", "b", "c"], &[]).unwrap();
+        assert_eq!((r.columns, r.reordered), (set(&["c"]), false));
+        let r =
+            reached("select id, a, b from t", &cols, "select id, c, a, b from t", &["id", "c", "a", "b"], &[]).unwrap();
+        assert_eq!((r.columns, r.reordered), (set(&["c"]), true), "a and b moved along");
+        // Only an item the skeleton keeps (`id`, grouped on) comes after the new one.
+        let was = "select count(*) as n, id from t group by id";
+        let r = reached(
+            was,
+            &["n", "id"],
+            "select count(*) as n, max(x) as c, id from t group by id",
+            &["n", "c", "id"],
+            &[],
+        );
+        assert!(r.unwrap().reordered, "id moved along");
+        // A `*` whose columns came in another order, or gained one ahead of them.
+        let r = reached("select * from src", &["a", "b"], "select * from src", &["b", "a"], &[]).unwrap();
+        assert!(r.reordered);
+        let r = reached("select * from src", &["a", "b"], "select * from src", &["c", "a", "b"], &[]).unwrap();
+        assert_eq!((r.columns, r.reordered), (set(&["c"]), true));
+        let r = reached("select * from src", &["a", "b"], "select * from src", &["a", "b", "c"], &[]).unwrap();
+        assert_eq!((r.columns, r.reordered), (set(&["c"]), false));
+    }
+
+    /// What reads a model by position, and so reads other columns when they move.
+    #[test]
+    fn what_reads_a_model_by_position() {
+        let reader = |name: &str, sql: &str| Model { name: name.into(), sql: sql.into(), ..model(&["x"], &["stg"]) };
+        let project = Project::from_models([
+            Model { name: "stg".into(), sql: "select a, b from t".into(), ..model(&["a", "b"], &[]) },
+            reader("by_name", "select b as x from stg"),
+            reader("listed", "select y as x from stg as s(z, y)"),
+            reader("star", "select * from stg"),
+            reader("whole", "select to_json(s) as x from stg s"),
+            reader("union", "select a as x from stg union all select b from stg"),
+            reader("filtered", "select a as x from stg where exists (select * from stg)"),
+            reader("in_row", "select a as x from stg where (a, b) in (select * from stg)"),
+            reader("scalar", "select (select * from stg where a = 1) as x"),
+            reader("deeper", "select a as x from stg where exists (select 1 from (select * from stg) d)"),
+        ]);
+        let found = read_by_position(&project, "stg", Folding::AsWritten);
+        assert_eq!(found, set(&["listed", "star", "whole", "union", "in_row", "scalar", "deeper"]));
+    }
+
+    /// A computed column renamed keeps its expression, but its old name is nowhere in the
+    /// query: only a caller that knows the columns it had can read it back.
+    #[test]
+    fn a_computed_column_renamed_is_read_back_from_the_names_it_had() {
+        let (prev, cur) = ("select id, a + 1 as b from t", "select id, a + 1 as c from t");
+        assert!(reached(prev, &["id", "b"], cur, &["id", "c"], &[]).is_err());
+        let r = reached(prev, &["id", "b"], cur, &["id", "c"], &["id", "b"]).unwrap();
+        assert_eq!(r, Reach { columns: set(&[]), renamed: renamed(&[("c", "b")]), reordered: false });
+        // A later item that read the old name read the column, which is gone.
+        let (prev, cur) = ("select id, a + 1 as b, b * 2 as d from t", "select id, a + 1 as c, b * 2 as d from t");
+        assert!(reached(prev, &["id", "b", "d"], cur, &["id", "c", "d"], &["id", "b", "d"]).is_err());
+    }
+
+    /// Each condition the module docs give for reading a rename.
+    #[test]
+    fn a_rename_the_proof_cannot_read_gives_up() {
+        let cases: [(&str, &[&str], &str, &[&str]); 7] = [
+            // The expression changed too: a removed column and a new one.
+            ("select id, a from t", &["id", "a"], "select id, a + 1 as c from t", &["id", "c"]),
+            // The new name is read elsewhere, and could now mean the new column.
+            ("select id, a from t where c > 0", &["id", "a"], "select id, a as c from t where c > 0", &["id", "c"]),
+            (
+                "select id, a, c + 1 as d from t",
+                &["id", "a", "d"],
+                "select id, a as c, c + 1 as d from t",
+                &["id", "c", "d"],
+            ),
+            // The old name is read elsewhere, and the item passes it on qualified.
+            (
+                "select id, p.a, a + 1 as d from t p",
+                &["id", "a", "d"],
+                "select id, p.a as c, a + 1 as d from t p",
+                &["id", "c", "d"],
+            ),
+            // Two new items it could be.
+            ("select id, a from t", &["id", "a"], "select id, a as c, a as e from t", &["id", "c", "e"]),
+            // In a CTE, whose columns the outer query reads by name.
+            (
+                "with s as (select id, a from t) select id, a from s",
+                &["id", "a"],
+                "with s as (select id, a as c from t) select id, c as a from s",
+                &["id", "a"],
+            ),
+            // Under a `*`, whose columns the digest keeps.
+            ("select *, a from t", &["id", "a"], "select *, a as c from t", &["id", "c"]),
+        ];
+        for (prev, prev_cols, cur, cols) in cases {
+            assert!(reached(prev, prev_cols, cur, cols, &[]).is_err(), "{cur}");
+        }
     }
 
     /// A `*` over a model or source decides the outputs from that relation's columns,

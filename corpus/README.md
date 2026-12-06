@@ -34,14 +34,14 @@ freshet plan --project after --state /tmp/s.json
 
 ```json
 {
-  "edit": "stg_orders renames amount_cents to amount and revenue reads the new name, keeping its own output",
+  "edit": "stg_orders renames its computed column amount to amount_usd and revenue reads the new name, keeping its own output",
   "must": {
-    "stg_orders": "a column is named amount, not amount_cents"
+    "stg_orders": "a column is named amount_usd, not amount"
   },
   "over": {
     "engine": {
-      "order_status": "amount_cents is gone, renamed, and a reference to its old name could now mean another column, so every column of stg_orders counts as changed, and order_status reads it",
-      "revenue": "its SQL names amount now, which a fingerprint cannot tell from a change to what it computes"
+      "order_status": "amount is gone, and its old name is nowhere in the query now, so the proof cannot read it back as renamed: every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "its SQL names amount_usd now; with no rename read, a fingerprint cannot tell that from a change to what it computes"
     }
   }
 }

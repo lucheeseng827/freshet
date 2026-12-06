@@ -67,7 +67,7 @@ __all__ = [
     "MILLICU_PER_CU",
     "__version__",
 ]
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 #: The planner stores cost as an integer in thousandths of a compute unit, so that
 #: sums and comparisons stay exact and a `view` (50 mCU) is not rounded to zero.

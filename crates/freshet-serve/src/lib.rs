@@ -1577,6 +1577,56 @@ mod tests {
         assert_eq!(planned(&cache).1, names(&["stg_lines"]));
     }
 
+    /// A model renamed and edited is read as `freshet plan` reads it: built, reaching what
+    /// its edit does against the shape the snapshot kept under its old name.
+    #[test]
+    fn a_model_renamed_and_edited_rebuilds_what_its_edit_reaches() {
+        let models = [
+            ("stg", "select a, b from raw"),
+            ("reads_a", "select a from stg"),
+            ("reads_b", "select b from stg"),
+        ];
+        let renamed = [
+            ("stg_lines", "select a, b * 2 as b from raw"),
+            ("reads_a", "select a from stg_lines"),
+            ("reads_b", "select b from stg_lines"),
+        ];
+        let cache = ProjectCache::new();
+        load(&cache, &models);
+        let (token, _) = planned(&cache);
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+        load(&cache, &renamed);
+        let (token, plan) = planned(&cache);
+        assert_eq!(plan, names(&["stg_lines", "reads_b"]));
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+        assert!(planned(&cache).1.is_empty(), "re-keyed by the commit");
+    }
+
+    /// A renamed column is followed as `freshet plan` follows it: its model is built, and
+    /// what only switched to the new name is re-keyed by the commit.
+    #[test]
+    fn a_renamed_column_rebuilds_its_model_alone() {
+        let models = [
+            ("stg", "select a, b from raw"),
+            ("sums_a", "select sum(a) as t from stg"),
+            ("reads_b", "select b from stg"),
+        ];
+        let renamed = [
+            ("stg", "select a as a2, b from raw"),
+            ("sums_a", "select sum(a2) as t from stg"),
+            ("reads_b", "select b from stg"),
+        ];
+        let cache = ProjectCache::new();
+        load(&cache, &models);
+        let (token, _) = planned(&cache);
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+        load(&cache, &renamed);
+        let (token, plan) = planned(&cache);
+        assert_eq!(plan, names(&["stg"]));
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+        assert!(planned(&cache).1.is_empty(), "re-keyed by the commit");
+    }
+
     /// The halves a plan makes from its own parse are the ones `freshet plan` makes, for
     /// any SQL: a state either commits plans the same through the other.
     #[test]

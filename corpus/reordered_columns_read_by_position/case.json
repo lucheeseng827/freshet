@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders moves amount_cents after status; order_cents names stg_orders' columns by position, so its cents column now holds the status",
+  "must": {
+    "stg_orders": "its columns are in another order",
+    "order_cents": "it names stg_orders' columns by position, so cents is the status now"
+  }
+}

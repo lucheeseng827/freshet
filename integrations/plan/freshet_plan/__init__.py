@@ -95,7 +95,7 @@ __all__ = [
     "unknown_placeholders",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 #: The contract revision this package reads — the planner's own
 #: ``freshet_embed::WIRE_CONTRACT_VERSION``, which dagron-state stamps too. Bump it

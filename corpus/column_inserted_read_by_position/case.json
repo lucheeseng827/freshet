@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders gains amount_doubled ahead of its other columns; order_cents names stg_orders' columns by position, so its cents column now holds customer_id",
+  "must": {
+    "stg_orders": "it gained a column",
+    "order_cents": "it names stg_orders' columns by position, and the new column moved them along"
+  }
+}

@@ -6,6 +6,68 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-12-06
+
+### Added
+- **Releases are published to crates.io, PyPI and Docker Hub.** The release workflow
+  (`.github/workflows/release.yml`) starts when a release is published here and
+  builds everything from the tagged source. It publishes the twelve library and binary
+  crates (the core first), the five Python packages and the `freshet-planner` wheels
+  (abi3, CPython 3.8+: Linux x86_64 and aarch64, macOS, Windows), and the image
+  `mancube/freshet` for linux/amd64 and linux/arm64. The image is signed keylessly,
+  with build provenance ([SECURITY.md](SECURITY.md#verifying-a-release)). Each
+  wheel and each platform's image is run on its own platform before anything is
+  published, and nothing reaches crates.io or PyPI until every build has passed. A
+  pre-release pushes its image under its version only.
+- **A model renamed and edited rebuilds what its edit reaches.** A new model whose
+  fingerprint no removed model has can still be one renamed and edited at once: a model
+  that reads it, read with it under a removed model's name, fingerprints as the state
+  recorded, so it read the removed model where it reads the new one. When what reads a
+  new model shows one removed model, and no other new model is shown for that one (in
+  a dbt project, the two also built alike, from the same inputs, with no changed
+  macro), the new model is built and its edit is read against the shape the removed
+  model was built with: only the columns the edit reaches count as changed. Its
+  readers follow it as they follow a renamed model, so what reads only what the edit
+  left alone is not rebuilt. A model copied under two names and read where it was is
+  that model renamed. A state with no shape of the removed model, readers that
+  disagree, and a removed model shown for two new ones count every column of the new
+  model, as before. `freshet plan` notes each one, and `freshet explain` gives it the
+  reason ``renamed from `stg`, and edited``. Embedders: `Renames::was`, and
+  `Renames::replaced`, a new public field, so a struct literal of `Renames` must name
+  it. Each planner plans 1 needless rebuild fewer: the corpus's
+  `model_renamed_and_edited` is now planned exactly.
+- **A renamed column reaches nothing.** A column passed on under a new name
+  (`amount_cents` became `amount_cents as amount`), its expression the same, in a
+  query with one SELECT and no `*`, is a renamed column, not a removed one and a new
+  one. Its model still rebuilds, but no column of it counts as changed for the rename,
+  and a model that reads it is not rebuilt: one that names neither name reads what it
+  read, and one that only switched to the new name (and reads no other relation with
+  either name or with columns Freshet does not know) is re-keyed, as a renamed model's
+  readers are. A view that names it is made again, as is, in a dbt project, a
+  materialized view or a materialization Freshet does not know. When a model that reads
+  it still names the old name, names the new one without having changed, reads a
+  whole row or a `*`, or joins NATURALly (on every column its sides share, so on the
+  renamed one by its old name), every column counts, as before. `freshet explain` reads
+  back a renamed computed column too (`amount_cents / 100.0 as amount_usd`, from
+  `as amount`), from the columns the model had; `freshet plan`, the JSON funnel and
+  `freshet-serve` read back only a name the new item passes on. `freshet plan` notes each renamed
+  column. Embedders: `Renames::columns`, `freshet_fingerprint::columns::{reach,
+  Reach}`, `AstFingerprinter::column_followers`, and `sqlscan::Item::{passes, after}`
+  and `Shape::selects`; these are new public fields, so a struct literal of `Renames`,
+  `sqlscan::Item` or `sqlscan::Shape` must name them. Each planner plans 2 needless
+  rebuilds fewer, and a new corpus case holds a renamed computed column.
+
+### Fixed
+- **The README's install of the daemon installs it.** `cargo install --path
+  crates/freshet-serve` built the library and installed nothing: the binary needs the
+  `http` feature. The command now passes `--features http,watch`.
+- **A model that reads columns by position rebuilds when they move.** A reorder, or a
+  column added ahead of others, reached no column for the ones it moved, so a model that
+  names them by position (a column list, `from stg_orders as o(order_id, customer,
+  cents, state)`; a `*`; a whole row) was not rebuilt though it now read other columns.
+  It is, in every planner; appending a column still moves nothing. Two corpus cases hold
+  it: `reordered_columns_read_by_position` and `column_inserted_read_by_position`.
+
 ## [0.3.0] — 2026-12-05
 
 ### Added

@@ -430,13 +430,169 @@ fn a_renamed_model_is_built_alone_and_its_readers_follow_unless_they_are_views()
         let r = compare(&renamed("stg", STG, kept), &renamed("stg_lines", STG, kept));
         assert_eq!(rebuilt(&r), vec!["stg_lines", "mart_ids"], "{kept}");
     }
+}
 
-    // Renamed and edited at once is a new model, and a new model changes every column.
+/// A model renamed and edited at once: what reads it shows which model it was, and the
+/// edit is read against that one, so a reader of only what the edit left alone follows,
+/// unless it is a view. Built some other way than the model it replaced, it is a new
+/// model, which changes every column.
+#[test]
+fn a_model_renamed_and_edited_reaches_what_its_edit_does() {
+    const STG: &str = "select id, amount from \"raw\".\"app\".\"orders\"";
     let edited = "select id, amount * 100 as amount from \"raw\".\"app\".\"orders\"";
     let r = compare(&renamed("stg", STG, "table"), &renamed("stg_lines", edited, "table"));
+    assert_eq!(rebuilt(&r), vec!["stg_lines", "mart_amounts"]);
+    let stg = r.comparison.as_ref().unwrap().changed.iter().find(|c| c.model == "stg_lines").unwrap();
+    assert_eq!(stg.because, vec!["renamed from `stg`, and edited"]);
+    assert_eq!(stg.columns, Some(vec!["amount".to_string()]));
+
+    let r = compare(&renamed("stg", STG, "view"), &renamed("stg_lines", edited, "view"));
+    assert_eq!(rebuilt(&r), vec!["stg_lines", "mart_amounts", "mart_ids"]);
+    let stg = r.comparison.as_ref().unwrap().changed.iter().find(|c| c.model == "stg_lines").unwrap();
+    assert_eq!(stg.because, vec!["renamed from `stg`, and edited"]);
+
+    let as_view = Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(M::new("stg_lines", edited).reads(&["source.pkg.app.orders"]).materialized("view"))
+        .model(M::new("mart_ids", "select id from \"db\".\"s\".\"stg_lines\"").reads(&[&uid("stg_lines")]))
+        .model(
+            M::new("mart_amounts", "select sum(amount) as total from \"db\".\"s\".\"stg_lines\"")
+                .reads(&[&uid("stg_lines")]),
+        );
+    let r = compare(&renamed("stg", STG, "table"), &as_view);
     assert_eq!(rebuilt(&r), vec!["stg_lines", "mart_amounts", "mart_ids"]);
     let stg = r.comparison.as_ref().unwrap().changed.iter().find(|c| c.model == "stg_lines").unwrap();
     assert_eq!(stg.because, vec!["new model"]);
+}
+
+/// A chain `stg` → `mart` → `report` under the names given, `stg` computing `id` as `id`.
+fn chain(stg: &str, mart: &str, id: &str) -> Dbt {
+    let read = |name: &str| format!("\"db\".\"s\".\"{name}\"");
+    let stg_sql = format!("select {id} as id, amount from \"raw\".\"app\".\"orders\"");
+    Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(M::new(stg, &stg_sql).reads(&["source.pkg.app.orders"]))
+        .model(M::new(mart, &format!("select amount from {}", read(stg))).reads(&[&uid(stg)]))
+        .model(M::new("report", &format!("select amount as x from {}", read(mart))).reads(&[&uid(mart)]))
+}
+
+/// Read by what reads them, a copy is its model renamed, and an edited link at the head
+/// of a chain of renames is found through the renamed link that reads it.
+#[test]
+fn a_copy_and_a_chain_with_an_edited_link_are_read_by_what_reads_them() {
+    const STG: &str = "select id, amount from \"raw\".\"app\".\"orders\"";
+    let copies = Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(M::new("stg_a", STG).reads(&["source.pkg.app.orders"]))
+        .model(M::new("stg_b", STG).reads(&["source.pkg.app.orders"]))
+        .model(M::new("mart_ids", "select id from \"db\".\"s\".\"stg_a\"").reads(&[&uid("stg_a")]))
+        .model(
+            M::new("mart_amounts", "select sum(amount) as total from \"db\".\"s\".\"stg_a\"")
+                .reads(&[&uid("stg_a")]),
+        );
+    let r = compare(&renamed("stg", STG, "table"), &copies);
+    assert_eq!(rebuilt(&r), vec!["stg_a", "stg_b"]);
+    let stg = r.comparison.as_ref().unwrap().changed.iter().find(|c| c.model == "stg_a").unwrap();
+    assert_eq!(stg.because, vec!["renamed from `stg`"]);
+
+    let r = compare(&chain("stg", "mart", "id"), &chain("stg_lines", "mart_lines", "id + 0"));
+    assert_eq!(rebuilt(&r), vec!["stg_lines", "mart_lines"], "report reads only what the edit left alone");
+    let changed = &r.comparison.as_ref().unwrap().changed;
+    let because = |m: &str| changed.iter().find(|c| c.model == m).unwrap().because.clone();
+    assert_eq!(because("stg_lines"), vec!["renamed from `stg`, and edited"]);
+    assert_eq!(because("mart_lines"), vec!["renamed from `mart`"]);
+}
+
+/// A pair is taken only when what reads the new model agrees on one removed model, and
+/// no other new model is shown for that one.
+#[test]
+fn a_replacement_its_readers_disagree_on_is_not_taken() {
+    const STG: &str = "select id, amount from \"raw\".\"app\".\"orders\"";
+    const EDITED: &str = "select id, amount * 100 as amount from \"raw\".\"app\".\"orders\"";
+    let stg = |name: &str, sql: &str| M::new(name, sql).reads(&["source.pkg.app.orders"]);
+    let reader = |name: &str, column: &str, of: &str| {
+        M::new(name, &format!("select {column} as x from \"db\".\"s\".\"{of}\"")).reads(&[&uid(of)])
+    };
+    let sorted = |mut models: Vec<String>| {
+        models.sort();
+        models
+    };
+    let because = |r: &ExplainReport, m: &str| {
+        r.comparison.as_ref().unwrap().changed.iter().find(|c| c.model == m).unwrap().because.clone()
+    };
+
+    // Two removed models, both read now through one new model.
+    let then = Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(stg("stg", STG))
+        .model(stg("stg_old", "select id, amount from \"raw\".\"app\".\"orders\" where id > 0"))
+        .model(reader("mart", "amount", "stg"))
+        .model(reader("ids", "id", "stg_old"));
+    let now = Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(stg("stg_lines", EDITED))
+        .model(reader("mart", "amount", "stg_lines"))
+        .model(reader("ids", "id", "stg_lines"));
+    let r = compare(&then, &now);
+    assert_eq!(sorted(rebuilt(&r)), ["ids", "mart", "stg_lines"]);
+    assert_eq!(because(&r, "stg_lines"), vec!["new model"]);
+
+    // One removed model, read now through two new ones.
+    let then = Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(stg("stg", STG))
+        .model(reader("mart", "amount", "stg"))
+        .model(reader("ids", "id", "stg"));
+    let now = Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(stg("stg_a", EDITED))
+        .model(stg("stg_b", "select id, amount * 3 as amount from \"raw\".\"app\".\"orders\""))
+        .model(reader("mart", "amount", "stg_a"))
+        .model(reader("ids", "id", "stg_b"));
+    let r = compare(&then, &now);
+    assert_eq!(sorted(rebuilt(&r)), ["ids", "mart", "stg_a", "stg_b"]);
+    assert_eq!(because(&r, "stg_a"), vec!["new model"]);
+    assert_eq!(because(&r, "stg_b"), vec!["new model"]);
+}
+
+/// `stg` as `stg_sql`, `mart_amounts` summing its column `amount` and materialized as
+/// `amounts_as`, and `mart_ids`.
+fn summing(stg_sql: &str, amount: &str, amounts_as: &str) -> Dbt {
+    let sum = format!("select sum({amount}) as total from \"db\".\"s\".\"stg\"");
+    Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(M::new("stg", stg_sql).reads(&["source.pkg.app.orders"]))
+        .model(M::new("mart_ids", "select id from \"db\".\"s\".\"stg\"").reads(&[&uid("stg")]))
+        .model(M::new("mart_amounts", &sum).reads(&[&uid("stg")]).materialized(amounts_as))
+}
+
+/// A column renamed and otherwise as it was reaches nothing: its model is built, and a
+/// reader that only switched to the new name is not, unless the warehouse may keep its
+/// SQL. The old name is read back from the columns the model had, so a computed column
+/// renamed is read as one too.
+#[test]
+fn a_renamed_column_reaches_nothing_and_its_readers_follow_unless_they_are_views() {
+    const PASSED: &str = "select id, amount from \"raw\".\"app\".\"orders\"";
+    const PASSED_AS: &str = "select id, amount as amount_usd from \"raw\".\"app\".\"orders\"";
+    let r = compare(&summing(PASSED, "amount", "table"), &summing(PASSED_AS, "amount_usd", "table"));
+    assert_eq!(rebuilt(&r), vec!["stg"]);
+    let c = r.comparison.as_ref().unwrap();
+    assert_eq!(c.changed.len(), 1, "{:?}", c.changed);
+    assert_eq!(c.changed[0].columns, Some(Vec::new()));
+
+    const COMPUTED: &str = "select id, amount * 100 as cents from \"raw\".\"app\".\"orders\"";
+    const COMPUTED_AS: &str = "select id, amount * 100 as amount_cents from \"raw\".\"app\".\"orders\"";
+    let r = compare(&summing(COMPUTED, "cents", "table"), &summing(COMPUTED_AS, "amount_cents", "table"));
+    assert_eq!(rebuilt(&r), vec!["stg"]);
+
+    for kept in ["view", "materialized_view"] {
+        let r = compare(&summing(PASSED, "amount", kept), &summing(PASSED_AS, "amount_usd", kept));
+        assert_eq!(rebuilt(&r), vec!["stg", "mart_amounts"], "{kept}");
+    }
+
+    // A reader still naming the old name reads nothing now: every column counts.
+    let r = compare(&summing(PASSED, "amount", "table"), &summing(PASSED_AS, "amount", "table"));
+    assert_eq!(rebuilt(&r), vec!["stg", "mart_amounts", "mart_ids"]);
 }
 
 #[test]

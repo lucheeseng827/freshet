@@ -377,9 +377,19 @@ fn diff_against_state(
     for (now, then) in &planned.renames.renamed {
         eprintln!("note: `{then}` is now `{now}`: built under its new name, as its old self");
     }
+    for (now, then) in &planned.renames.replaced {
+        eprintln!(
+            "note: `{then}` is now `{now}`, and edited: built under its new name, its edit read against its old self"
+        );
+    }
+    for (model, columns) in &planned.renames.columns {
+        for (now, then) in columns {
+            eprintln!("note: `{model}`.`{then}` is now `{now}`: a renamed column, which reaches nothing");
+        }
+    }
     if !planned.renames.followed.is_empty() {
         eprintln!(
-            "note: {} model(s) read a renamed model under its new name and are otherwise unchanged — \
+            "note: {} model(s) read a renamed model or column under its new name and are otherwise unchanged — \
              re-keyed on the next commit, not rebuilt",
             planned.renames.followed.len()
         );

@@ -1,0 +1,738 @@
+# Freshet release — runs on the PUBLIC repository (lucheeseng827/freshet).
+#
+# Synced from the source repository as .github/workflows/release.yml, with the script
+# it runs (crate_order.py) beside it in .github/scripts/. Edit both in the source tree,
+# not here on the mirror: the next sync overwrites the mirror copy.
+#
+# The sync publishes GitHub release v<version> on this repository, with the version's
+# CHANGELOG section as its notes. That release starts this workflow, which publishes
+# the same version to every registry:
+#
+#   plan       the version, what this run may publish, and the checks that stop a
+#              release before anything is built: both workspaces and every Python
+#              package carry the version, and CHANGELOG.md has its section
+#   crates     every publishable crate packaged and built from its package alone, as
+#              crates.io will take it
+#   python     freshet-sdk, freshet-plan, freshet-airflow, freshet-dagster and
+#              freshet-translate: an sdist and a wheel each, checked as PyPI checks them
+#   planner    the freshet-planner wheel (abi3, CPython 3.8+) for Linux x86_64 and
+#              aarch64 (manylinux2014), macOS (universal2) and Windows x86_64, each
+#              built and tested on its own platform
+#   image      mancube/freshet built natively on an amd64 and an arm64 runner (the musl
+#              build is never emulated), each run on its runner, pushed by digest
+#   image-tag  the two digests merged into mancube/freshet:<version> (and :latest), the
+#              index signed keylessly, with build provenance, both verified
+#   crates-io  `cargo publish` of each crate, the core first, once per version
+#   pypi       the six Python projects, by trusted publishing
+#   installs   pip, cargo and docker install the release on fresh runners and run it
+#
+# Nothing goes to crates.io or PyPI until every build above has passed and the image is
+# pushed, so a failure stops the release before anything that cannot be taken back.
+# Every publish step is idempotent: re-running a failed release publishes only what is
+# missing.
+#
+# A pre-release (a version with a `-`) pushes its image under its version only. It
+# never claims `latest` and never goes to crates.io or PyPI.
+#
+# Signing holds no key. cosign signs the image index KEYLESSLY: Sigstore issues a
+# short-lived certificate to this job's GitHub OIDC identity (this repository, this
+# workflow file, this ref) and records the signature in its public transparency log.
+# The build provenance (SLSA, from actions/attest-build-provenance) is stored in this
+# repository's attestations. To check both:
+#
+#   cosign verify docker.io/mancube/freshet:<version> \
+#     --certificate-identity https://github.com/lucheeseng827/freshet/.github/workflows/release.yml@refs/tags/v<version> \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+#   gh attestation verify oci://docker.io/mancube/freshet:<version> --repo lucheeseng827/freshet
+#
+# Triggers:
+#   - release published (the sync)     -> the release, as above
+#   - manual run (workflow_dispatch)   -> a dry-run: every build and test, nothing pushed
+#                                         or published. publish=true on the tag
+#                                         v<version> finishes a release by hand;
+#                                         rehearse=true (from any branch) pushes the image
+#                                         to the throwaway registry ttl.sh (it expires
+#                                         within the hour), signs, attests and verifies it,
+#                                         and publishes nothing
+#
+# Required, on the `cicd` environment of this repository (Settings -> Environments ->
+# cicd -> Environment secrets):
+#   DOCKER_USERNAME   the Docker Hub account that owns mancube/freshet
+#   DOCKER_PASSWORD   a Docker Hub access token with Read/Write on mancube/freshet
+#   CRATESIO_TOKEN    a crates.io API token that may publish the freshet-* crates
+#
+# PyPI needs no secret. Each of the six projects has a trusted publisher (PyPI ->
+# the project, or "pending publishers" before its first release -> Add a trusted
+# publisher -> GitHub Actions): repository lucheeseng827/freshet, workflow
+# release.yml, environment pypi.
+#
+# Only a release enters either environment (a dry-run or a rehearsal needs no
+# secret, and enters none), and a release runs on its tag, v<version>. So both
+# environments can, and should, allow deployments from tags matching v* alone
+# (Settings -> Environments -> each -> Deployment branches and tags), with required
+# reviewers if a person should see each release before it goes out: then no branch,
+# and no workflow edited on one, can reach these secrets.
+#
+# A fork has none of these. Its image job builds without pushing, and the crates.io,
+# PyPI and install jobs run for this repository only.
+
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version (e.g. 0.4.0): the workspaces', and the tag's without its v"
+        required: true
+      publish:
+        description: "Publish: finish the release of this version (run it on the tag v<version>). False = a dry-run"
+        type: boolean
+        default: false
+      rehearse:
+        description: "Push the image to ttl.sh (expires within 1h), then sign, attest and verify it. Publishes nothing"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: mancube/freshet
+
+jobs:
+  plan:
+    name: plan the release
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      mode: ${{ steps.plan.outputs.mode }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Resolve the version and what this run publishes
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+          DISPATCH_PUBLISH: ${{ inputs.publish }}
+          DISPATCH_REHEARSE: ${{ inputs.rehearse }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          # release   the published release, or a run dispatched with publish on its tag
+          # rehearse  the image's whole path on ttl.sh; nothing published
+          # dry-run   every build and test; nothing pushed, nothing published
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            V="$DISPATCH_VERSION"
+            if [ "$DISPATCH_REHEARSE" = "true" ]; then MODE=rehearse
+            elif [ "$DISPATCH_PUBLISH" = "true" ]; then MODE=release
+            else MODE=dry-run; fi
+          else
+            V="${REF_NAME#v}"   # v0.4.0 -> 0.4.0
+            MODE=release
+          fi
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid version: '$V'"; exit 1
+          fi
+          # The image's signature names the ref the run is on, and the check above
+          # tells users to expect the tag.
+          if [ "$MODE" = "release" ] && [ "$RUN_REF" != "refs/tags/v$V" ]; then
+            echo "::error::a release of $V runs on its tag v$V (this run is on $RUN_REF). Dispatch it on the tag, or rehearse from a branch."
+            exit 1
+          fi
+          # Every crate of both workspaces carries the version.
+          for ws in core .; do
+            (cd "$ws" && cargo metadata --no-deps --format-version 1 --locked) > "$RUNNER_TEMP/metadata.json"
+            python3 - "$V" "$ws" "$RUNNER_TEMP/metadata.json" <<'EOF'
+          import json, sys
+          v, ws, path = sys.argv[1:]
+          with open(path) as f:
+              packages = json.load(f)["packages"]
+          wrong = ["%s %s" % (p["name"], p["version"]) for p in packages if p["version"] != v]
+          if wrong:
+              sys.exit("::error::%s: crates not at %s: %s" % (ws, v, wrong))
+          EOF
+          done
+          # So does every Python package. (freshet-planner takes its version from its
+          # crate.) PEP 440 spells a pre-release differently, so compare as PyPI does.
+          python3 -m pip install --quiet packaging
+          python3 - "$V" <<'EOF'
+          import pathlib, re, sys
+          from packaging.version import Version
+          v = Version(sys.argv[1])
+          files = ["sdks/python/freshet_sdk.py"] + [
+              f"integrations/{pkg}/freshet_{pkg}/__init__.py" for pkg in ("plan", "airflow", "dagster", "translate")
+          ]
+          wrong = []
+          for f in files:
+              found = re.search(r'^__version__ = "([^"]+)"', pathlib.Path(f).read_text(), re.M)
+              if not found or Version(found.group(1)) != v:
+                  wrong.append(f"{f}: {found.group(1) if found else 'no __version__'}")
+          if wrong:
+              sys.exit(f"::error::Python packages not at {v}: {wrong}")
+          EOF
+          # The release's notes are the CHANGELOG's section for its version.
+          if ! awk -v h="[$V]" '$1 == "##" && $2 == h { found = 1 } END { exit !found }' CHANGELOG.md; then
+            if [ "$MODE" = "release" ]; then
+              echo "::error::CHANGELOG.md has no '## [$V]' section, which is the release's notes"; exit 1
+            fi
+            echo "::warning::CHANGELOG.md has no '## [$V]' section yet: a release of $V would stop here"
+          fi
+          case "$V" in *-*) PRE="true" ;; *) PRE="false" ;; esac
+          {
+            echo "version=$V"
+            echo "mode=$MODE"
+            echo "prerelease=$PRE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version $V: $MODE$([ "$PRE" = "true" ] && echo ", a pre-release")"
+
+  crates:
+    name: the crates, as crates.io will take them
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Package and build each crate from its package alone
+        run: |
+          set -euo pipefail
+          # The core is its own workspace, and depends on nothing here.
+          (cd core && cargo package --workspace --locked)
+          # The rest depend on the core by version. Until this version of the core is on
+          # crates.io, build them against the core in this checkout: the same sources
+          # the crates-io job publishes first.
+          patch=()
+          for dir in core/crates/*/; do
+            dir="${dir%/}"
+            patch+=(--config "patch.crates-io.$(basename "$dir").path=\"$dir\"")
+          done
+          packages=()
+          for crate in $(python3 .github/scripts/crate_order.py .); do packages+=(-p "$crate"); done
+          cargo package --locked "${packages[@]}" "${patch[@]}"
+
+  python:
+    name: the Python packages
+    needs: plan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Build, check as PyPI checks, and import each wheel
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --upgrade build twine
+          for dir in sdks/python integrations/plan integrations/airflow integrations/dagster integrations/translate; do
+            python -m build --outdir dist "$dir"
+          done
+          python -m twine check --strict dist/*
+          python -m venv "$RUNNER_TEMP/wheels"
+          "$RUNNER_TEMP/wheels/bin/pip" install --quiet dist/*.whl
+          "$RUNNER_TEMP/wheels/bin/python" -c 'import freshet_sdk, freshet_plan, freshet_airflow, freshet_dagster, freshet_translate'
+          ls -l dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pypi-pure
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  planner:
+    name: freshet-planner (${{ matrix.name }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, args: "--zig --compatibility manylinux2014", targets: "" }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, args: "--zig --compatibility manylinux2014", targets: "" }
+          - { name: macos-universal2, os: macos-14, args: "--target universal2-apple-darwin", targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+          - { name: windows-x86_64, os: windows-2022, args: "", targets: "" }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      # No sdist: the module builds from this whole workspace and the core beside it,
+      # which a single sdist cannot carry. The README says how to build it elsewhere.
+      - name: Build the wheel
+        shell: bash
+        env:
+          ARGS: ${{ matrix.args }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet "maturin>=1.5,<2"
+          # zig links against glibc 2.17, which is what manylinux2014 promises.
+          case "$ARGS" in *--zig*) python -m pip install --quiet ziglang ;; esac
+          cd crates/freshet-py
+          # ARGS is a list of flags: split on purpose.
+          # shellcheck disable=SC2086
+          maturin build --release --out ../../dist $ARGS
+          ls -l ../../dist
+
+      - name: Install the wheel and run its tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/planner"
+          py="$RUNNER_TEMP/planner/bin/python"
+          [ -x "$py" ] || py="$RUNNER_TEMP/planner/Scripts/python.exe"
+          "$py" -m pip install --quiet --no-index --find-links dist freshet-planner
+          "$py" -m unittest discover -s crates/freshet-py/tests -v
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pypi-planner-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  image:
+    name: the image (${{ matrix.arch }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # DOCKER_USERNAME / DOCKER_PASSWORD are environment secrets on `cicd`, so a release
+    # declares the environment for `secrets.*` to resolve at all. A dry-run or a
+    # rehearsal pushes nowhere that needs them, and enters no environment.
+    environment: ${{ needs.plan.outputs.mode == 'release' && 'cicd' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Where this build goes
+        id: cfg
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          HAS_CREDS: ${{ secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            rehearse)
+              # A name nobody else pushes to. ttl.sh needs no credentials and deletes
+              # the image once its tag's lifetime runs out. The run's id, not its
+              # attempt: a re-run of one platform must meet the other's digest there.
+              REF="ttl.sh/freshet-${GITHUB_RUN_ID}"; PUSH=true ;;
+            release)
+              REF="docker.io/${IMAGE}"; PUSH=true
+              if [ "$HAS_CREDS" != "true" ]; then
+                if [ "$GITHUB_REPOSITORY" = "lucheeseng827/freshet" ]; then
+                  echo "::error::DOCKER_USERNAME / DOCKER_PASSWORD are not set on this repository's cicd environment, so ${IMAGE} cannot be pushed, and nothing of this release is published without it. Set them (a Docker Hub access token with Read/Write on ${IMAGE}), then re-run the failed jobs."
+                  exit 1
+                fi
+                echo "::warning::DOCKER_USERNAME / DOCKER_PASSWORD are not set on this repository; building without pushing."
+                PUSH=false
+              fi ;;
+            *) REF="docker.io/${IMAGE}"; PUSH=false ;;
+          esac
+          {
+            echo "ref=$REF"
+            echo "push=$PUSH"
+            echo "login=$([ "$PUSH" = "true" ] && [ "$MODE" = "release" ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+          echo "linux/${{ matrix.arch }}: $REF, push=$PUSH"
+
+      - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.1
+
+      - name: Log in to Docker Hub
+        if: steps.cfg.outputs.login == 'true'
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # Pushed by digest, untagged: image-tag names the two platforms' images under the
+      # version's tags in one index, so a tag never points at one platform alone.
+      - name: Build (and push by digest) linux/${{ matrix.arch }}
+        id: build
+        uses: docker/build-push-action@48aba3b46d1b1fec4febb7c5d0c644b249a11355 # v6.10.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          outputs: ${{ steps.cfg.outputs.push == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.cfg.outputs.ref) || 'type=docker,name=freshet:dry-run' }}
+          # A plain image manifest, no attestation manifest beside it: the signature
+          # and the provenance are made for the index, in image-tag.
+          provenance: false
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+
+      # Each platform's image runs on its own platform: the arm64 image is never only
+      # built.
+      - name: Run it
+        env:
+          IMAGE_REF: ${{ steps.cfg.outputs.push == 'true' && format('{0}@{1}', steps.cfg.outputs.ref, steps.build.outputs.digest) || 'freshet:dry-run' }}
+          V: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          for bin in freshet freshet-serve freshet-state-server; do
+            got="$(docker run --rm --entrypoint "$bin" "$IMAGE_REF" --version)"
+            [ "$got" = "$bin $V" ] || { echo "::error::$bin --version printed '$got', expected '$bin $V'"; exit 1; }
+          done
+          mkdir -p smoke/models
+          echo 'select id, amount from raw_orders' > smoke/models/stg_orders.sql
+          echo 'select id from stg_orders' > smoke/models/orders.sql
+          out="$(docker run --rm -u "$(id -u):$(id -g)" -v "$PWD/smoke:/work" "$IMAGE_REF" plan --project models --state state.json)"
+          echo "$out"
+          for model in stg_orders orders; do
+            grep -qE "^ +$model " <<<"$out" || { echo "::error::the image's plan did not list $model"; exit 1; }
+          done
+
+      - name: Record the digest
+        if: steps.cfg.outputs.push == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ] || { echo "::error::the build reported no digest"; exit 1; }
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.cfg.outputs.push == 'true'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  image-tag:
+    name: the image, tagged and signed
+    needs: [plan, image]
+    if: needs.plan.outputs.mode != 'dry-run'
+    runs-on: ubuntu-24.04
+    # Docker Hub's credentials, for a release only; a rehearsal tags on ttl.sh.
+    environment: ${{ needs.plan.outputs.mode == 'release' && 'cicd' || '' }}
+    permissions:
+      contents: read      # what checkout reads
+      id-token: write     # the job's OIDC identity is what signs: keyless cosign and the provenance
+      attestations: write # store the build-provenance attestation
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: What to tag
+        id: cfg
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          V: ${{ needs.plan.outputs.version }}
+          PRE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          n="$(find digests -type f 2>/dev/null | wc -l)"
+          if [ "$n" = 0 ]; then
+            # A fork's release without credentials: the image job built and did not push.
+            echo "::warning::no image was pushed, so there is nothing to tag."
+            echo "push=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          [ "$n" = 2 ] || { echo "::error::expected two platform digests, got $n"; exit 1; }
+          if [ "$MODE" = "rehearse" ]; then
+            REF="ttl.sh/freshet-${GITHUB_RUN_ID}"
+            SUBJECT="$REF"
+            TAGS="$REF:1h"   # ttl.sh reads a tag as the image's lifetime
+          else
+            REF="docker.io/${IMAGE}"
+            # The signature and the attestation name the image fully qualified;
+            # Docker Hub's registry is index.docker.io.
+            SUBJECT="index.docker.io/${IMAGE}"
+            TAGS="$REF:$V"
+            [ "$PRE" = "true" ] || TAGS="$TAGS $REF:latest"
+          fi
+          {
+            echo "push=true"
+            echo "ref=$REF"
+            echo "subject=$SUBJECT"
+            echo "tags=$TAGS"
+            echo "primary=${TAGS%% *}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.1
+        if: steps.cfg.outputs.push == 'true'
+
+      - name: Log in to Docker Hub
+        if: steps.cfg.outputs.push == 'true' && needs.plan.outputs.mode == 'release'
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: One index for both platforms, under the version's tags
+        id: index
+        if: steps.cfg.outputs.push == 'true'
+        env:
+          REF: ${{ steps.cfg.outputs.ref }}
+          TAGS: ${{ steps.cfg.outputs.tags }}
+          PRIMARY: ${{ steps.cfg.outputs.primary }}
+        run: |
+          set -euo pipefail
+          args=()
+          for tag in $TAGS; do args+=(-t "$tag"); done
+          for digest in digests/*; do args+=("$REF@sha256:$(basename "$digest")"); done
+          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools inspect "$PRIMARY"
+          DIGEST="$(docker buildx imagetools inspect "$PRIMARY" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$DIGEST" == sha256:* ]] || { echo "::error::no index digest for $PRIMARY"; exit 1; }
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
+        if: steps.cfg.outputs.push == 'true'
+        with:
+          cosign-release: "v3.1.3"
+
+      # The index digest is what gets signed, so both platforms' images are covered, and
+      # moving a tag later changes nothing about what was signed.
+      - name: Sign the image (keyless)
+        if: steps.cfg.outputs.push == 'true'
+        env:
+          SUBJECT: ${{ steps.cfg.outputs.subject }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: cosign sign --yes "${SUBJECT}@${DIGEST}"
+
+      - name: Attest how the image was built (SLSA provenance)
+        if: steps.cfg.outputs.push == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ steps.cfg.outputs.subject }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          # Stored in this repository's attestations rather than pushed beside the
+          # image, so a rehearsal on ttl.sh takes exactly the path a release does.
+          push-to-registry: false
+
+      - name: Verify the signature and the provenance, as a user would
+        if: steps.cfg.outputs.push == 'true'
+        env:
+          SUBJECT: ${{ steps.cfg.outputs.subject }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+          # Exactly who signed: this repository, this workflow file, this ref.
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+          REPO: ${{ github.repository }}
+          RUN_REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref="${SUBJECT}@${DIGEST}"
+          issuer="https://token.actions.githubusercontent.com"
+          # Retried: each check reads back what a step above has just written, and a
+          # registry does not always serve a new signature the moment it accepts it.
+          retry() {   # retry <what> <command...>
+            local what="$1"; shift
+            for attempt in 1 2 3 4 5 6; do
+              if "$@" > /dev/null 2>&1; then echo "$what verified"; return 0; fi
+              if [ "$attempt" = 6 ]; then
+                # Once more, unsuppressed, so the log carries the tool's own diagnosis.
+                if "$@"; then echo "$what verified"; return 0; fi
+                echo "::error::$what for $ref does not verify"
+                return 1
+              fi
+              echo "$what not visible yet (attempt $attempt); waiting $((attempt * 3))s"
+              sleep $((attempt * 3))
+            done
+          }
+          retry "The signature by $IDENTITY" \
+            cosign verify "$ref" --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$issuer"
+          workflow="${GITHUB_WORKFLOW_REF%@*}"   # owner/repo/.github/workflows/release.yml
+          retry "The build provenance from $workflow at $RUN_REF" \
+            gh attestation verify "oci://$ref" --repo "$REPO" \
+              --signer-workflow "$workflow" --source-ref "$RUN_REF"
+
+      - name: Summary
+        if: steps.cfg.outputs.push == 'true'
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          TAGS: ${{ steps.cfg.outputs.tags }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          list=""
+          for tag in $TAGS; do list="${list:+$list and }\`$tag\`"; done
+          {
+            if [ "$MODE" = "rehearse" ]; then
+              echo "Rehearsal: pushed, signed, attested and verified $list (linux/amd64, linux/arm64), digest \`${DIGEST}\`."
+              echo "Docker Hub was not touched, and the image expires within the hour."
+            else
+              echo "Pushed $list (linux/amd64, linux/arm64), signed and attested: digest \`${DIGEST}\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  crates-io:
+    name: the crates on crates.io
+    needs: [plan, crates, python, planner, image-tag]
+    # A version on crates.io cannot be taken back, so only a stable release goes there,
+    # and only from this repository.
+    if: needs.plan.outputs.mode == 'release' && needs.plan.outputs.prerelease == 'false' && github.repository == 'lucheeseng827/freshet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # CRATESIO_TOKEN is an environment secret on `cicd`.
+    environment: cicd
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Publish each crate once, the core first
+        env:
+          V: ${{ needs.plan.outputs.version }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATESIO_TOKEN }}
+        run: |
+          set -euo pipefail
+          # crates.io refuses an API call that names no User-Agent.
+          ua="freshet-release (https://github.com/lucheeseng827/freshet)"
+          listed() { curl -sf -A "$ua" "https://crates.io/api/v1/crates/$1/$V" > /dev/null; }
+          publish() {   # publish <workspace dir> <crate>
+            if listed "$2"; then echo "$2 $V is already on crates.io"; return 0; fi
+            if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+              echo "::error::CRATESIO_TOKEN is not set on this repository's cicd environment, so $2 $V cannot be published. Set it, then re-run this job."
+              exit 1
+            fi
+            (cd "$1" && cargo publish --locked -p "$2")
+            # The next crate may depend on this one: wait until crates.io serves it.
+            for _ in $(seq 1 30); do
+              if listed "$2"; then echo "$2 $V is on crates.io"; return 0; fi
+              sleep 10
+            done
+            echo "::error::$2 $V was published, but crates.io has not listed it after 5 minutes"
+            exit 1
+          }
+          for crate in $(python3 .github/scripts/crate_order.py core); do publish core "$crate"; done
+          for crate in $(python3 .github/scripts/crate_order.py .); do publish . "$crate"; done
+
+  pypi:
+    name: the Python packages on PyPI
+    needs: [plan, crates, python, planner, image-tag]
+    if: needs.plan.outputs.mode == 'release' && needs.plan.outputs.prerelease == 'false' && github.repository == 'lucheeseng827/freshet'
+    runs-on: ubuntu-24.04
+    # The trusted publisher of each project names this environment.
+    environment: pypi
+    permissions:
+      id-token: write # OIDC token for Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: pypi-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3 (release/v1)
+        with:
+          # A re-run publishes only the files PyPI does not have yet.
+          skip-existing: true
+
+  # The release as a user gets it, from each registry, on a fresh runner. A channel that
+  # does not work from a clean machine fails the release here, not in someone's first
+  # minute.
+  installs:
+    name: install with ${{ matrix.how }}
+    needs: [plan, crates-io, pypi, image-tag]
+    if: needs.plan.outputs.mode == 'release' && needs.plan.outputs.prerelease == 'false' && github.repository == 'lucheeseng827/freshet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [pip, cargo, docker]
+    env:
+      V: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: matrix.how == 'pip'
+        with:
+          python-version: "3.12"
+
+      - name: pip install
+        if: matrix.how == 'pip'
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/v"
+          pkgs=()
+          for p in freshet-sdk freshet-plan freshet-airflow freshet-dagster freshet-translate freshet-planner; do
+            pkgs+=("$p==$V")
+          done
+          # PyPI's simple index can lag an upload by a minute or two.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if "$RUNNER_TEMP/v/bin/pip" install --quiet --no-cache-dir "${pkgs[@]}"; then break; fi
+            [ "$attempt" = 10 ] && { echo "::error::pip could not install ${pkgs[*]}"; exit 1; }
+            sleep 30
+          done
+          "$RUNNER_TEMP/v/bin/python" - <<'EOF'
+          import freshet_sdk, freshet_plan, freshet_airflow, freshet_dagster, freshet_translate
+          import freshet_planner
+          plan = freshet_planner.plan_dict({
+              "sources": {"raw_orders": ["id", "amount"]},
+              "models": [{"name": "stg_orders", "sql": "select id, amount from raw_orders"},
+                         {"name": "orders", "sql": "select id from stg_orders"}],
+          })
+          assert [m["name"] for m in plan["models"]] == ["stg_orders", "orders"], plan
+          print("freshet-planner planned", [m["name"] for m in plan["models"]])
+          EOF
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        if: matrix.how == 'cargo'
+
+      - name: cargo install
+        if: matrix.how == 'cargo'
+        run: |
+          set -euo pipefail
+          cargo install --locked freshet-cli --version "$V"
+          got="$(freshet --version)"
+          [ "$got" = "freshet $V" ] || { echo "::error::freshet --version printed '$got'"; exit 1; }
+
+      - name: docker run
+        if: matrix.how == 'docker'
+        run: |
+          set -euo pipefail
+          for tag in "$V" latest; do
+            got="$(docker run --rm "docker.io/${IMAGE}:$tag" --version)"
+            [ "$got" = "freshet $V" ] || { echo "::error::${IMAGE}:$tag printed '$got'"; exit 1; }
+          done

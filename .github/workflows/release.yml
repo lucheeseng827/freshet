@@ -276,7 +276,7 @@ jobs:
         include:
           - { name: linux-x86_64, os: ubuntu-24.04, args: "--zig --compatibility manylinux2014", targets: "" }
           - { name: linux-aarch64, os: ubuntu-24.04-arm, args: "--zig --compatibility manylinux2014", targets: "" }
-          - { name: macos-universal2, os: macos-14, args: "--target universal2-apple-darwin", targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+          - { name: macos-universal2, os: macos-15, args: "--target universal2-apple-darwin", targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
           - { name: windows-x86_64, os: windows-2022, args: "", targets: "" }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

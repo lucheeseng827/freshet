@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from freshet_sdk import (
@@ -25,8 +26,11 @@ from freshet_sdk import (
     Plan,
     PlannerError,
     Queue,
+    UndeclaredTableWarning,
     WorkItem,
+    load_costs,
     load_project,
+    load_warehouse,
 )
 
 
@@ -322,6 +326,65 @@ class ClientPlanTests(DaemonTestCase):
         self.assertEqual(self.last["body"]["sources"], {"raw": ["x"]})
         self.assertEqual(self.last["body"]["materializations"], {"a": "incremental"})
 
+    def test_costs_are_sent_only_when_given(self):
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        self.client.reload({"a": "select 1"})
+        self.assertNotIn("costs", self.last["body"])
+        record = {"unit": "seconds", "models": {"a": {"full": [12.5]}}}
+        self.client.reload({"a": "select 1"}, costs=record)
+        self.assertEqual(self.last["body"]["costs"], record)
+
+    def test_the_warehouse_is_sent_only_when_given(self):
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        self.client.reload({"a": "select 1"})
+        self.assertNotIn("warehouse", self.last["body"])
+        self.server.next_response = {
+            "status": "reloaded", "revision": 1, "models": 1, "strict_refs": False, "warehouse": "snowflake",
+        }
+        self.client.reload({"a": "select 1"}, warehouse="Snowflake")
+        self.assertEqual(self.last["body"]["warehouse"], "Snowflake")
+
+    def test_a_daemon_that_does_not_confirm_the_warehouse_is_refused(self):
+        # A daemon older than the field answers without it, having read names as written.
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        with self.assertRaises(PlannerError) as caught:
+            self.client.reload({"a": "select 1"}, warehouse="postgres")
+        self.assertIn("did not confirm warehouse 'postgres'", caught.exception.message)
+
+    def test_strict_refs_is_sent_only_when_asked_for(self):
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        self.client.reload({"a": "select 1"})
+        self.assertNotIn("strict_refs", self.last["body"])
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": True}
+        self.client.reload({"a": "select 1"}, strict_refs=True)
+        self.assertIs(self.last["body"]["strict_refs"], True)
+
+    def test_a_daemon_that_does_not_confirm_strict_refs_is_refused(self):
+        # What a daemon older than the field answers: reloaded, leniently, no echo.
+        self.server.next_response = {"status": "reloaded", "revision": 4, "models": 2}
+        with self.assertRaises(PlannerError) as ctx:
+            self.client.reload({"mart": "select a from stgg"}, strict_refs=True)
+        self.assertIn("did not confirm strict_refs", str(ctx.exception))
+        # A lenient reload asks nothing of it, so any daemon will do.
+        self.assertEqual(self.client.reload({"mart": "select a from stgg"}), 4)
+
+    def test_a_strict_refusal_is_a_planner_error(self):
+        message = "build_project: model `mart` reads `stgg`, which is neither a model nor a declared source: did you mean `stg`?"
+        self.server.next_response = {"status": "error", "message": message}
+        with self.assertRaises(PlannerError) as ctx:
+            self.client.reload({"mart": "select a from stgg"}, strict_refs=True)
+        self.assertIn("did you mean `stg`?", str(ctx.exception))
+
+    def test_a_near_miss_is_raised_as_a_warning(self):
+        near = "model `mart` reads `stgg`, which is neither a model nor a declared source: did you mean `stg`?"
+        self.server.next_response = {"status": "reloaded", "revision": 3, "models": 2, "warnings": [near]}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            revision = self.client.reload({"stg": "select 1", "mart": "select a from stgg"})
+        self.assertEqual(revision, 3)
+        self.assertEqual([str(w.message) for w in caught], [near])
+        self.assertTrue(all(issubclass(w.category, UndeclaredTableWarning) for w in caught))
+
     def test_a_source_given_as_a_bare_string_is_refused_not_spelled_out(self):
         # list("id") is ["i", "d"]: two columns that exist nowhere, which the planner
         # would resolve against and answer wrongly but confidently. Refuse before the
@@ -437,8 +500,89 @@ class LoadProjectTests(unittest.TestCase):
             load_project(self.dir)
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+class PlanWarningTest(unittest.TestCase):
+    def test_a_plan_carries_the_planners_warnings(self):
+        body = {
+            "status": "plan",
+            "revision": 1,
+            "token": 0,
+            "plan": {
+                "models": [],
+                "warnings": [
+                    {
+                        "code": "undeclared_table",
+                        "message": "model `mart` reads `stgg`: did you mean `stg`?",
+                        "model": "mart",
+                        "table": "stgg",
+                        "candidates": ["stg"],
+                    }
+                ],
+            },
+        }
+        (w,) = Plan.from_wire(body).warnings
+        self.assertEqual((w.code, w.model, w.table, w.candidates), ("undeclared_table", "mart", "stgg", ["stg"]))
+
+    def test_a_plan_without_them_or_from_an_older_daemon_has_none(self):
+        self.assertEqual(Plan.from_wire({"plan": {"models": []}}).warnings, [])
+
+
+class MeasuredCostTest(unittest.TestCase):
+    WIRE = {
+        "total_millicu": 2000,
+        "per_model": [],
+        "unpruned_millicu": 2000,
+        "measured": {
+            "unit": "seconds",
+            "total": 24.0,
+            "measured": 12.0,
+            "per_cu": 12.0,
+            "unpruned": 24.0,
+            "avoided": 0.0,
+            "per_model": [
+                {"model": "stg", "value": 12.0, "source": "measured"},
+                {"model": "mart", "value": 12.0, "source": "extrapolated"},
+            ],
+        },
+    }
+
+    def test_the_measured_estimate_is_read_beside_the_rate_card(self):
+        est = CostEstimate.from_wire(self.WIRE)
+        self.assertEqual(est.total_cu, 2.0, "the rate card stays")
+        m = est.measured
+        self.assertEqual((m.unit, m.total, m.per_cu, m.measured_share), ("seconds", 24.0, 12.0, 0.5))
+        self.assertEqual([(x.model, x.source) for x in m.per_model], [("stg", "measured"), ("mart", "extrapolated")])
+
+    def test_no_record_or_an_older_daemon_is_no_measured_estimate(self):
+        self.assertIsNone(CostEstimate.from_wire({"total_millicu": 2000, "per_model": []}).measured)
+
+    def test_load_costs_reads_the_record_or_says_there_is_none(self):
+        d = tempfile.mkdtemp()
+        try:
+            self.assertIsNone(load_costs(d))
+            with open(os.path.join(d, "costs.json"), "w", encoding="utf-8") as fh:
+                json.dump({"unit": "credits", "models": {}}, fh)
+            self.assertEqual(load_costs(d), {"unit": "credits", "models": {}})
+        finally:
+            shutil.rmtree(d)
+
+
+    def test_load_warehouse_reads_project_json_and_refuses_what_it_does_not_know(self):
+        d = tempfile.mkdtemp()
+        try:
+            self.assertIsNone(load_warehouse(d))
+            path = os.path.join(d, "project.json")
+            for body, want in [({"warehouse": "postgres"}, "postgres"), ({}, None)]:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                self.assertEqual(load_warehouse(d), want)
+            for body in [{"warehose": "postgres"}, {"warehouse": 5}, ["postgres"]]:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                with self.assertRaises(ValueError):
+                    load_warehouse(d)
+        finally:
+            shutil.rmtree(d)
 
 
 class AvoidedWorkTest(unittest.TestCase):
@@ -453,3 +597,7 @@ class AvoidedWorkTest(unittest.TestCase):
     def test_a_saving_is_never_negative(self):
         est = CostEstimate.from_wire({"total_millicu": 3000, "per_model": [], "unpruned_millicu": 1000})
         self.assertEqual(est.avoided_millicu, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

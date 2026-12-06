@@ -361,12 +361,30 @@ fn a_warm_plan_diffs_against_the_hosted_snapshot() {
     assert!(stderr(&out).contains("committed state -> hosted state version 1"), "{}", stderr(&out));
     assert!(models(&plan_json(&dir, &hosted.url())).is_empty(), "committed: nothing left to do");
 
-    write(&dir, "stg_orders.sql", "select order_id, customer_id, amount, amount * 2 as doubled from raw_orders");
+    write(&dir, "stg_orders.sql", "select order_id, customer_id, amount * 100 as amount from raw_orders");
     let plan = plan_json(&dir, &hosted.url());
     assert_eq!(
         models(&plan),
         ["stg_orders", "mart_revenue"],
         "what changed since the hosted commit and its downstream; the rest is skipped"
+    );
+}
+
+/// The shapes a commit keeps come back with the snapshot, so an expression edit
+/// rebuilds what reads its column and not what reads the model's others.
+#[test]
+fn a_warm_plan_narrows_an_expression_edit_with_the_hosted_shapes() {
+    let (hosted, dir) = (FakeHosted::start(), project("narrow"));
+    write(&dir, "order_ids.sql", "select order_id from stg_orders");
+    ok(commit(&dir, &hosted.url(), &[]));
+    let shapes = hosted.snapshot()["shapes"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(shapes, ["dim_customer", "mart_revenue", "order_ids", "stg_orders", "untouched_side"]);
+
+    write(&dir, "stg_orders.sql", "select order_id, customer_id, amount * 100 as amount from raw_orders");
+    assert_eq!(
+        models(&plan_json(&dir, &hosted.url())),
+        ["stg_orders", "mart_revenue"],
+        "order_ids reads stg_orders, but not amount"
     );
 }
 
@@ -495,7 +513,7 @@ fn expect_version_is_for_hosted_commits_only() {
 fn two_concurrent_commits_one_lands_the_other_exits_3_and_its_re_plan_lands() {
     let hosted = FakeHosted::start();
     let (a, b) = (project("race-a"), project("race-b"));
-    write(&b, "stg_orders.sql", "select order_id, customer_id, amount, 'eur' as currency from raw_orders");
+    write(&b, "stg_orders.sql", "select order_id, customer_id, amount * 100 as amount from raw_orders");
     hosted.with(|s| s.hold_gets = 2);
     let url = hosted.url();
     let jobs: Vec<_> = [&a, &b]
@@ -587,7 +605,7 @@ fn submit_plans_against_hosted_state_and_leaves_it_alone() {
     assert_eq!(body.get("expected_version"), Some(&Value::Null), "{body}");
 
     ok(commit(&dir, &url, &[]));
-    write(&dir, "stg_orders.sql", "select order_id, customer_id, amount, 1 as v from raw_orders");
+    write(&dir, "stg_orders.sql", "select order_id, customer_id, amount * 100 as amount from raw_orders");
 
     let out = ok(freshet(&["submit", "--project", p, "--state", &url, "--dry-run"]));
     let body: Value = serde_json::from_str(&stdout(&out)).unwrap();

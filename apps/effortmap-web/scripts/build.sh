@@ -47,7 +47,11 @@ wasm="$module/target/wasm32-unknown-unknown/$profile/freshet_wasm.wasm"
 echo "==> wasm-bindgen --target web"
 # `--target web` emits an ES module with an `init()` that fetches the .wasm, so the
 # page loads it with a plain <script type="module"> and no bundler.
-wasm-bindgen --target web --out-dir "$out" "$wasm"
+# `--experimental-reset-state-function` adds `__wbg_reset_state()`: a fresh instance
+# of the module the glue already holds, made in place, which is how `planner.js`
+# replaces one a panic left stopped mid-call (SHORTFALLS.md §4). The old instance
+# and its memory are dropped with it.
+wasm-bindgen --target web --experimental-reset-state-function --out-dir "$out" "$wasm"
 
 # wasm-opt is optional: it typically takes another 10-20% off, and its absence must
 # not break a build on a machine that only has cargo.

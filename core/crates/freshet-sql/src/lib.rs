@@ -53,10 +53,11 @@ use std::ops::ControlFlow;
 use anyhow::{anyhow, bail, Context, Result};
 use freshet_core::{Column, ColumnRef, Materialization, Model, Project};
 use sqlparser::ast::{
-    Distinct, ExcludeSelectItem, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-    ObjectName, OrderByExpr, RenameSelectItem, Select, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, Statement, TableAlias, TableFactor, TableWithJoins, TopQuantity, Value, Visit,
-    Visitor, WildcardAdditionalOptions,
+    Distinct, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, OrderByExpr, RenameSelectItem,
+    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor,
+    TableWithJoins, TopQuantity, Value, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions, WindowType,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -91,11 +92,31 @@ pub fn analyze(
     known_models: &BTreeSet<String>,
     catalog: &Catalog,
 ) -> Result<ModelLineage> {
-    let query = parse_single_query(sql)?;
+    analyze_with(sql, known_models, catalog, Folding::AsWritten)
+}
+
+/// [`analyze`], with every identifier read as the project's warehouse reads it
+/// ([`Folding`]), as [`build_project_taking`] reads them. `catalog`'s column names are
+/// read as they are given, so a caller folds a source's once
+/// ([`Folding::fold_catalog`]); a model's are a folded build's already.
+pub fn analyze_with(
+    sql: &str,
+    known_models: &BTreeSet<String>,
+    catalog: &Catalog,
+    folding: Folding,
+) -> Result<ModelLineage> {
+    let mut query = parse_single_query(sql)?;
+    folding.fold(&mut query);
     // One model: scan on a miss rather than index every name first — callers that
     // analyze model after model (freshet-dbt, the daemon's reparse) would otherwise
     // pay for the whole project on every call.
-    lineage_of(&query, known_models, &Fold::Scan, catalog, &Fold::Scan)
+    lineage_of(
+        &query,
+        known_models,
+        &Fold::scan(folding),
+        catalog,
+        &Fold::scan(folding),
+    )
 }
 
 /// [`analyze`] over a parsed query, with the case-folded name indexes supplied: built
@@ -128,7 +149,7 @@ fn lineage_of(
 /// A table that is neither a model nor a source is planned as external; see
 /// [`build_project_with`] to hear about it or refuse it.
 pub fn build_project(models: &[(String, String)], sources: &Catalog) -> Result<Project> {
-    build(models, sources, None, &mut |_, _| {}).map(|built| built.project)
+    build(models, sources, None, Folding::AsWritten, &mut |_, _| {}).map(|built| built.project)
 }
 
 /// What [`build_project_with`] does with a table that is neither a model nor a
@@ -218,7 +239,13 @@ pub fn build_project_with(
     sources: &Catalog,
     undeclared: Undeclared,
 ) -> Result<Built> {
-    build(models, sources, Some(undeclared), &mut |_, _| {})
+    build(
+        models,
+        sources,
+        Some(undeclared),
+        Folding::AsWritten,
+        &mut |_, _| {},
+    )
 }
 
 /// [`build_project_with`], handing each model's parsed query to `take` as soon as
@@ -231,14 +258,72 @@ pub fn build_project_with(
 /// Each query is handed over by value, and right after its own model is analyzed,
 /// so `take` decides how long it lives: keeping the trees past the build cost more,
 /// in fresh memory for everything allocated after it, than parsing them again did.
-/// The query is exactly what `sqlparser`'s generic dialect makes of the model's SQL.
+/// The query is what `sqlparser`'s generic dialect makes of the model's SQL, with
+/// each identifier respelled as `folding` reads it ([`Folding::fold`]), which is how
+/// the whole build reads it: what a model depends on, its columns' names and lineage,
+/// and the tables it reads that the project does not declare.
 pub fn build_project_taking(
     models: &[(String, String)],
     sources: &Catalog,
     undeclared: Option<Undeclared>,
+    folding: Folding,
     mut take: impl FnMut(&str, Query),
 ) -> Result<Built> {
-    build(models, sources, undeclared, &mut take)
+    build(models, sources, undeclared, folding, &mut take)
+}
+
+/// What [`build_project_with`] reports for some of a project's models: each table
+/// they read that is neither one of `models` (every model name in the project) nor a
+/// declared source, with the names within one edit of it. For a caller that analyzes
+/// part of a project again, as the daemon's incremental reparse does, and checks only
+/// the models it parsed. A model's answer depends on nothing but its own SQL, the
+/// model names and the sources, so it is the build's answer for that model, in the
+/// order `checked` gives. A model that does not parse is an error, as it is to the
+/// build.
+pub fn undeclared_in(
+    checked: &[(&str, &str)],
+    models: &BTreeSet<String>,
+    sources: &Catalog,
+    folding: Folding,
+) -> Result<Vec<UndeclaredTable>> {
+    let mut unread = Vec::new();
+    for &(name, sql) in checked {
+        let mut q = parse_single_query(sql).with_context(|| format!("parsing model `{name}`"))?;
+        folding.fold(&mut q);
+        // A few models, so a scan on a miss rather than indexing every name first.
+        unread_in(
+            name,
+            &q,
+            models,
+            &Fold::scan(folding),
+            sources,
+            &Fold::scan(folding),
+            &mut unread,
+        );
+    }
+    Ok(with_candidates(unread, models, sources))
+}
+
+/// Each table `query`, model `name`'s, reads that resolves to neither a model nor a
+/// declared source, as `(model, table as written, its last part)`. The one check
+/// [`build_project_with`] and [`undeclared_in`] both make.
+fn unread_in<'n>(
+    name: &'n str,
+    query: &Query,
+    known: &BTreeSet<String>,
+    models_folded: &Fold,
+    sources: &Catalog,
+    catalog_folded: &Fold,
+    unread: &mut Vec<(&'n str, String, String)>,
+) {
+    for table in tables_read(query) {
+        let Some(last) = table.0.last() else { continue };
+        if models_folded.resolve(known, last).is_empty()
+            && catalog_folded.resolve(sources, last).is_empty()
+        {
+            unread.push((name, table.to_string(), last.value.clone()));
+        }
+    }
 }
 
 /// `check: None` skips looking for undeclared tables, which [`build_project`]
@@ -247,6 +332,7 @@ fn build(
     models: &[(String, String)],
     sources: &Catalog,
     check: Option<Undeclared>,
+    folding: Folding,
     take: &mut dyn FnMut(&str, Query),
 ) -> Result<Built> {
     let mut known: BTreeSet<String> = BTreeSet::new();
@@ -256,28 +342,30 @@ fn build(
         }
     }
 
-    let models_folded = Fold::Index(Folded::of(&known));
-    let mut catalog_folded = Fold::Index(Folded::of(sources.keys()));
+    let models_folded = Fold::index(&known, folding);
+    let mut catalog_folded = Fold::index(sources.keys(), folding);
 
     // Pass 1: model-level deps only (no catalog needed) → topo order.
     let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut parsed: BTreeMap<String, (Query, &String)> = BTreeMap::new();
-    let mut unread: Vec<(&String, String, String)> = Vec::new();
+    let mut unread: Vec<(&str, String, String)> = Vec::new();
     for (name, sql) in models {
-        let q = parse_single_query(sql).with_context(|| format!("parsing model `{name}`"))?;
+        let mut q = parse_single_query(sql).with_context(|| format!("parsing model `{name}`"))?;
+        folding.fold(&mut q);
         deps.insert(
             name.clone(),
             referenced_models_in(&q, &known, &models_folded),
         );
         if check.is_some() {
-            for table in tables_read(&q) {
-                let Some(last) = table.0.last() else { continue };
-                if models_folded.resolve(&known, last).is_empty()
-                    && catalog_folded.resolve(sources, last).is_empty()
-                {
-                    unread.push((name, table.to_string(), last.value.clone()));
-                }
-            }
+            unread_in(
+                name,
+                &q,
+                &known,
+                &models_folded,
+                sources,
+                &catalog_folded,
+                &mut unread,
+            );
         }
         parsed.insert(name.clone(), (q, sql));
     }
@@ -289,6 +377,7 @@ fn build(
 
     // Pass 2: analyze in order, growing the catalog with each model's columns.
     let mut catalog: Catalog = sources.clone();
+    folding.fold_catalog(&mut catalog);
     let mut built: Vec<Model> = Vec::with_capacity(models.len());
     for name in &order {
         // Removed, not borrowed: each tree is freed (or handed over) as soon as its
@@ -314,6 +403,303 @@ fn build(
         project: Project::from_models(built),
         undeclared,
     })
+}
+
+// ---- identifier folding ----------------------------------------------------
+
+/// How the warehouse a project runs on reads an identifier: which spellings name the
+/// same table or column.
+///
+/// Folding only ever makes two spellings one when that warehouse resolves them to
+/// the same name, so it can only stop a rebuild that changed nothing. Anything it is
+/// not sure of stays as written, which keeps two spellings apart: a rebuild too
+/// many, never one too few. A table read under a name folding respells matches every
+/// model or source spelled like it in any case, so no table the name could be is lost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Folding {
+    /// Names are compared as written. The default, for a project that does not say
+    /// where it runs, and for BigQuery and Databricks: both keep an output column's
+    /// name in the case it is written in, and BigQuery a table's.
+    #[default]
+    AsWritten,
+    /// An unquoted name means its lower case, a quoted one is exact: PostgreSQL. And
+    /// Redshift, which by default folds a quoted name too; keeping it exact only ever
+    /// tells apart two spellings that are one.
+    Lower,
+    /// An unquoted name means its upper case, a quoted one is exact: Snowflake. Names
+    /// are then spelled in upper case, as Snowflake stores them: an output column
+    /// `id` is `ID`.
+    Upper,
+}
+
+impl Folding {
+    /// The warehouses whose names [`Folding::of_warehouse`] knows: `--sql`'s.
+    pub const WAREHOUSES: [&'static str; 5] = [
+        "postgres",
+        "redshift",
+        "snowflake",
+        "bigquery",
+        "databricks",
+    ];
+
+    /// How the warehouse named `name` (`--sql`'s name for it, which is also its dbt
+    /// adapter's) reads identifiers, or `None` for a name this crate does not know.
+    pub fn of_warehouse(name: &str) -> Option<Folding> {
+        match name.to_ascii_lowercase().as_str() {
+            "postgres" | "redshift" => Some(Folding::Lower),
+            "snowflake" => Some(Folding::Upper),
+            "bigquery" | "databricks" => Some(Folding::AsWritten),
+            _ => None,
+        }
+    }
+
+    /// Respell `ident` as the name this warehouse stores for it, so that two
+    /// identifiers it resolves to the same name are spelled alike, and two it tells
+    /// apart are not: their values differ. Unquoted when an unquoted spelling means
+    /// that name and reads back as it, quoted otherwise: a name no unquoted spelling
+    /// reaches (`"Id"` on PostgreSQL, `"id"` on Snowflake), and one whose quotes are
+    /// what keep it a name (`"a + b"`, `"null"`, `"current_date"`).
+    ///
+    /// An identifier with a character outside ASCII is left as written: warehouses
+    /// differ on whether such a letter has a case, and which.
+    pub fn respell(self, ident: &mut Ident) {
+        if self == Folding::AsWritten || !ident.value.is_ascii() {
+            return;
+        }
+        if ident.quote_style.is_none() {
+            ident.value = self.fold_str(&ident.value);
+        }
+        ident.quote_style = if self.unquoted_means(&ident.value) && plain(&ident.value) {
+            None
+        } else {
+            Some('"')
+        };
+    }
+
+    /// The name a catalog's bare `name` (a source's column in `sources.json`, or in a
+    /// dbt project's documentation) means: read as unquoted, as [`Folding::respell`]
+    /// spells it. A name that could only be written quoted (`a b`) is kept.
+    pub fn column(self, name: &str) -> String {
+        if self == Folding::AsWritten || !name.is_ascii() || !plain(name) {
+            name.to_string()
+        } else {
+            self.fold_str(name)
+        }
+    }
+
+    /// Every column name of `catalog`, as [`Folding::column`] reads it. A catalog of
+    /// sources is folded so before a folded query is analyzed against it.
+    pub fn fold_catalog(self, catalog: &mut Catalog) {
+        if self != Folding::AsWritten {
+            for columns in catalog.values_mut() {
+                for c in columns.iter_mut() {
+                    *c = self.column(c);
+                }
+            }
+        }
+    }
+
+    fn fold_str(self, name: &str) -> String {
+        match self {
+            Folding::AsWritten => name.to_string(),
+            Folding::Lower => name.to_ascii_lowercase(),
+            Folding::Upper => name.to_ascii_uppercase(),
+        }
+    }
+
+    /// Whether an unquoted spelling of the stored name `name` means it.
+    fn unquoted_means(self, name: &str) -> bool {
+        self != Folding::AsWritten && name.is_ascii() && self.fold_str(name) == name
+    }
+
+    /// [`Folding::respell`] the identifiers of `query` that name a table, a column, an
+    /// alias or a function: what decides what the query reads and what it names its
+    /// output. Respelling is idempotent, so folding a folded query changes nothing.
+    pub fn fold(self, query: &mut Query) {
+        if self != Folding::AsWritten {
+            let _ = VisitMut::visit(query, &mut Respell(self));
+        }
+    }
+}
+
+/// The words that, unquoted, the parser reads as a value or a call rather than a
+/// name, and that print as the bare word: a column named one prints only quoted
+/// unlike them.
+const EXPRESSION_WORDS: [&str; 12] = [
+    "TRUE",
+    "FALSE",
+    "NULL",
+    "CURRENT_CATALOG",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "USER",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_TIME",
+    "CURRENT_DATE",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+];
+
+/// Whether `name`, unquoted, prints as no other expression: an identifier's
+/// characters, and none of [`EXPRESSION_WORDS`].
+fn plain(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && !EXPRESSION_WORDS
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(name))
+}
+
+/// The walk behind [`Folding::fold`].
+struct Respell(Folding);
+
+impl Respell {
+    fn name(&self, name: &mut ObjectName) {
+        name.0.iter_mut().for_each(|i| self.0.respell(i));
+    }
+
+    fn alias(&self, alias: &mut TableAlias) {
+        self.0.respell(&mut alias.name);
+        alias.columns.iter_mut().for_each(|i| self.0.respell(i));
+    }
+
+    /// The columns `* EXCLUDE`, `EXCEPT`, `REPLACE` and `RENAME` name, which are no
+    /// expressions for the walk to visit.
+    fn wildcard(&self, opts: &mut WildcardAdditionalOptions) {
+        match &mut opts.opt_exclude {
+            Some(ExcludeSelectItem::Single(i)) => self.0.respell(i),
+            Some(ExcludeSelectItem::Multiple(is)) => is.iter_mut().for_each(|i| self.0.respell(i)),
+            None => {}
+        }
+        if let Some(except) = &mut opts.opt_except {
+            self.0.respell(&mut except.first_element);
+            except
+                .additional_elements
+                .iter_mut()
+                .for_each(|i| self.0.respell(i));
+        }
+        if let Some(replace) = &mut opts.opt_replace {
+            for el in &mut replace.items {
+                self.0.respell(&mut el.column_name);
+            }
+        }
+        let renames = match &mut opts.opt_rename {
+            Some(RenameSelectItem::Single(r)) => std::slice::from_mut(r),
+            Some(RenameSelectItem::Multiple(rs)) => rs.as_mut_slice(),
+            None => &mut [],
+        };
+        for r in renames {
+            self.0.respell(&mut r.ident);
+            self.0.respell(&mut r.alias);
+        }
+    }
+
+    /// The SELECTs `body` is made of, but not those of a parenthesized query, which
+    /// the walk visits as a query of its own.
+    fn selects(&self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                for item in &mut select.projection {
+                    match item {
+                        SelectItem::ExprWithAlias { alias, .. } => self.0.respell(alias),
+                        SelectItem::QualifiedWildcard(name, opts) => {
+                            self.name(name);
+                            self.wildcard(opts);
+                        }
+                        SelectItem::Wildcard(opts) => self.wildcard(opts),
+                        SelectItem::UnnamedExpr(_) => {}
+                    }
+                }
+                for join in select.from.iter_mut().flat_map(|t| &mut t.joins) {
+                    let constraint = match &mut join.join_operator {
+                        JoinOperator::Inner(c)
+                        | JoinOperator::LeftOuter(c)
+                        | JoinOperator::RightOuter(c)
+                        | JoinOperator::FullOuter(c)
+                        | JoinOperator::LeftSemi(c)
+                        | JoinOperator::RightSemi(c)
+                        | JoinOperator::LeftAnti(c)
+                        | JoinOperator::RightAnti(c) => c,
+                        _ => continue,
+                    };
+                    if let JoinConstraint::Using(columns) = constraint {
+                        columns.iter_mut().for_each(|i| self.0.respell(i));
+                    }
+                }
+                for window in &mut select.named_window {
+                    self.0.respell(&mut window.0);
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.selects(left);
+                self.selects(right);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl VisitorMut for Respell {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        for cte in query.with.iter_mut().flat_map(|w| &mut w.cte_tables) {
+            self.alias(&mut cte.alias);
+        }
+        self.selects(&mut query.body);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<()> {
+        self.name(relation);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, table_factor: &mut TableFactor) -> ControlFlow<()> {
+        let alias = match table_factor {
+            TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::NestedJoin { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::UNNEST { alias, .. }
+            | TableFactor::JsonTable { alias, .. }
+            | TableFactor::Pivot { alias, .. }
+            | TableFactor::Unpivot { alias, .. }
+            | TableFactor::MatchRecognize { alias, .. } => alias,
+        };
+        if let Some(alias) = alias {
+            self.alias(alias);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Identifier(ident) => self.0.respell(ident),
+            Expr::CompoundIdentifier(idents) => idents.iter_mut().for_each(|i| self.0.respell(i)),
+            Expr::QualifiedWildcard(name) => self.name(name),
+            // `CURRENT_DATE`, `USER` and the like: a word, not a name, in one spelling
+            // so no case of it reads as another, nor as a column named like it.
+            Expr::Function(f) if matches!(f.args, FunctionArguments::None) => {
+                f.name
+                    .0
+                    .iter_mut()
+                    .for_each(|i| i.value.make_ascii_uppercase());
+            }
+            Expr::Function(f) => {
+                self.name(&mut f.name);
+                if let Some(WindowType::NamedWindow(window)) = &mut f.over {
+                    self.0.respell(window);
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 // ---- parsing helpers -------------------------------------------------------
@@ -347,7 +733,7 @@ fn parse_single_query(sql: &str) -> Result<Query> {
 /// rebuild).
 #[cfg(test)]
 fn referenced_models(query: &Query, known_models: &BTreeSet<String>) -> Vec<String> {
-    referenced_models_in(query, known_models, &Fold::Scan)
+    referenced_models_in(query, known_models, &Fold::scan(Folding::AsWritten))
 }
 
 fn referenced_models_in(
@@ -508,7 +894,7 @@ impl Visitor for TablesRead {
 /// Attach to each `(model, table as written, its last part)` the models and sources
 /// spelled closest to that last part, computed once per distinct name.
 fn with_candidates(
-    unread: Vec<(&String, String, String)>,
+    unread: Vec<(&str, String, String)>,
     models: &BTreeSet<String>,
     sources: &Catalog,
 ) -> Vec<UndeclaredTable> {
@@ -525,7 +911,7 @@ fn with_candidates(
                 .or_insert_with_key(|last| index.within_one_edit(last))
                 .clone();
             UndeclaredTable {
-                model: model.clone(),
+                model: model.to_string(),
                 table,
                 candidates,
             }
@@ -666,34 +1052,55 @@ impl<V> NameSet for BTreeMap<String, V> {
     }
 }
 
-/// How an unquoted name that misses exactly is matched case-insensitively.
-enum Fold {
-    /// Through an index built once for a whole project ([`build_project`]).
-    Index(Folded),
-    /// By scanning the set: no set-up, so right for analyzing one model at a time.
-    Scan,
+/// How a name is matched against a set of model or source names, which are spelled
+/// as their files and declarations are, not as any warehouse stores them.
+struct Fold {
+    /// `Some`: an index built once for a whole project ([`build_project`]). `None`:
+    /// scan the set, with no set-up, which is right for one model at a time.
+    index: Option<Folded>,
+    /// How the names being matched were respelled.
+    folding: Folding,
 }
 
 impl Fold {
+    fn index<'a>(names: impl IntoIterator<Item = &'a String>, folding: Folding) -> Self {
+        Fold {
+            index: Some(Folded::of(names)),
+            folding,
+        }
+    }
+
+    fn scan(folding: Folding) -> Self {
+        Fold {
+            index: None,
+            folding,
+        }
+    }
+
     /// Keep an index current as its set grows. A scan reads the set itself.
     fn insert(&mut self, name: &str) {
-        if let Fold::Index(index) = self {
+        if let Some(index) = &mut self.index {
             index.insert(name);
         }
     }
 
-    /// `ident` resolved against `set`: exact first; an unquoted name also matches
-    /// case-insensitively. An ambiguous fold returns every match.
+    /// `ident` resolved against `set`. As written: exact first; an unquoted name also
+    /// matches case-insensitively. Respelled, a name an unquoted spelling means
+    /// matches every name spelled like it in any case, the exact one too: which of
+    /// them the warehouse stores under it is the runner's choice, so all of them are
+    /// what it may read. An ambiguous match returns every match.
     fn resolve(&self, set: &impl NameSet, ident: &Ident) -> Vec<String> {
-        if set.has(&ident.value) {
-            return vec![ident.value.clone()];
+        if !self.folding.unquoted_means(&ident.value) {
+            if set.has(&ident.value) {
+                return vec![ident.value.clone()];
+            }
+            if ident.quote_style.is_some() {
+                return Vec::new();
+            }
         }
-        if ident.quote_style.is_some() {
-            return Vec::new();
-        }
-        match self {
-            Fold::Index(index) => index.get(&ident.value),
-            Fold::Scan => set
+        match &self.index {
+            Some(index) => index.get(&ident.value),
+            None => set
                 .each()
                 .filter(|n| n.eq_ignore_ascii_case(&ident.value))
                 .cloned()
@@ -1875,6 +2282,11 @@ impl Visitor for RefCollector {
             Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
                 self.uncertain = true
             }
+            // A whole row read as one value (`row_to_json(t.*)`, `hash(*)`) holds every
+            // column of its relation, and names none of them. A bare relation name
+            // (`to_json(t)`) already reads as a column no source has.
+            Expr::Wildcard | Expr::QualifiedWildcard(_) => self.uncertain = true,
+            Expr::Function(f) if passes_whole_rows(f) => self.uncertain = true,
             _ => {}
         }
         ControlFlow::Continue(())
@@ -1886,6 +2298,27 @@ impl Visitor for RefCollector {
         self.uncertain = true;
         ControlFlow::Continue(())
     }
+}
+
+/// Whether a call takes whole rows as arguments: any `t.*`, and any `*` but `count(*)`'s,
+/// which counts rows and reads no value. Such an argument holds every column of its
+/// relation and names none of them.
+pub fn passes_whole_rows(f: &Function) -> bool {
+    let counts_rows = f
+        .name
+        .0
+        .last()
+        .is_some_and(|n| n.value.eq_ignore_ascii_case("count"));
+    [&f.parameters, &f.args].into_iter().any(|args| match args {
+        FunctionArguments::List(list) => list.args.iter().any(|arg| match arg {
+            FunctionArg::Named { arg, .. } | FunctionArg::Unnamed(arg) => match arg {
+                FunctionArgExpr::Wildcard => !counts_rows,
+                FunctionArgExpr::QualifiedWildcard(_) => true,
+                FunctionArgExpr::Expr(_) => false,
+            },
+        }),
+        FunctionArguments::None | FunctionArguments::Subquery(_) => false,
+    })
 }
 
 // ---- topo sort (on the raw dep map, before a Project exists) ----------------

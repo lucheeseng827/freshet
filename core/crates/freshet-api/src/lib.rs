@@ -227,9 +227,13 @@ impl<B: StateBackend> BackfillPlanner<B> {
         let plan = plan_backfill(&self.project, &changed_cols);
         let cost_estimate = self.estimate(&plan);
 
+        // No shapes: this planner does not narrow, and a shape kept past a rebuild it
+        // ran would describe an older version than the fingerprint beside it, which
+        // could hide from a planner that does narrow what that rebuild changed.
         let next_snapshot = StateSnapshot {
             fingerprints: current,
             watermarks: previous.watermarks,
+            shapes: Default::default(),
         };
 
         Ok(PlanResult {

@@ -1,0 +1,6 @@
+{
+  "edit": "stg_orders is renamed stg_order_lines and its readers follow; nothing it computes changes",
+  "must": {
+    "stg_order_lines": "it is new; it holds what stg_orders held, so it changes no column order_status or revenue reads"
+  }
+}

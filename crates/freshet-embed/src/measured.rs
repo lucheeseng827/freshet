@@ -1,5 +1,6 @@
 //! Measured cost: what a team's own runs of each model cost, folded back into a plan's
-//! estimate — opt-in, kept in a file the team owns, and never sent anywhere.
+//! estimate — opt-in, kept in a file the team owns, and sent nowhere but the team's
+//! own plans (contract v7's `cost.measured`): no phone-home.
 //!
 //! The planner's [`ComputeUnits`] are a rate card: one CU is one full rebuild of one
 //! `table` model, whatever it holds. That ranks two plans of one project; it does not
@@ -63,6 +64,24 @@ pub struct ModelRuns {
 }
 
 impl Costs {
+    /// Refuse a record an estimate could not honestly be made from: one with no unit,
+    /// or a run that cost less than nothing. `record` never writes either; a record
+    /// that arrives some other way (edited by hand, or on a wire request) is checked
+    /// before it prices anything, so a bad one is an error rather than a wrong figure.
+    pub fn check(&self) -> anyhow::Result<()> {
+        if self.unit.trim().is_empty() {
+            anyhow::bail!("costs: `unit` is empty; say what the values are in (seconds, credits, …)");
+        }
+        for (model, runs) in &self.models {
+            for (kind, values) in [("full", &runs.full), ("partition", &runs.partition)] {
+                if let Some(v) = values.iter().find(|v| !v.is_finite() || **v < 0.0) {
+                    anyhow::bail!("costs: `{model}` has a {kind} run that cost {v}; a run's cost is a finite number >= 0");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Record one run of `model` that cost `value`: a whole rebuild, or, with
     /// `partitions`, a scoped one of that many partitions.
     pub fn record(&mut self, model: &str, value: f64, partitions: Option<usize>) -> anyhow::Result<()> {
@@ -315,6 +334,17 @@ mod tests {
         }
         assert_eq!(costs.models["m"].full.len(), KEEP);
         assert_eq!(costs.models["m"].full[0], 5.0, "the oldest went first");
+    }
+
+    #[test]
+    fn a_record_with_no_unit_or_a_negative_run_is_refused() {
+        let ok: Costs = serde_json::from_str(r#"{"unit":"s","models":{"m":{"full":[1.0],"partition":[0.0]}}}"#).unwrap();
+        assert!(ok.check().is_ok());
+        let no_unit: Costs = serde_json::from_str(r#"{"unit":" ","models":{}}"#).unwrap();
+        assert!(no_unit.check().unwrap_err().to_string().contains("`unit` is empty"));
+        let negative: Costs = serde_json::from_str(r#"{"unit":"s","models":{"m":{"partition":[2.0,-1.0]}}}"#).unwrap();
+        let e = negative.check().unwrap_err().to_string();
+        assert!(e.contains("`m` has a partition run that cost -1"), "{e}");
     }
 
     #[test]

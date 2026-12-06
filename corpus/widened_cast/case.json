@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders casts amount_cents to bigint instead of int",
+  "must": {
+    "stg_orders": "amount_cents is a bigint now",
+    "revenue": "sum() of a bigint is a numeric, where sum() of an int was a bigint"
+  }
+}

@@ -31,6 +31,9 @@ async fn daemon_with(token: Option<&str>) -> SocketAddr {
         sources: BTreeMap::from([("raw".to_string(), vec!["a".to_string(), "b".to_string()])]),
         materializations: BTreeMap::new(),
         incremental: Default::default(),
+        strict_refs: false,
+        costs: None,
+        warehouse: None,
     });
 
     // Bind here and hand the listener over: binding to find a free port and then
@@ -276,4 +279,28 @@ async fn with_a_token_rpc_answers_a_request_that_carries_it_and_healthz_stays_op
     let (headers, body) = exchange(addr, "GET", "/healthz", "", b"").await;
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
     assert!(body.contains(r#""status":"ok""#), "{body}");
+}
+
+/// The shapes the Python SDK's fakes copy: a near miss on a lenient reload is a
+/// `warnings` array, and a strict reload refuses it as an error the daemon survives.
+#[tokio::test]
+async fn a_reload_warns_of_a_near_miss_and_a_strict_one_refuses_it() {
+    let addr = daemon().await;
+    let typo = r#"{"op":"reload","models":[["stg","select a, b from raw"],["mart_a","select a as x from stgg"]],"sources":{"raw":["a","b"]}}"#;
+    let v = rpc(addr, typo).await;
+    assert_eq!(v["status"], "reloaded", "{v}");
+    assert_eq!(v["strict_refs"], false, "always present, so a client can tell: {v}");
+    let warnings = v["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{v}");
+    assert!(warnings[0].as_str().unwrap().contains("did you mean `stg`?"), "{v}");
+
+    let strict = typo.replacen(r#"{"op":"reload","#, r#"{"op":"reload","strict_refs":true,"#, 1);
+    let v = rpc(addr, &strict).await;
+    assert_eq!(v["status"], "error", "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("reads `stgg`, which is neither a model nor a declared source"),
+        "{v}"
+    );
+    // Still serving the project the lenient reload loaded.
+    assert_eq!(rpc(addr, r#"{"op":"graph"}"#).await["order"].as_array().map(Vec::len), Some(2));
 }

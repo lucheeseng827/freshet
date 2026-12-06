@@ -284,6 +284,14 @@ a regression. What the sweep does not exercise is filters: the generator writes 
 live-PostgreSQL oracle in CI instead, which executes random projects and checks
 every model whose rows changed was planned.
 
+Nor does it exercise edits that trip a planner rather than a topology: a misspelled,
+quoted or upper-cased reference, a reordered or renamed column, `select *` taking a
+new column, a CTE named like a model. Those are the adversarial corpus's
+([`corpus/`](../corpus/README.md)). Each case's must-rebuild list is checked against
+PostgreSQL, and each planner's plan must be that list plus the needless rebuilds the
+case records, so a plan that misses a model fails as unsound and one that grows fails
+as a regression, as here.
+
 ## Results — criterion
 
 Criterion median, one full `GenSpec` ladder, at commit `7e68f20` (the merged planner,

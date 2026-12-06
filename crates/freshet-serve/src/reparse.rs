@@ -29,6 +29,8 @@
 //!   `depends_on` edge, so adding or removing one re-wires models whose SQL did not
 //!   change;
 //! * the sources changed — any model may read any source;
+//! * the warehouse changed — it decides how every name is read, so every model's
+//!   lineage may move;
 //! * a changed model does not parse or analyze, or the edit made a cycle — the full
 //!   build is what reports those, in its own words;
 //! * a model that reads a model outside its `depends_on` could see the edit (below).
@@ -56,8 +58,12 @@ use std::sync::Arc;
 
 use freshet_core::{Column, Materialization, Model, Project};
 use freshet_embed::with_hints;
+use freshet_fingerprint::columns::SqlShape;
 use freshet_fingerprint::SqlHash;
-use freshet_sql::{analyze, build_project_taking, Catalog, ModelLineage, Query};
+use freshet_sql::{
+    analyze_with, build_project_taking, undeclared_in, Catalog, Folding, ModelLineage, Query, Undeclared,
+    UndeclaredTable,
+};
 use sqlparser::ast::{visit_relations, Statement};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -77,6 +83,33 @@ pub(crate) struct Built {
     /// this crate could cause; the next reload then takes the full path. Shared, because
     /// a reload that edits no SQL hands it on unchanged.
     reads: Arc<BTreeMap<String, BTreeSet<String>>>,
+    /// Per model with any, the tables it reads that are neither a model nor a declared
+    /// source, as freshet-sql's strict check finds them. Always found, so a strict
+    /// reload after a lenient one needs nothing parsed again: a model's entry depends on
+    /// its SQL, the model names and the sources, and the incremental path runs only
+    /// while the last two stand, so it finds the dirty models' entries and keeps the
+    /// rest.
+    undeclared: Arc<BTreeMap<String, Vec<UndeclaredTable>>>,
+    /// How names were read: the warehouse's folding. Everything above depends on it,
+    /// so a reload with another takes the full path.
+    pub(crate) folding: Folding,
+}
+
+impl Built {
+    /// Every undeclared table, model by model in `models`' order: what freshet-sql's
+    /// `build_project_with` reports for the same input.
+    pub(crate) fn undeclared_in_order(&self, models: &[(String, String)]) -> Vec<UndeclaredTable> {
+        models.iter().filter_map(|(name, _)| self.undeclared.get(name)).flatten().cloned().collect()
+    }
+}
+
+/// Undeclared tables grouped by model, keeping each model's own order.
+fn by_model(found: Vec<UndeclaredTable>) -> BTreeMap<String, Vec<UndeclaredTable>> {
+    let mut grouped: BTreeMap<String, Vec<UndeclaredTable>> = BTreeMap::new();
+    for table in found {
+        grouped.entry(table.model.clone()).or_default().push(table);
+    }
+    grouped
 }
 
 /// Why a reload took the full path.
@@ -85,6 +118,7 @@ pub(crate) enum FullRebuild {
     FirstLoad,
     ModelSetChanged,
     SourcesChanged,
+    WarehouseChanged,
     ReparseFailed,
     DependencyCycle,
     ReadsOutsideDependsOn,
@@ -98,6 +132,7 @@ impl FullRebuild {
             Self::FirstLoad => "first load: there is no previous build to reparse against",
             Self::ModelSetChanged => "the set of model names changed",
             Self::SourcesChanged => "the sources changed",
+            Self::WarehouseChanged => "the warehouse changed, and with it how names are read",
             Self::ReparseFailed => "a changed model failed to parse or analyze",
             Self::DependencyCycle => "the edit introduced a dependency cycle",
             Self::ReadsOutsideDependsOn => {
@@ -116,10 +151,11 @@ pub(crate) struct Outcome {
     pub(crate) reparsed: usize,
     /// `Some` when the full path ran, saying why.
     pub(crate) full_rebuild: Option<FullRebuild>,
-    /// The SQL half of each model's fingerprint, hashed from the trees the full build
-    /// parsed anyway, for the cache to keep so the next plan parses nothing. Empty on
-    /// the incremental path, whose few reparsed models the next plan hashes itself.
-    pub(crate) sql_hashes: BTreeMap<String, SqlHash>,
+    /// The SQL halves of each model's fingerprint and shape, made from the trees the
+    /// full build parsed anyway, for the cache to keep so the next plan parses
+    /// nothing. Empty on the incremental path, whose few reparsed models the next plan
+    /// parses itself.
+    pub(crate) sql_halves: BTreeMap<String, (SqlHash, Option<SqlShape>)>,
 }
 
 /// Build the project for `models`, incrementally against `prev` wherever that is exact.
@@ -131,32 +167,42 @@ pub(crate) fn reload(
     models: &[(String, String)],
     sources: &Catalog,
     hints: &BTreeMap<String, Materialization>,
+    folding: Folding,
 ) -> anyhow::Result<Outcome> {
     let why = match prev {
         None => FullRebuild::FirstLoad,
-        Some(prev) => match incremental(prev, models, sources, hints) {
+        Some(prev) => match incremental(prev, models, sources, hints, folding) {
             Ok((built, reparsed)) => {
-                return Ok(Outcome { built, reparsed, full_rebuild: None, sql_hashes: BTreeMap::new() });
+                return Ok(Outcome { built, reparsed, full_rebuild: None, sql_halves: BTreeMap::new() });
             }
             Err(why) => why,
         },
     };
-    // What each model reads, and its fingerprint's SQL half, come from the tree the
-    // build hands over the moment it is done with it: no model is parsed twice, and no
-    // tree outlives its model's analysis.
+    // What each model reads, and its fingerprint's and shape's SQL halves, come from
+    // the tree the build hands over the moment it is done with it: no model is parsed
+    // twice, and no tree outlives its model's analysis.
     let mut reads = BTreeMap::new();
-    let mut sql_hashes = BTreeMap::new();
-    let built = build_project_taking(models, sources, None, |name, query| {
+    let mut sql_halves = BTreeMap::new();
+    // Undeclared tables are found, never refused, here: whether to refuse is the
+    // request's, and a strict reload after a lenient one should not cost a reparse.
+    let built = build_project_taking(models, sources, Some(Undeclared::External), folding, |name, query| {
         reads.insert(name.to_string(), relations_of(&query));
-        sql_hashes.insert(name.to_string(), SqlHash::of_query(query));
+        let shape = SqlShape::of_query(&query).ok();
+        sql_halves.insert(name.to_string(), (SqlHash::of_query(query), shape));
     })?;
     let project = with_hints(built.project, hints);
     let reparsed = project.len();
     Ok(Outcome {
-        built: Built { project: Arc::new(project), sources: sources.clone(), reads: Arc::new(reads) },
+        built: Built {
+            project: Arc::new(project),
+            sources: sources.clone(),
+            reads: Arc::new(reads),
+            undeclared: Arc::new(by_model(built.undeclared)),
+            folding,
+        },
         reparsed,
         full_rebuild: Some(why),
-        sql_hashes,
+        sql_halves,
     })
 }
 
@@ -167,6 +213,7 @@ fn incremental(
     models: &[(String, String)],
     sources: &Catalog,
     hints: &BTreeMap<String, Materialization>,
+    folding: Folding,
 ) -> Result<(Built, usize), FullRebuild> {
     let old = &*prev.project;
 
@@ -178,6 +225,9 @@ fn incremental(
     }
     if *sources != prev.sources {
         return Err(FullRebuild::SourcesChanged);
+    }
+    if folding != prev.folding {
+        return Err(FullRebuild::WarehouseChanged);
     }
     // `reads` is keyed by model name, so equal lengths mean every model has an entry.
     if prev.reads.len() != old.len() {
@@ -204,14 +254,20 @@ fn incremental(
                 .map(|name| Model { materialization: materialization(name), ..model(name).clone() });
             Arc::new(Project::from_models(rehinted))
         };
-        let built = Built { project, sources: prev.sources.clone(), reads: prev.reads.clone() };
+        let built = Built {
+            project,
+            sources: prev.sources.clone(),
+            reads: prev.reads.clone(),
+            undeclared: prev.undeclared.clone(),
+            folding,
+        };
         return Ok((built, 0));
     }
 
     // What each dirty model reads now. One that does not parse fails `analyze` too.
     let mut fresh_reads: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for &name in &dirty {
-        fresh_reads.insert(name, tables_read(sql[name]).ok_or(FullRebuild::ReparseFailed)?);
+        fresh_reads.insert(name, tables_read(sql[name], folding).ok_or(FullRebuild::ReparseFailed)?);
     }
 
     // Dirty plus downstream closure, over the previous build's edges. That is the new
@@ -233,6 +289,7 @@ fn incremental(
     // being analyzed. The two agree on every entry a model reading only its
     // `depends_on` can look up, and that is the only kind of model this path analyzes.
     let mut catalog = sources.clone();
+    folding.fold_catalog(&mut catalog);
     for name in old.names() {
         catalog.insert(name.clone(), column_names(&model(name).columns));
     }
@@ -241,7 +298,8 @@ fn incremental(
     // influence) and so the order pass 2 has to run in.
     let mut first_pass: BTreeMap<&str, ModelLineage> = BTreeMap::new();
     for &name in &dirty {
-        let lineage = analyze(sql[name], &known, &catalog).map_err(|_| FullRebuild::ReparseFailed)?;
+        let lineage =
+            analyze_with(sql[name], &known, &catalog, folding).map_err(|_| FullRebuild::ReparseFailed)?;
         first_pass.insert(name, lineage);
     }
 
@@ -291,8 +349,8 @@ fn incremental(
             // Pass 1 looked up only upstreams whose columns did not move: it stands.
             Some(lineage) if unaffected_upstreams => lineage.clone(),
             _ => {
-                let lineage =
-                    analyze(sql[name], &known, &catalog).map_err(|_| FullRebuild::ReparseFailed)?;
+                let lineage = analyze_with(sql[name], &known, &catalog, folding)
+                    .map_err(|_| FullRebuild::ReparseFailed)?;
                 // `depends_on` is a function of the SQL and the model names alone, which
                 // is what made the order above valid. If it moved with the catalog, this
                 // path is wrong about freshet-sql, and the full build is the answer.
@@ -332,7 +390,31 @@ fn incremental(
     }));
     let mut reads = (*prev.reads).clone();
     reads.extend(fresh_reads.into_iter().map(|(name, r)| (name.to_string(), r)));
-    Ok((Built { project: Arc::new(project), sources: sources.clone(), reads: Arc::new(reads) }, reparsed))
+
+    // The dirty models' undeclared tables, found as the full build finds them; every
+    // other model's stand, since its SQL, the model names and the sources did. The last
+    // two are what this path is entered on; asserted here, where keeping them relies on it.
+    debug_assert!(
+        known.iter().eq(old.names()) && *sources == prev.sources && folding == prev.folding,
+        "kept undeclared entries assume all three"
+    );
+    let checked: Vec<(&str, &str)> = dirty.iter().map(|&name| (name, sql[name])).collect();
+    let fresh_undeclared =
+        undeclared_in(&checked, &known, sources, folding).map_err(|_| FullRebuild::ReparseFailed)?;
+    let mut undeclared = (*prev.undeclared).clone();
+    for name in &dirty {
+        undeclared.remove(*name);
+    }
+    undeclared.extend(by_model(fresh_undeclared));
+
+    let built = Built {
+        project: Arc::new(project),
+        sources: sources.clone(),
+        reads: Arc::new(reads),
+        undeclared: Arc::new(undeclared),
+        folding,
+    };
+    Ok((built, reparsed))
 }
 
 /// A model's `depends_on` in the new graph: pass 1's for a dirty model, the previous
@@ -381,15 +463,17 @@ fn topo_order<'a>(nodes: &BTreeSet<&'a str>, edges: &[(&'a str, &'a str)]) -> Op
 /// reads outside its dependencies. It is an over-approximation — a top-level CTE named
 /// like a model is flagged even where every reference to it resolves to the CTE — and
 /// the cost of that is only a full rebuild. `None` when `sql` is not exactly one query,
-/// which freshet-sql rejects too.
-fn tables_read(sql: &str) -> Option<BTreeSet<String>> {
+/// which freshet-sql rejects too. Names are read as `folding` reads them, as the build
+/// reads them.
+fn tables_read(sql: &str, folding: Folding) -> Option<BTreeSet<String>> {
     let mut statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
     if statements.len() != 1 {
         return None;
     }
-    let Some(Statement::Query(query)) = statements.pop() else {
+    let Some(Statement::Query(mut query)) = statements.pop() else {
         return None;
     };
+    folding.fold(&mut query);
     Some(relations_of(&query))
 }
 

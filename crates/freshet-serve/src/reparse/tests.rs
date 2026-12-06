@@ -10,7 +10,8 @@
 //! (materializations, the incremental config, whitespace), the ones that must fail
 //! (unparseable SQL, cycles), and CTEs named like the model they read (the dbt import
 //! CTE, an ordinary edge) or like a model they do not read (a shadow, which the
-//! engine cannot tell from a read and answers with a full rebuild).
+//! engine cannot tell from a read and answers with a full rebuild). And the warehouse,
+//! which decides how names are read: a model re-cased, and the warehouse changed.
 //!
 //! The run ends by asserting it exercised the incremental path, a real downstream
 //! closure, and each kind of fallback. A differential test that quietly always fell
@@ -20,10 +21,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use freshet_core::{Model, Project};
-use freshet_embed::build_project_with_hints;
+use freshet_embed::with_hints;
 use freshet_fingerprint::AstFingerprinter;
 use freshet_incremental::IncrementalConfig;
-use freshet_sql::Catalog;
+use freshet_sql::{build_project_taking, Catalog, Folding, Undeclared, UndeclaredTable, UndeclaredTables};
 use serde_json::json;
 
 use crate::{parse_materializations, ProjectCache, Request, Response};
@@ -44,6 +45,8 @@ fn an_incremental_reload_is_byte_identical_to_a_full_rebuild_across_random_edits
         let cache = ProjectCache::new();
         let mut accepted = Accepted::empty();
         let mut loaded = false;
+        // Its own stream, so which reloads are strict leaves the edits as they were.
+        let mut coin = Rng(seed ^ 0x5717_c74e);
         for step in 0..STEPS {
             let mut edits = Vec::new();
             if step > 0 {
@@ -52,7 +55,8 @@ fn an_incremental_reload_is_byte_identical_to_a_full_rebuild_across_random_edits
                     edits.push(world.edit(&mut rng));
                 }
             }
-            let context = Context { seed, step, edits };
+            let strict = coin.percent(25);
+            let context = Context { seed, step, edits, strict };
             loaded |= check(&cache, &world, &mut accepted, &context, &mut tally);
         }
         tally.projects_loaded += usize::from(loaded);
@@ -73,7 +77,19 @@ fn check(
     let models: Vec<(String, String)> = world.models.iter().map(|m| (m.name(), m.sql())).collect();
     let hints =
         parse_materializations(world.hints.clone()).expect("the generator writes valid materializations");
-    let expected = build_project_with_hints(&models, &world.sources, &hints);
+    // What the daemon must answer: the full build's project, or its error; and under
+    // `strict_refs` the strict build's refusal, worded as the strict build words it.
+    // Names read as the world's warehouse reads them.
+    let folding = freshet_embed::folding_of(world.warehouse).expect("the generator names known warehouses");
+    let built = build_project_taking(&models, &world.sources, Some(Undeclared::External), folding, |_, _| {});
+    let undeclared = built.as_ref().map(|built| built.undeclared.clone()).unwrap_or_default();
+    let expected = match built {
+        Ok(_) if ctx.strict && !undeclared.is_empty() => {
+            Err(format!("build_project: {}", UndeclaredTables(undeclared.clone())))
+        }
+        Ok(built) => Ok(with_hints(built.project, &hints)),
+        Err(e) => Err(format!("build_project: {e}")),
+    };
     let incremental: IncrementalConfig =
         serde_json::from_value(world.incremental.clone()).expect("the generator writes valid configs");
     let before = cache.revision();
@@ -82,17 +98,44 @@ fn check(
         sources: world.sources.clone(),
         materializations: world.hints.clone(),
         incremental,
+        strict_refs: ctx.strict,
+        costs: None,
+        warehouse: world.warehouse.map(str::to_string),
     });
     let context = || ctx.describe(world, &models);
 
     match (expected, response) {
         (
             Ok(full),
-            Response::Reloaded { revision, models: count, reparsed, full_rebuild, full_rebuild_reason },
+            Response::Reloaded {
+                revision,
+                models: count,
+                reparsed,
+                full_rebuild,
+                full_rebuild_reason,
+                warnings,
+                strict_refs,
+                warehouse,
+            },
         ) => {
+            assert_eq!(strict_refs, ctx.strict, "the answer says whether it was strict\n{}", context());
+            assert_eq!(warehouse.as_deref(), world.warehouse, "the answer names the warehouse it read\n{}", context());
             let want = dump(&full);
             assert_eq!(dump(&project(cache)), want, "incremental project != full rebuild\n{}", context());
             assert_eq!(count, full.len(), "{}", context());
+
+            // The undeclared tables it keeps are the full build's, on either path, so a
+            // strict reload later refuses exactly what the strict build would; and it
+            // warns about the near misses, as the CLI does.
+            let kept = cache.inner.read().unwrap().built.as_ref().expect("a reload succeeded").undeclared_in_order(&models);
+            assert_eq!(kept, undeclared, "undeclared tables != full build\n{}", context());
+            let near: Vec<&UndeclaredTable> = undeclared.iter().filter(|t| !t.candidates.is_empty()).collect();
+            assert_eq!(warnings.len(), near.len(), "{warnings:?}\n{}", context());
+            for (warning, table) in warnings.iter().zip(near) {
+                assert!(warning.starts_with(&table.to_string()), "{warning}\n{}", context());
+            }
+            tally.undeclared_kept += usize::from(!undeclared.is_empty());
+            tally.warned += usize::from(!warnings.is_empty());
 
             // The plan fingerprints from the daemon's cache of SQL halves; it must be
             // exactly what fingerprinting the full build from scratch gives. The case
@@ -100,7 +143,7 @@ fn check(
             // its columns or dependencies, so the run counts it.
             assert_eq!(
                 planned_fingerprints(cache),
-                AstFingerprinter::new().fingerprint_project(&full),
+                AstFingerprinter::new().folding(folding).fingerprint_project(&full),
                 "cached fingerprints != from scratch\n{}",
                 context()
             );
@@ -116,7 +159,8 @@ fn check(
                 .count();
 
             // The revision moves exactly when what plans read moved.
-            let changed = want != accepted.dump || world.incremental != accepted.incremental;
+            let changed =
+                want != accepted.dump || world.incremental != accepted.incremental || folding != accepted.folding;
             assert_eq!(revision, before + u64::from(changed), "revision\n{}", context());
 
             let edited = models
@@ -129,6 +173,12 @@ fn check(
                 *tally.full.entry(reason).or_default() += 1;
             } else {
                 assert_eq!(full_rebuild_reason, None, "{}", context());
+                // The case only the incremental path's own check covers: an edited
+                // model's undeclared table, found without the full build.
+                let edited_reads_undeclared = undeclared.iter().any(|t| {
+                    accepted.project.get(&t.model).is_none_or(|m| models.iter().any(|(n, s)| *n == t.model && m.sql != *s))
+                });
+                tally.undeclared_incremental += usize::from(edited_reads_undeclared);
                 // Every edited model is re-analyzed, and nothing is when nothing was.
                 assert!(reparsed >= edited && reparsed <= count, "reparsed {reparsed}\n{}", context());
                 assert_eq!(reparsed == 0, edited == 0, "reparsed {reparsed}\n{}", context());
@@ -138,17 +188,20 @@ fn check(
                     _ => tally.edited_only += 1,
                 }
             }
-            *accepted = Accepted { dump: want, incremental: world.incremental.clone(), project: full };
+            *accepted = Accepted { dump: want, incremental: world.incremental.clone(), project: full, folding };
             true
         }
-        (Err(e), Response::Error { message }) => {
-            assert_eq!(message, format!("build_project: {e}"), "{}", context());
+        (Err(want), Response::Error { message }) => {
+            assert_eq!(message, want, "{}", context());
+            if message.contains("neither a model nor a declared source") {
+                tally.strict_refused += 1;
+            }
             assert_eq!(cache.revision(), before, "a failed reload keeps the revision\n{}", context());
             let kept = dump(&project(cache));
             assert_eq!(kept, accepted.dump, "a failed reload keeps the project\n{}", context());
             assert_eq!(
                 planned_fingerprints(cache),
-                AstFingerprinter::new().fingerprint_project(&accepted.project),
+                AstFingerprinter::new().folding(accepted.folding).fingerprint_project(&accepted.project),
                 "cached fingerprints after a failed reload\n{}",
                 context()
             );
@@ -208,12 +261,19 @@ struct Accepted {
     dump: String,
     incremental: serde_json::Value,
     project: Project,
+    /// How its names were read.
+    folding: Folding,
 }
 
 impl Accepted {
-    /// A new cache: no models, the default config.
+    /// A new cache: no models, the default config, names as written.
     fn empty() -> Self {
-        Self { dump: String::new(), incremental: empty_config(), project: Project::default() }
+        Self {
+            dump: String::new(),
+            incremental: empty_config(),
+            project: Project::default(),
+            folding: Folding::AsWritten,
+        }
     }
 }
 
@@ -221,11 +281,15 @@ struct Context {
     seed: u64,
     step: usize,
     edits: Vec<&'static str>,
+    /// Whether this reload asked for `strict_refs`.
+    strict: bool,
 }
 
 impl Context {
     fn describe(&self, world: &World, models: &[(String, String)]) -> String {
-        let mut out = format!("seed {} step {} after {:?}\n", self.seed, self.step, self.edits);
+        let strict = if self.strict { ", strict" } else { "" };
+        let mut out = format!("seed {} step {} after {:?}{strict}\n", self.seed, self.step, self.edits);
+        writeln!(out, "warehouse {:?}", world.warehouse).unwrap();
         writeln!(out, "sources {:?}", world.sources).unwrap();
         writeln!(out, "hints {:?}", world.hints).unwrap();
         for (name, sql) in models {
@@ -253,6 +317,14 @@ struct Tally {
     /// Models a reload kept the SQL of while their columns or dependencies moved: the
     /// fingerprints a cache of SQL halves would get wrong if it cached the rest too.
     same_sql_new_shape: usize,
+    /// Successful reloads whose project reads an undeclared table, and those among them
+    /// that warned of a near miss.
+    undeclared_kept: usize,
+    warned: usize,
+    /// Incremental reloads in which an edited model reads an undeclared table.
+    undeclared_incremental: usize,
+    /// Strict reloads refused over an undeclared table.
+    strict_refused: usize,
 }
 
 impl Tally {
@@ -264,6 +336,10 @@ impl Tally {
         assert!(self.untouched >= 50, "too few reloads without an SQL edit: {self:#?}");
         assert!(self.rejected >= 20, "too few rejected reloads: {self:#?}");
         assert!(self.same_sql_new_shape >= 50, "too few models kept their SQL and moved their shape: {self:#?}");
+        assert!(self.undeclared_kept >= 100, "too few projects reading an undeclared table: {self:#?}");
+        assert!(self.undeclared_incremental >= 15, "too few edited models reading one incrementally: {self:#?}");
+        assert!(self.warned >= 50, "too few near-miss warnings: {self:#?}");
+        assert!(self.strict_refused >= 40, "too few strict refusals: {self:#?}");
         let reason = |needle: &str| -> usize {
             self.full.iter().filter(|(r, _)| r.contains(needle)).map(|(_, n)| n).sum()
         };
@@ -273,6 +349,7 @@ impl Tally {
         assert!(reason("model names") >= 20, "too few model-set fallbacks: {self:#?}");
         assert!(reason("sources") >= 20, "too few sources fallbacks: {self:#?}");
         assert!(reason("outside its depends_on") >= 10, "too few shadowing-CTE fallbacks: {self:#?}");
+        assert!(reason("warehouse") >= 10, "too few warehouse fallbacks: {self:#?}");
     }
 }
 
@@ -371,6 +448,9 @@ struct GenModel {
     pad: usize,
     /// Rendered as SQL that does not parse.
     broken: bool,
+    /// Rendered in upper case, names and all: the same model on a warehouse that folds
+    /// names, and new output column names on one that does not.
+    shout: bool,
 }
 
 /// A top-level CTE that takes the name of the model's `from`.
@@ -422,6 +502,9 @@ impl GenModel {
             sql.push_str(" where t1.c1 > 0");
         }
         sql.push_str(&" ".repeat(self.pad));
+        if self.shout {
+            sql.make_ascii_uppercase();
+        }
         sql
     }
 
@@ -453,6 +536,8 @@ struct World {
     hints: BTreeMap<String, String>,
     incremental: serde_json::Value,
     next_id: usize,
+    /// The reload's `warehouse`: none, or one that folds names down or up.
+    warehouse: Option<&'static str>,
 }
 
 fn columns(indices: &[usize]) -> Vec<String> {
@@ -479,6 +564,7 @@ impl World {
             hints: BTreeMap::new(),
             incremental: empty_config(),
             next_id: 0,
+            warehouse: None,
         };
         for _ in 0..3 + rng.below(8) {
             world.add_model(rng);
@@ -515,7 +601,7 @@ impl World {
         let items = (0..1 + rng.below(3)).map(|_| Item::random(rng)).collect();
         let import_cte = rng.percent(15).then(|| Cte::random(rng));
         let filter = rng.percent(20);
-        self.models.push(GenModel { id, from, join, items, import_cte, filter, pad: 0, broken: false });
+        self.models.push(GenModel { id, from, join, items, import_cte, filter, pad: 0, broken: false, shout: false });
     }
 
     /// Apply one random edit and name it.
@@ -609,6 +695,14 @@ impl World {
             83..=92 => {
                 self.repair();
                 "repair"
+            }
+            93..=95 => {
+                self.models[i].shout = !self.models[i].shout;
+                "re-case a model"
+            }
+            96..=97 => {
+                self.warehouse = [None, Some("postgres"), Some("snowflake")][rng.below(3)];
+                "change the warehouse"
             }
             _ => "nothing",
         }

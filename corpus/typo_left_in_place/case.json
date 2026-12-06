@@ -1,0 +1,10 @@
+{
+  "edit": "stg_orders upper-cases status; report still reads stg_ordrs, the stale misspelled table",
+  "must": {
+    "stg_orders": "status is upper-cased",
+    "order_status": "it outputs status"
+  },
+  "warnings": [
+    "undeclared_table report stg_ordrs"
+  ]
+}

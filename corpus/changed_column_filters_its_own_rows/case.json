@@ -1,0 +1,19 @@
+{
+  "edit": "stg_orders divides by 10 instead of 100 in a CTE, and its own WHERE, unedited, filters on the result",
+  "must": {
+    "stg_orders": "order 2's amount is 30 now, over 5, so the WHERE keeps it: its rows change",
+    "order_status": "it gains order 2",
+    "revenue": "it sums amount"
+  },
+  "over": {
+    "engine": {
+      "customers_with_orders": "amount feeds stg_orders' own WHERE, which decides its rows, so every column of stg_orders counts as changed, and customers_with_orders reads it"
+    },
+    "funnel": {
+      "customers_with_orders": "amount feeds stg_orders' own WHERE, which decides its rows, so every column of stg_orders counts as changed, and customers_with_orders reads it"
+    },
+    "dbt": {
+      "customers_with_orders": "amount feeds stg_orders' own WHERE, which decides its rows, so every column of stg_orders counts as changed, and customers_with_orders reads it"
+    }
+  }
+}

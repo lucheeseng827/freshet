@@ -1,0 +1,18 @@
+{
+  "edit": "stg_orders doubles amount_cents; report reads elsewhere.stg_orders, another schema's table that shares its name",
+  "must": {
+    "stg_orders": "amount_cents doubles",
+    "revenue": "it sums amount_cents"
+  },
+  "over": {
+    "engine": {
+      "report": "a table is resolved by its last identifier, so elsewhere.stg_orders reads as the model stg_orders"
+    },
+    "funnel": {
+      "report": "a table is resolved by its last identifier, so elsewhere.stg_orders reads as the model stg_orders"
+    },
+    "dbt": {
+      "report": "its depends_on is freshet-sql's reading of the SQL, and a table is resolved by its last identifier, so elsewhere.stg_orders reads as the model stg_orders"
+    }
+  }
+}

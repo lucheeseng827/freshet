@@ -1,0 +1,7 @@
+{
+  "edit": "report read stg_ordrs, a stale table under a misspelled name, and now reads stg_orders",
+  "must": {
+    "report": "it reads another table"
+  },
+  "over": {}
+}

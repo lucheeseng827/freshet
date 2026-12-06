@@ -1,0 +1,127 @@
+# The adversarial plan corpus
+
+Edits whose right plan is known, run through every planner Freshet ships. A plan
+that leaves out a model that must rebuild fails the build, and so does a plan that
+grows.
+
+Each case is one edit to a small project, chosen because a planner could get it
+wrong: a misspelled reference, a renamed model or column, reordered columns, a
+widened type, `select *` taking a new column, a CTE named like a model, an
+identifier quoted or in another case, a comment, a whole row read as one value. Each
+says which models the edit really changes, and PostgreSQL checks that it says right.
+
+## A case
+
+```
+<case>/
+  case.json        the edit, what must rebuild and why, what each planner rebuilds besides
+  before/          the project before the edit: one model per *.sql, sources.json, and
+                   project.json, which names the warehouse: postgres, the oracle's
+  after/           the project after it
+  seed.sql         rows for the tables the models read, for the oracle
+  seed.after.sql   optional: the after side's rows, when the edit changes a source's columns
+```
+
+`before/` and `after/` are ordinary projects. `diff -r before after` is the edit, and
+this is the engine's plan for it:
+
+```sh
+freshet plan --project before --state /tmp/s.json --commit
+freshet plan --project after --state /tmp/s.json
+```
+
+`case.json`:
+
+```json
+{
+  "edit": "stg_orders renames amount_cents to amount and revenue reads the new name, keeping its own output",
+  "must": {
+    "stg_orders": "a column is named amount, not amount_cents"
+  },
+  "over": {
+    "engine": {
+      "order_status": "amount_cents is gone, renamed, and a reference to its old name could now mean another column, so every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "its SQL names amount now, which a fingerprint cannot tell from a change to what it computes"
+    }
+  }
+}
+```
+
+- **`must`**: every model whose relation differs after the edit, each with the
+  reason. A relation differs when its rows, its column names, their order or their
+  types do, or when it did not exist before. Nothing else is in it: a model whose SQL
+  changed but whose relation is the same (it reads a renamed upstream, it gained a
+  comment) is not.
+- **`over.<planner>`**: the models that planner rebuilds although they do not
+  change, each with the reason it cannot tell. It is the record of what is left to
+  improve, and what makes a plan that grows visible.
+- **`warnings`**: the after plan's warnings, as `code model table`, checked for the
+  planners that report them. Left out when there are none.
+
+## The planners
+
+| planner | test | how a case runs |
+|---|---|---|
+| `engine` | `crates/freshet-cli/tests/corpus.rs` | the `freshet` binary: `plan --commit` on `before/`, then `plan --json` on `after/` against that state, which narrows a redefined model to the columns its edit reaches with the shapes `before/`'s commit kept. The daemon fingerprints and narrows the same way. |
+| `funnel` | `crates/freshet-embed/tests/corpus.rs` | the JSON funnel the C ABI, WASM and Python bindings call: `before/` planned cold, `after/` against the `next_state` it returned, with `project.json`'s warehouse on each request. |
+| `dbt` | `crates/freshet-dbt/tests/corpus.rs` | `freshet explain`'s reading of a dbt project, from a manifest built for each side, with `project.json`'s warehouse as its adapter: the same column proof, against the previous manifest's SQL instead of a state's shapes. Each model's `depends_on` is freshet-sql's reading of its SQL, where dbt's would come from its `ref()` calls. |
+
+## The verdicts
+
+A planner's plan must be its case's `must` plus its `over`, exactly:
+
+- **UNSOUND**: a `must` model is not planned, so the warehouse would keep a wrong
+  table. Fix the planner, never the case.
+- **GREW**: a model is planned that the case does not explain. A regression, unless
+  the planner was changed to plan it on purpose; then record it under `over` with
+  the reason.
+- **IMPROVED**: an `over` model is no longer planned. Delete it from `over`, so the
+  plan cannot grow back unnoticed.
+- **WARNINGS**: the plan warns differently from the case's list.
+
+Every problem in every case is reported at once. Each planner also prints one line
+per case: how many models must rebuild, and which others it plans.
+
+## The oracle
+
+`must` is checked, not trusted. With a live PostgreSQL, a test builds each side
+from the case's seed rows, every model as a table, upstreams first, and compares
+every model's relation: its columns in order with their exact types, then its rows
+as a multiset. The models that differ, or exist only after, must be the case's
+`must` exactly. So a seed has to show every change the case claims: rows on which an
+edit makes no difference prove nothing about it.
+
+```sh
+FRESHET_PG_URL=postgresql://postgres@127.0.0.1:5432/postgres \
+  cargo test -p freshet-cli --test corpus -- --ignored
+```
+
+It needs `psql` on `PATH`. Each case builds into two schemas of its own, and drops
+them after, with any other schema its seed made.
+
+Truth is PostgreSQL's: an unquoted identifier folds to lower case, and a quoted one
+is exact. So every case says it runs on PostgreSQL, in each side's `project.json`,
+and the planners read names as it does. One case does not, `warehouse_not_declared`,
+to keep what a project that does not say costs: its names are compared as written.
+A case whose answer would differ on another warehouse says so in its reasons.
+
+## Adding a case
+
+1. Copy the nearest case, and edit `before/` and `after/` until `diff -r` shows the
+   one edit. Keep their `project.json`: the oracle is PostgreSQL.
+2. Write `seed.sql` rows on which the edit changes what it should.
+3. Write `must` from the edit alone, then run the oracle. If it disagrees, the case
+   is wrong, not PostgreSQL.
+4. Run the three planners' tests. A `GREW` is a model the planner cannot tell is
+   unchanged: record it under that planner's `over`, with the reason. An `UNSOUND`
+   is a planner bug.
+
+The three planners' tests run with every `cargo test --workspace`; the oracle runs
+wherever `FRESHET_PG_URL` is set.
+
+## What it does not cover
+
+One code edit per case, planned whole. Partition scoping, lookback windows,
+restatements and the ledger's recovery have their own tests (`freshet-incremental`,
+`freshet-embed`), and lineage over random projects has its own live-PostgreSQL
+oracle (freshet-sql's `tests/pg_oracle.rs`).

@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use freshet_core::{plan_backfill, BackfillReason, Materialization};
+use freshet_sql::Folding;
 use serde::Serialize;
 
 use crate::artifacts::{Manifest, Node, RunResults};
@@ -158,12 +159,16 @@ pub fn explain(
     artifacts: Artifacts,
 ) -> ExplainReport {
     // With a baseline, one basis per model for both sides: compiled SQL only where both
-    // manifests have it, so the two fingerprints are of comparable text.
+    // manifests have it, so the two fingerprints are of comparable text. And one reading
+    // of names: the adapter's, where both were compiled for it; as written otherwise.
     let (cur, prev) = match state {
-        Some(prev_m) => (
-            DbtProject::build_with(current, &|n| shared_basis(n, prev_m)),
-            Some(DbtProject::build_with(prev_m, &|n| shared_basis(n, current))),
-        ),
+        Some(prev_m) => {
+            let folding = if current.folding() == prev_m.folding() { current.folding() } else { Folding::AsWritten };
+            (
+                DbtProject::build_with(current, &|n| shared_basis(n, prev_m), folding),
+                Some(DbtProject::build_with(prev_m, &|n| shared_basis(n, current), folding)),
+            )
+        }
         None => (DbtProject::build(current), None),
     };
 
@@ -539,6 +544,7 @@ impl ExplainReport {
             let _ = writeln!(out, "  changed ({}):", c.changed.len());
             for m in &c.changed {
                 let cols = match &m.columns {
+                    Some(cols) if cols.is_empty() => " — no column's values".to_string(),
                     Some(cols) => format!(" — only [{}]", cols.join(", ")),
                     None => String::new(),
                 };

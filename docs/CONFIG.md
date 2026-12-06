@@ -38,7 +38,7 @@ subcommand in `--help`, and refuses a `--state` URL by name.
 | `restate` | `--expect-version <N\|none>` | version | none | Requires `--state` (hosted): write the ledger only if the state is still at `N`. After recording, `restate` prints the version to settle against. |
 | `fingerprint` | — | | | Print each model's AST-canonical fingerprint and its scheme (`AstV2`, or `Text` for SQL that failed to parse — fallbacks are listed on stderr). State written under an older scheme is reconciled, not rebuilt: a model whose fingerprint differs only in spelling is re-keyed on the next commit. |
 | `graph` | — | | | Print the models in topological order; exits non-zero naming the cycle if there is one. |
-| `cost record` | `--model <M> --value <X>` | name, number | required | Record what one run of model `M` cost, in `costs.json`'s unit. The model must exist (`M.sql`). The last 20 runs of each kind are kept. |
+| `cost record` | `--model <M> --value <X>` | name, number | required | Record what one run of model `M` cost, in `costs.json`'s unit. The model must exist (`M.sql`). The last 20 runs of each kind are kept. Takes an exclusive lock on `.costs.json.lock` beside the record, the one `freshet-dagster` and `freshet-airflow` take, so a run recorded by hand and one a job records at the same moment both stay (on Linux and macOS, where both sides lock; not reliably on network filesystems). |
 | `cost record` | `--partitions <N>` | integer | none | A partition-scoped run of `N` partitions, kept as its cost per partition. Omit for a whole rebuild. |
 | `cost record` | `--unit <U>` | text | none | The unit (`seconds`, `credits`, `bytes`, …): required for the first run recorded, and must match it afterwards. One file holds one unit; Freshet converts nothing. |
 | `history` | `--state <URL>` | URL | required | List hosted state's commits, newest first: each one's version, time, the models it changed and removed and the ledgers it moved (the server's diff), and the committer's context. A state file keeps no history and is refused, saying so. |
@@ -52,6 +52,7 @@ subcommand in `--help`, and refuses a `--state` URL by name.
 | `submit` | `--no-graph` | switch | off | Omit the project graph from the request. Smaller body; the consumer then cannot report what the plan *skipped* (e.g. "2 of 4 models — 50% pruned"), because only the graph carries the denominator. |
 | `submit` | `--dry-run` | switch | off | Print the request body and exit; opens no socket. Makes `--to` optional. |
 | `submit` | `--header 'NAME: VALUE'` | repeatable | none | Extra request headers, e.g. `--header 'Authorization: Bearer …'`. The route creates runs, so a real consumer will want auth; freshet adds none of its own. |
+| `submit` | `--links <FILE>` | path | none | Write where the consumer shows the plan to FILE, as `{"url", "model_url"}`, for the orchestrator that runs it to link each task back to its model. See [Where the plan is shown](#where-the-plan-is-shown). Refused with `--dry-run`, which sends nothing and is told nothing. |
 | `move` | `--from <DIALECT>`, `--to <DIALECT>` | `postgres` \| `snowflake` \| `bigquery` \| `databricks` \| `redshift` | required | Render a move of the project from one warehouse to another, partition by partition: each unit's **unload** (the source's own export, or DuckDB on Postgres), **load** (replacing the unit's rows on the target) and what a **parity** check compares on each side. Executes nothing. |
 | `move` | `--stage <URI>` | `s3://…/`, `gs://…/`, `file:///…/` | required | The move's own prefix; every unit is one directory directly under it (`<model>.<column>=<key>/`). A stage either side cannot reach is refused before anything is rendered. |
 | `move` | `--partitions <KEY,…>` | comma-list | none | Move each incremental model that declares a `partition_column` one unit per key; `YYYY-MM-DD..YYYY-MM-DD` is every day between, both included. Without it, every model moves whole. Tables always move whole; views never move (the target gets them by being planned for). |
@@ -71,6 +72,41 @@ later `plan --commit`.
 An empty plan makes `submit` exit 0 without opening a socket. "Nothing to
 rebuild" is the planner's *good* outcome, and a caller planning on every commit
 hits it constantly.
+
+### Where the plan is shown
+
+A consumer that keeps plans (one that holds them for a person to review, say) may
+say where it shows one, in its reply: `url`, the plan's own page, and `model_url`,
+one model's place in it, with `{model}` standing for the model's name. `submit`
+prints the first:
+
+```text
+submitted 12 model(s) -> run pln_3f…
+plan: https://plans.example/#/plans/pln_3f…
+```
+
+and `--links FILE` writes both, `null` where the consumer named none:
+
+```json
+{"url": "https://plans.example/#/plans/pln_3f…", "model_url": "https://plans.example/#/plans/pln_3f…/{model}"}
+```
+
+The orchestrator that runs the plan reads that file and links each task to its
+model, the name put in percent-encoded: `freshet_plan.links.PlanLinks`, and
+`links=` on `freshet-airflow`'s `build_dag` (each task's `doc_md`) and
+`freshet-dagster`'s `build_job` (each op's description and materializations);
+dagron-state takes it as `dagron-state envelope --links FILE` (each task's
+`FRESHET_PLAN_URL`, and the explanation). Without `model_url`, a task links to the
+plan's page.
+
+A link is taken only if it is an absolute `http`/`https` URL with nothing in it that
+would end it early where a runner shows it (whitespace, a control character, `<`,
+`>`, `"` or a backtick), and a `model_url` only with `{model}` in it. Anything else
+the reply names there is said on stderr (`not linked: …`) and never written: the
+consumer's reply is not trusted to be a link. `--links` removes FILE when `submit`
+starts and writes it on every submit that succeeds, an empty plan's included (both
+`null`), so a file left from an earlier run is never read as this one's; a submit
+that fails leaves none.
 
 **Exit status.** `0` success; `1` an error, or a plan refused by `--budget`; `2` a
 usage error (clap); **`3` hosted state moved** — a commit that lost its
@@ -127,8 +163,9 @@ Read by `load_project` (`freshet-cli/src/main.rs`):
 |---|---|---|---|
 | `*.sql` | ≥ 1 | one model per file | The model's SQL; the file stem is the model name. |
 | `sources.json` | no | `{"raw": ["a","b"], "events": []}` | Source-table schemas for wildcard expansion / unqualified-ref resolution (freshet-sql's `Catalog`). Declaring a table is also what makes it external under `--strict-refs`; `[]` declares it without its columns, which are then unknown (`*` over it is refused, never expanded to nothing). |
-| `costs.json` | no | `{"unit": "seconds", "models": {"stg": {"full": [12.4], "partition": [0.8]}}}` | What the team's own runs cost, written by `freshet cost record`, never sent anywhere. With it, `plan` and `restate` print a measured estimate beside the rate card: each model at the median of its own runs (a whole rebuild, or per partition times the partitions planned), the rest extrapolated at the project's measured rate per CU, and the share that was measured stated. `--json` does not carry it. |
+| `costs.json` | no | `{"unit": "seconds", "models": {"stg": {"full": [12.4], "partition": [0.8]}}}` | What the team's own runs cost, written by `freshet cost record`, and sent nowhere but the team's own plans. Runners keep it too, in seconds: `freshet-dagster`'s and `freshet-airflow`'s `record_costs`, and a dagron rebuild read back by `dagron-state costs` into `freshet cost record`. With it, `plan` and `restate` print a measured estimate beside the rate card: each model at the median of its own runs (a whole rebuild, or per partition times the partitions planned), the rest extrapolated at the project's measured rate per CU, and the share that was measured stated. The plan `submit` sends carries it as `cost.measured` (contract v7); `plan --json` carries no effort map, so not there. A record with no unit or a negative run is an error. |
 | `materializations.json` | no | `{"stg": "incremental"}` | Materialization hints per model: `table` \| `view` \| `incremental` (case-insensitive; anything else is an error). Without a hint everything defaults to `table` and **nothing is partition-scopable**. |
+| `project.json` | no | `{"warehouse": "postgres"}` | The warehouse the project runs on: `postgres`, `redshift`, `snowflake`, `bigquery` or `databricks` (case-insensitive). Names are then compared as that warehouse reads them, in the fingerprint, the column proof and lineage alike: PostgreSQL and Redshift fold an unquoted name to lower case and Snowflake to upper, so `select ID from Orders` is the same model as `select id from orders` and re-casing it rebuilds nothing, while a quoted name stays exact; BigQuery and Databricks compare names as written. A folded name reads every model and source spelled like it in any case, so `from stg` beside models `stg` and `STG` depends on both. Without it every name is compared as written, as before. Declaring a warehouse for the first time rebuilds, once, only the models whose output names it respells, and what reads them: on PostgreSQL and Redshift those that write one in upper case (`select ID` makes `id`), and on Snowflake, which stores names in upper case, those that write one in lower case (`select id` makes `ID`), which is most projects' every model. An unknown warehouse or any other field is an error, for every command that loads the project. `freshet-dbt` reads the same from the manifest's `metadata.adapter_type`. |
 
 ### `incremental.json` (optional) — partitions and replace declarations
 
@@ -298,13 +335,15 @@ config file; one environment variable, `FRESHET_SERVE_TOKEN`, and the rest are f
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--project <DIR>` | none | The `.sql` models to load at startup (file stem = model name). Without it the daemon starts empty and waits for a `reload`. |
+| `--project <DIR>` | none | The `.sql` models to load at startup (file stem = model name), and its `project.json`, as above. Without it the daemon starts empty and waits for a `reload`. |
 | `--sources <FILE>` | none | Source-table schemas, as `sources.json` above. |
 | `--materializations <FILE>` | none | Materialization hints, as `materializations.json` above. Only `incremental` models are partition-scopable. |
+| `--costs <FILE>` | none | What the team's runs cost, as `costs.json` above. A plan or restatement that asks for `include_cost` then carries `cost.measured`, the effort map in the team's unit (contract v7). A record with no unit or a negative run refuses the load. A file that does not exist yet is no record, as for `freshet plan`; under `--watch` it is read once written, and dropped if removed. |
 | `--incremental <FILE>` | none | Per-model incremental declarations; the daemon reads the `replace` half. |
+| `--strict-refs` | off | Refuse every reload whose project reads a table that is neither a model nor declared in `--sources`, `--project`'s and `--watch`'s included, whatever a `reload` request says: as `freshet --strict-refs`, a typo is an error naming the models and sources one edit from it, and the last good project keeps serving (at startup, the daemon exits). Without it such a table is planned as external, and one a single edit from a model or source is printed as a warning and carried in the reload's `warnings`. **Turn it on in CI.** |
 | `--port <N>` | `8788` | TCP port. |
 | `--host <ADDR>` | `127.0.0.1` | Bind address. Anything but loopback without `FRESHET_SERVE_TOKEN` prints a warning that anyone who can reach it can use it. |
-| `--watch` | off | Needs `--project`. Reload from disk whenever its `.sql` files, or the `--sources` / `--materializations` / `--incremental` files, change and then stay quiet for 250 ms. A watched reload is a `reload`: it reparses only what changed, a failed one (SQL caught mid-edit) keeps the previous project serving and says so on stderr, and a plan staged before an edit a plan would see can no longer commit. Through a Docker bind mount it relies on the host forwarding file events (Linux does; Docker Desktop's mounts may not). |
+| `--watch` | off | Needs `--project`. Reload from disk whenever its `.sql` files or `project.json`, or the `--sources` / `--materializations` / `--incremental` / `--costs` files, change and then stay quiet for 250 ms. A watched reload is a `reload`: it reparses only what changed, a failed one (SQL caught mid-edit) keeps the previous project serving and says so on stderr, and a plan staged before an edit a plan would see can no longer commit. Through a Docker bind mount it relies on the host forwarding file events (Linux does; Docker Desktop's mounts may not). |
 | `FRESHET_SERVE_TOKEN` (env) | unset | A bearer token. Set, `POST /rpc` answers only requests carrying `Authorization: Bearer <token>` (compared in constant time) and refuses the rest with a 401 and a JSON error body; `GET /healthz` stays open for liveness probes and reveals only the revision. Set but empty is a startup error. It is plain HTTP: terminate TLS in front of the daemon when the token crosses a network. |
 
 Two routes: `POST /rpc` takes one request object (`{"op":"plan"}`, `restate`,

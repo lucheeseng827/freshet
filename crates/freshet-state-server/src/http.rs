@@ -33,7 +33,7 @@ pub const MAX_LIMIT: usize = 100;
 
 /// The fields a snapshot carries. A commit with any other is refused: storing it
 /// without them would drop them for good.
-const SNAPSHOT_FIELDS: [&str; 2] = ["fingerprints", "watermarks"];
+const SNAPSHOT_FIELDS: [&str; 3] = ["fingerprints", "watermarks", "shapes"];
 
 /// Who may do what.
 #[derive(Clone, Default)]

@@ -194,6 +194,18 @@ def test_command_template_builds_bash_operators_that_airflow_still_templates():
     ), "Airflow rendered ds, and the braces in '{}'::jsonb came through untouched"
 
 
+def test_with_links_the_dag_doc_links_the_plan_and_each_task_its_model():
+    dag = build_dag(
+        fixture("handwritten_v4_sql.json"),
+        dag_id="linked",
+        conn_id="wh",
+        links={"url": "https://review.example.com/#/plans/p7",
+               "model_url": "https://review.example.com/#/plans/p7/{model}"},
+    )
+    assert "[The plan](<https://review.example.com/#/plans/p7>)" in dag.doc_md
+    assert "[This model in the plan](<https://review.example.com/#/plans/p7/events>)" in dag.get_task("events").doc_md
+
+
 def test_task_docs_and_the_dag_doc_warn_about_widened_and_non_atomic_writes():
     dag = build_dag(fixture("handwritten_v4_sql.json"), dag_id="docs", conn_id="wh")
     user_dim = dag.get_task("user_dim")
@@ -282,3 +294,14 @@ def test_running_a_task_logs_the_planner_facts_and_warnings_before_it_executes(m
     facts = json.loads(ours[0][1][len("Freshet plan facts: "):])
     assert facts["model"] == "user_dim" and facts["sql"]["atomic"] is False
     assert "widened" in ours[1][1] and "non-atomic" in ours[2][1]
+
+
+def test_the_dag_doc_says_a_warning_about_a_model_no_task_rebuilds():
+    plan = {
+        "models": [{"name": "stg", "reason": "directly_changed", "unit": "full_model", "depends_on": []}],
+        "warnings": [{"code": "undeclared_table", "message": "model `mart` reads `stgg`: did you mean `stg`?",
+                      "model": "mart", "table": "stgg", "candidates": ["stg"]}],
+    }
+    dag = build_dag(plan, dag_id="elsewhere", command_template="true")
+    assert "WARNING" not in dag.get_task("stg").doc_md
+    assert "> - model `mart` reads `stgg`: did you mean `stg`?" in dag.doc_md

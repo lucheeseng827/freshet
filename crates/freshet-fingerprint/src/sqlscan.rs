@@ -5,22 +5,24 @@
 //! that decides *which rows* come out — `WHERE`, `JOIN … ON`, `GROUP BY`, `HAVING`,
 //! `QUALIFY`, `DISTINCT` — must count too: `select id from orders where status = 'paid'`
 //! has to rebuild when `status` changes, although no output column is computed from it.
-//! The planner core's freshet-sql, as this crate was built against, left those clauses out of
-//! lineage, which is an under-rebuild — the one error class the planner must never make.
+//! The planner core's freshet-sql, as freshet-dbt was first built against, left those
+//! clauses out of lineage, which is an under-rebuild — the one error class the planner
+//! must never make.
 //!
-//! [`scan_rows`] finds those references so project building can fold them into every
-//! output column's upstream (a filter decides the rows of every column). It does not
-//! depend on freshet-sql reporting them; where freshet-sql also does, the result is a
-//! union, and a reference only ever widens a rebuild. [`shape`] describes a query's
-//! projection so the column diff can tell an edit to one expression from an edit to the
-//! query's structure.
+//! [`scan_rows`] finds those references so freshet-dbt's project building can fold
+//! them into every output column's upstream (a filter decides the rows of every
+//! column). It does not depend on freshet-sql reporting them; where freshet-sql also
+//! does, the result is a union, and a reference only ever widens a rebuild. [`shape`]
+//! describes a query's projection so the column proof ([`crate::columns`]) can tell an
+//! edit to one expression from an edit to the query's structure. It lives here, beside
+//! the fingerprint, because `freshet plan` and freshet-dbt both narrow with it.
 //!
 //! Both are conservative the same way the rest of the crate is: a construct whose row
 //! semantics they do not model (a cross join, `NATURAL JOIN`, a table function, a
 //! positional column rename) is *reported*, and the caller falls back to model-level
 //! lineage rather than trusting a partial answer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
@@ -33,7 +35,7 @@ use sqlparser::parser::Parser;
 
 /// Parse `sql` as exactly one query — the same acceptance rule freshet-sql applies, so
 /// anything freshet-sql analyzed parses here too.
-pub(crate) fn parse_query(sql: &str) -> Option<Query> {
+pub fn parse_query(sql: &str) -> Option<Query> {
     let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
     if stmts.len() != 1 {
         return None;
@@ -42,6 +44,15 @@ pub(crate) fn parse_query(sql: &str) -> Option<Query> {
         Statement::Query(q) => Some(*q),
         _ => None,
     }
+}
+
+/// [`parse_query`], with each identifier respelled as `folding` reads it
+/// ([`freshet_sql::Folding::fold`]), as freshet-sql's build reads a project whose
+/// warehouse it knows.
+pub fn parse_folded(sql: &str, folding: freshet_sql::Folding) -> Option<Query> {
+    let mut query = parse_query(sql)?;
+    folding.fold(&mut query);
+    Some(query)
 }
 
 /// Every identifier path in `expr`, including those inside its subqueries.
@@ -113,7 +124,7 @@ fn alias_target<'a>(select: &'a Select, name: &str) -> Option<&'a Expr> {
 /// Words that parse as bare identifiers but name a date part or a niladic function,
 /// not a column: `dateadd(day, -3, current_date)`. Only consulted for an *unquoted*
 /// identifier that matched no known column — a real column named `day` still resolves.
-pub(crate) fn is_keyword_value(name: &str) -> bool {
+pub fn is_keyword_value(name: &str) -> bool {
     const WORDS: &[&str] = &[
         "year", "years", "yy", "yyyy", "quarter", "quarters", "qtr", "month", "months", "mm",
         "week", "weeks", "wk", "isoweek", "weekofyear", "weekday", "dayofweek", "dow",
@@ -130,7 +141,7 @@ pub(crate) fn is_keyword_value(name: &str) -> bool {
 
 /// A column reference in a row-deciding position.
 #[derive(Clone, Debug)]
-pub(crate) struct RowRef {
+pub struct RowRef {
     pub path: Vec<Ident>,
     /// `false` for a name that is also an output alias of the same SELECT (`GROUP BY
     /// total` where `total` is an alias). The alias's own expression is recorded as
@@ -141,7 +152,7 @@ pub(crate) struct RowRef {
 
 /// What [`scan_rows`] found.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RowScan {
+pub struct RowScan {
     pub refs: Vec<RowRef>,
     /// Output names that a CTE, derived table or set operation *computes* rather than
     /// passes through. A row-level reference to one of these cannot be traced to an
@@ -156,7 +167,7 @@ pub(crate) struct RowScan {
 /// `inlined` names CTEs that are another model's SQL, inlined by dbt — an ephemeral
 /// model compiles into its consumers as `__dbt__cte__<alias>`. Their output names are
 /// that model's own columns, which lineage already knows, so they are not derived names.
-pub(crate) fn scan_rows(query: &Query, inlined: &BTreeSet<String>) -> RowScan {
+pub fn scan_rows(query: &Query, inlined: &BTreeSet<String>) -> RowScan {
     let mut scanner = RowScanner { out: RowScan::default(), seen_root: false, inlined, output_bodies: Vec::new() };
     let _ = query.visit(&mut scanner);
     scanner.out
@@ -503,50 +514,220 @@ fn calls(expr: &Expr, is: fn(&str) -> bool) -> bool {
     finder.hit
 }
 
+/// Stands, among the names an item mentions ([`Shape::flows`]), for every column of a
+/// relation the item reads whole (`to_json(r)`, `row_to_json(r.*)`, `(select * from r)`):
+/// a change to any column reaches it. No identifier holds a NUL.
+pub const WHOLE_ROW: &str = "\0whole row";
+
+/// A comparable projection item: see [`shape`].
+#[derive(Clone, Debug)]
+pub struct Item {
+    /// The value-producing SELECT it sits in, counted in the skeleton's walk order.
+    pub select: usize,
+    /// How many items before it in that SELECT have its output name.
+    pub occurrence: usize,
+    /// Its output name.
+    pub name: String,
+    /// Its expression's text.
+    pub expr: String,
+    /// Every name its expression mentions, qualifiers included, once per mention and in
+    /// ASCII lower case, as [`Shape::mentions`] counts them.
+    pub mentions: Vec<String>,
+}
+
 /// A query's projection, laid out for comparing two versions of it.
 #[derive(Clone, Debug)]
-pub(crate) struct Shape {
-    /// The query with every *comparable* projection item's expression replaced by
-    /// `NULL` (its output name kept). Two versions with equal skeletons differ only
-    /// inside those expressions.
+pub struct Shape {
+    /// The query with every *comparable* projection item taken out of its SELECT. Two
+    /// versions with equal skeletons differ only in those items: in what they compute,
+    /// in their order, or in which there are.
     pub skeleton: String,
-    /// The comparable items, in a walk order fixed by the skeleton: output name and
-    /// expression text.
-    pub items: Vec<(String, String)>,
+    /// The comparable items, in the skeleton's walk order.
+    pub items: Vec<Item>,
     /// Every value-producing item (comparable or not): its output name and every name
-    /// its expression mentions. What a change to one item can flow into.
+    /// its expression mentions, [`WHOLE_ROW`] for a whole row. What a change to one item
+    /// can flow into.
     pub flows: Vec<(String, BTreeSet<String>)>,
+    /// A value-producing SELECT has `*` or `t.*`, so the query's output columns depend on
+    /// its inputs' columns as well as on its text.
+    pub star: bool,
+    /// Every name any expression in the query mentions, qualifiers included, in ASCII
+    /// lower case, with how many times.
+    pub mentions: BTreeMap<String, usize>,
+    /// A whole row is read somewhere other than a value-producing item: in a filter, a
+    /// join, or a subquery inside an expression's own SELECT list.
+    pub whole_rows_elsewhere: bool,
 }
 
 /// Lay out `query`'s projection, or `None` for a query the column diff does not reason
 /// about (set operations, `VALUES`).
 ///
 /// An item is *comparable* when a change to its expression changes that one column's
-/// values and nothing else: it sits in a value-producing SELECT (the query body, a CTE,
-/// a derived table — not a subquery inside an expression, whose output decides rows),
-/// the SELECT does not deduplicate or group by position, and the item's name is not
-/// used by that SELECT's own filters or groupings. Every other item stays in the
-/// skeleton, so an edit to it reads as a structural change.
-pub(crate) fn shape(query: &Query) -> Option<Shape> {
+/// values and nothing else, and adding it or moving it within its SELECT changes no
+/// row: it sits in a value-producing SELECT (the query body, a CTE, a derived table —
+/// not a subquery inside an expression, whose output decides rows), the SELECT does not
+/// deduplicate or group by position, the item does not make or collapse rows, and its
+/// name is not used by that SELECT's own filters or groupings. Every other item stays
+/// in the skeleton, so an edit to it, or moving it, reads as a structural change.
+pub fn shape(query: &Query) -> Option<Shape> {
+    let relations = relation_names(query);
+    let mut reads =
+        Reads { relations: &relations, depth: 0, exists: Vec::new(), whole_rows: 0, mentions: BTreeMap::new() };
+    let _ = query.visit(&mut reads);
     let mut masked = query.clone();
-    let mut masker = Masker { depth: 0, items: Vec::new(), flows: Vec::new(), unsupported: false };
+    let mut masker = Masker {
+        relations: &relations,
+        depth: 0,
+        selects: 0,
+        items: Vec::new(),
+        flows: Vec::new(),
+        star: false,
+        whole_rows: 0,
+        unsupported: false,
+    };
     let _ = VisitMut::visit(&mut masked, &mut masker);
     if masker.unsupported {
         return None;
     }
-    Some(Shape { skeleton: masked.to_string(), items: masker.items, flows: masker.flows })
+    Some(Shape {
+        skeleton: masked.to_string(),
+        items: masker.items,
+        flows: masker.flows,
+        star: masker.star,
+        mentions: reads.mentions,
+        whole_rows_elsewhere: reads.whole_rows > masker.whole_rows,
+    })
 }
 
-struct Masker {
+/// Every name a relation goes by in `query`: CTEs, tables (by their last identifier),
+/// aliases. In ASCII lower case.
+fn relation_names(query: &Query) -> BTreeSet<String> {
+    struct Names(BTreeSet<String>);
+    impl Visitor for Names {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
+                self.0.insert(cte.alias.name.value.to_ascii_lowercase());
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, .. } = tf {
+                self.0.extend(name.0.last().map(|i| i.value.to_ascii_lowercase()));
+            }
+            let alias = match tf {
+                TableFactor::Table { alias, .. }
+                | TableFactor::Derived { alias, .. }
+                | TableFactor::NestedJoin { alias, .. }
+                | TableFactor::TableFunction { alias, .. }
+                | TableFactor::Function { alias, .. }
+                | TableFactor::UNNEST { alias, .. }
+                | TableFactor::JsonTable { alias, .. }
+                | TableFactor::Pivot { alias, .. }
+                | TableFactor::Unpivot { alias, .. }
+                | TableFactor::MatchRecognize { alias, .. } => alias,
+            };
+            self.0.extend(alias.as_ref().map(|a| a.name.value.to_ascii_lowercase()));
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names(BTreeSet::new());
+    let _ = query.visit(&mut names);
+    names.0
+}
+
+/// Counts the whole rows read and the names mentioned in whatever it visits.
+///
+/// A whole row is read by a bare relation name used as a value (`to_json(r)`), a
+/// compound one ending in one (`(s.r).x`), a `*` or `t.*` passed to a function but
+/// `count(*)` ([`freshet_sql::passes_whole_rows`]), and a SELECT with `*` inside an
+/// expression, which hands its columns over by position — except under `EXISTS`, which
+/// only asks whether there is a row. A column named like a relation counts too, which
+/// only ever widens.
+struct Reads<'a> {
+    relations: &'a BTreeSet<String>,
+    /// How many expressions enclose the current node.
+    depth: usize,
+    /// The subqueries of the `EXISTS` seen so far, by address. Sound because the walk
+    /// is over one borrowed tree, neither moved nor changed while it runs, so an
+    /// address names one subquery throughout; the pointers are only compared, never
+    /// read through.
+    exists: Vec<*const Query>,
+    whole_rows: usize,
+    mentions: BTreeMap<String, usize>,
+}
+
+impl Visitor for Reads<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        self.depth += 1;
+        let path: &[Ident] = match expr {
+            Expr::Identifier(id) => std::slice::from_ref(id),
+            Expr::CompoundIdentifier(ids) => ids,
+            _ => &[],
+        };
+        for id in path {
+            *self.mentions.entry(id.value.to_ascii_lowercase()).or_default() += 1;
+        }
+        let whole = match expr {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                path.last().is_some_and(|id| self.relations.contains(&id.value.to_ascii_lowercase()))
+            }
+            Expr::Wildcard | Expr::QualifiedWildcard(_) => true,
+            Expr::Function(f) => freshet_sql::passes_whole_rows(f),
+            Expr::Exists { subquery, .. } => {
+                self.exists.push(&**subquery);
+                false
+            }
+            _ => false,
+        };
+        self.whole_rows += usize::from(whole);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if self.depth > 0 && !self.exists.iter().any(|q| std::ptr::eq(*q, query)) {
+            let mut selects = Vec::new();
+            collect_branch_selects(&query.body, &mut selects);
+            let star = |item: &SelectItem| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
+            if selects.iter().any(|s| s.projection.iter().any(star)) {
+                self.whole_rows += 1;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The whole rows `expr` reads, and the names it mentions: [`Reads`] over one item.
+fn reads_of(expr: &Expr, relations: &BTreeSet<String>) -> (usize, Vec<String>) {
+    let mut reads = Reads { relations, depth: 0, exists: Vec::new(), whole_rows: 0, mentions: BTreeMap::new() };
+    let _ = expr.visit(&mut reads);
+    let mentions = reads.mentions.into_iter().flat_map(|(name, n)| std::iter::repeat_n(name, n)).collect();
+    (reads.whole_rows, mentions)
+}
+
+struct Masker<'a> {
+    relations: &'a BTreeSet<String>,
     /// How many expressions enclose the current node: a query at depth 0 produces
     /// values (body, CTE, derived table); any deeper one sits inside an expression.
     depth: usize,
-    items: Vec<(String, String)>,
+    /// Value-producing SELECTs seen so far.
+    selects: usize,
+    items: Vec<Item>,
     flows: Vec<(String, BTreeSet<String>)>,
+    star: bool,
+    /// Whole rows read by value-producing items.
+    whole_rows: usize,
     unsupported: bool,
 }
 
-impl VisitorMut for Masker {
+impl VisitorMut for Masker<'_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, _: &mut Expr) -> ControlFlow<()> {
@@ -567,7 +748,7 @@ impl VisitorMut for Masker {
     }
 }
 
-impl Masker {
+impl Masker<'_> {
     fn value_query(&mut self, query: &mut Query) {
         // A query-level ORDER BY / LIMIT can name the body's output columns.
         let mut outer_names = BTreeSet::new();
@@ -587,6 +768,8 @@ impl Masker {
     }
 
     fn select(&mut self, select: &mut Select, outer_names: &BTreeSet<String>, positional: bool) {
+        let index = self.selects;
+        self.selects += 1;
         let mut row_names = outer_names.clone();
         let mut row_exprs: Vec<&Expr> = [&select.selection, &select.prewhere, &select.having, &select.qualify]
             .into_iter()
@@ -609,13 +792,25 @@ impl Masker {
                 GroupByExpr::Expressions(exprs, _) => exprs.iter().any(|e| ordinal(e).is_some()),
             };
         let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty());
-        for (idx, item) in select.projection.iter_mut().enumerate() {
-            let Some(name) = item_name(item, idx) else { continue };
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut keep = Vec::with_capacity(select.projection.len());
+        for (idx, item) in select.projection.iter().enumerate() {
+            keep.push(true);
+            let Some(name) = item_name(item, idx) else {
+                self.star = true;
+                continue;
+            };
             let expr = match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
                 _ => continue,
             };
-            self.flows.push((name.clone(), ident_components(expr)));
+            let (whole_rows, mentions) = reads_of(expr, self.relations);
+            self.whole_rows += whole_rows;
+            let mut names = ident_components(expr);
+            if whole_rows > 0 {
+                names.insert(WHOLE_ROW.to_string());
+            }
+            self.flows.push((name.clone(), names));
             // An item that makes rows (`explode(tags)`), or an aggregate in a SELECT with
             // no GROUP BY (it collapses the query to one row), stays in the skeleton:
             // gaining or losing one changes the rows, which no column diff may hide.
@@ -624,9 +819,13 @@ impl Masker {
             if frozen || decides_rows || row_names.contains(&name) {
                 continue;
             }
-            self.items.push((name.clone(), expr.to_string()));
-            *item = SelectItem::ExprWithAlias { expr: Expr::Value(Value::Null), alias: Ident::new(name) };
+            let occurrence = seen.entry(name.clone()).or_default();
+            self.items.push(Item { select: index, occurrence: *occurrence, name, expr: expr.to_string(), mentions });
+            *occurrence += 1;
+            *keep.last_mut().expect("pushed above") = false;
         }
+        let mut keep = keep.into_iter();
+        select.projection.retain(|_| keep.next().unwrap_or(true));
     }
 }
 
@@ -740,8 +939,8 @@ mod tests {
             .items
             .iter()
             .zip(&item.items)
-            .filter(|(a, b)| a.1 != b.1)
-            .map(|(_, b)| b.0.as_str())
+            .filter(|(a, b)| a.expr != b.expr)
+            .map(|(_, b)| b.name.as_str())
             .collect();
         assert_eq!(changed, vec!["amount"]);
     }
@@ -761,6 +960,38 @@ mod tests {
         let a = shaped("select id from t where id in (select k from u)");
         let b = shaped("select id from t where id in (select k + 1 as k from u)");
         assert_ne!(a.skeleton, b.skeleton, "a change inside a filter's subquery is a row change");
+    }
+
+    #[test]
+    fn comparable_items_leave_the_skeleton_so_their_order_and_number_do_not_shape_it() {
+        let a = shaped("with c as (select id, x as y from t) select id, y from c order by id");
+        let moved = shaped("with c as (select x as y, id from t) select y, id from c order by id");
+        let grown = shaped("with c as (select id, x as y, z from t) select id, y, z from c order by id");
+        assert_eq!(a.skeleton, moved.skeleton);
+        assert_eq!(a.skeleton, grown.skeleton);
+        let at = |s: &Shape| s.items.iter().map(|i| (i.select, i.name.clone())).collect::<Vec<_>>();
+        // The body comes first; its `id` is ordered on, so it stays in the skeleton.
+        assert_eq!(at(&a), [(0, "y".to_string()), (1, "id".to_string()), (1, "y".to_string())]);
+        // Two items of one name are told apart by which comes first.
+        let twice = shaped("select a + 1 as a, a + 2 as a from t");
+        assert_eq!(twice.items.iter().map(|i| i.occurrence).collect::<Vec<_>>(), [0, 1]);
+        assert!(!a.star);
+        assert!(shaped("select *, 1 as one from t").star);
+    }
+
+    #[test]
+    fn whole_rows_are_counted_where_they_are_read() {
+        let flows = |sql: &str| shaped(sql).flows.into_iter().filter(|(_, m)| m.contains(WHOLE_ROW)).count();
+        assert_eq!(flows("select id, to_json(t) as j from t"), 1);
+        assert_eq!(flows("select x.id, row_to_json(x.*) as j from t as x"), 1);
+        assert_eq!(flows("select id, count(*) as n from t group by id"), 0);
+        assert!(!shaped("select id, to_json(t) as j from t").whole_rows_elsewhere);
+        assert!(shaped("select id from t where t is not null").whole_rows_elsewhere);
+        assert!(shaped("select id from t where id in (select * from u)").whole_rows_elsewhere);
+        assert!(!shaped("select id from t where exists (select * from u where u.k = t.id)").whole_rows_elsewhere);
+        let m = shaped("select a.id, b.id as bid from a join b on a.k = b.k where a.id > 0").mentions;
+        assert_eq!(m.get("id"), Some(&3));
+        assert_eq!(m.get("a"), Some(&3));
     }
 
     #[test]

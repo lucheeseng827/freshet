@@ -191,6 +191,57 @@ export function summary(plan) {
     workItems: plan.queue ? plan.queue.items.length : null,
     depth: plan.queue ? plan.queue.waves.length : null,
     width: plan.queue ? Math.max(0, ...plan.queue.waves.map((w) => w.length)) : null,
+    measured: measuredSummary(plan.cost?.measured),
+  };
+}
+
+/** Why a parsed `project.json` cannot be read, or null when it can: the refusal the
+ *  CLI and the daemon make (`ProjectSettings`), made when the folder loads. It names
+ *  the warehouse the project runs on and nothing else, so another field is a typo,
+ *  and one a lenient reader would ignore by comparing names as written. Whether the
+ *  planner knows the warehouse is the planner's to say: it lists the ones it does. */
+export function settingsProblem(settings) {
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) return "not a JSON object";
+  const unknown = Object.keys(settings).find((key) => key !== "warehouse");
+  if (unknown !== undefined) return `unknown field \`${unknown}\`; it names only \`warehouse\``;
+  if (settings.warehouse != null && typeof settings.warehouse !== "string") {
+    return "`warehouse` is a name, such as \"postgres\"";
+  }
+  return null;
+}
+
+/** Why a parsed `costs.json` cannot price a plan, or null when it can: the checks
+ *  the planner makes (`Costs::check`), made when the folder loads so the refusal
+ *  lands on the folder rather than on every plan after it. */
+export function costsProblem(costs) {
+  if (typeof costs !== "object" || costs === null || Array.isArray(costs)) return "not a JSON object";
+  if (typeof costs.unit !== "string" || !costs.unit.trim()) {
+    return "`unit` is missing or empty; say what the values are in (seconds, credits, …)";
+  }
+  for (const [model, runs] of Object.entries(costs.models ?? {})) {
+    for (const kind of ["full", "partition"]) {
+      // `parseExact` hands a whole number past 2^53 over as a BigInt; it is a run all
+      // the same (bytes scanned, say), and the planner reads it as a float.
+      const ok = (v) => (typeof v === "bigint" ? v >= 0n : typeof v === "number" && Number.isFinite(v) && v >= 0);
+      const bad = (runs?.[kind] ?? []).find((v) => !ok(v));
+      if (bad !== undefined) return `\`${model}\` has a ${kind} run that cost ${bad}; a run's cost is a number >= 0`;
+    }
+  }
+  return null;
+}
+
+/** The plan priced in the team's own unit, from the runs it records (contract v7's
+ *  `cost.measured`), or null when there is none: no `costs.json`, no run recorded in
+ *  it, or a producer older than v7. `share` is how much of `total` came from the
+ *  models' own runs rather than the measured rate per CU, 0 to 1. */
+function measuredSummary(m) {
+  if (!m) return null;
+  return {
+    unit: m.unit,
+    total: m.total,
+    share: m.total > 0 ? m.measured / m.total : 1,
+    perCu: m.per_cu,
+    avoided: m.avoided,
   };
 }
 

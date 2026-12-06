@@ -17,6 +17,17 @@
 //! those call), and a non-model input it reads (a seed's contents, a snapshot, a
 //! source's location, a function). New models are changed; removed ones are listed.
 //!
+//! ## Renamed models
+//!
+//! A new model that is a removed one under another name — the same fingerprint, the only
+//! one either side with it, and nothing else dbt counts as a change between them — is
+//! built under its new name, but changes no column of what reads it. A model that reads
+//! it under the new name, and is otherwise as it was, did not change at all: its SQL,
+//! with the renamed relations read under their old unique_ids and names, fingerprints as
+//! it did ([`freshet_fingerprint::follow_renames`] is the same rule for `freshet plan`).
+//! A view is the exception, as is a materialized view or a materialization this does not
+//! know, since the warehouse may keep its SQL and would go on reading the old relation.
+//!
 //! ## Changed columns
 //!
 //! The planner core marks *every* output column of a changed model as changed, and
@@ -28,14 +39,14 @@
 //! proves that or gives up; giving up means every column, which is the planner's own
 //! default.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use freshet_core::Model;
-use freshet_fingerprint::{normalize_sql_fallback, try_canonical_sql, AstFingerprinter};
+use freshet_sql::Folding;
+use freshet_fingerprint::{columns, normalize_sql_fallback, sqlscan, try_canonical_sql, AstFingerprinter};
 
 use crate::artifacts::Manifest;
 use crate::project::{DbtProject, Lineage, SqlBasis};
-use crate::sqlscan;
 
 /// The reason given when only the compiled SQL changed and the source file did not.
 pub(crate) const RENDERED_ONLY: &str = "compiled sql only (source unchanged)";
@@ -61,7 +72,8 @@ pub struct Diff {
 
 pub(crate) fn diff(cur: &DbtProject, prev: &DbtProject, cur_m: &Manifest, prev_m: &Manifest) -> Diff {
     let macros = changed_macros(cur_m, prev_m);
-    let fingerprinter = AstFingerprinter::new();
+    // Both sides were built reading names alike (`explain`), so either says how.
+    let fingerprinter = AstFingerprinter::new().folding(cur.folding);
     let fingerprint = |m: &Model| fingerprinter.fingerprint_model(m).fingerprint;
     let mut out = Diff::default();
 
@@ -120,13 +132,14 @@ pub(crate) fn diff(cur: &DbtProject, prev: &DbtProject, cur_m: &Manifest, prev_m
             continue;
         }
 
-        // Narrow to the changed columns only for a pure SQL edit of a model whose
-        // lineage is column-level on both sides.
-        let (columns, all_columns_because) = if because == ["sql"]
+        // Narrow to the changed columns only for an edit to the SQL or the columns
+        // alone (a `*` over a source that grew) of a model whose lineage is
+        // column-level on both sides.
+        let (columns, all_columns_because) = if because.iter().all(|b| b == "sql" || b == "columns")
             && model.lineage == Lineage::Columns
             && before.lineage == Lineage::Columns
         {
-            match changed_columns(&then.sql, &now.sql, now) {
+            match changed_columns(&then.sql, then, &now.sql, now, cur.folding) {
                 Ok(cols) => (Some(cols), None),
                 Err(why) => (None, Some(why.to_string())),
             }
@@ -141,7 +154,104 @@ pub(crate) fn diff(cur: &DbtProject, prev: &DbtProject, cur_m: &Manifest, prev_m
             out.removed.push(name.clone());
         }
     }
+    follow_renames(cur, prev, &macros, &fingerprinter, &mut out);
     out
+}
+
+/// The reasons a fingerprint gives for a change: a model with no other is one a rename
+/// can explain.
+const FINGERPRINTED: [&str; 5] = ["sql", RENDERED_ONLY, "columns", "depends_on", "definition"];
+
+/// Pair each new model with the removed one it is, under another name, and take out of
+/// `diff.changed` every model that only reads one of them under its new name: see the
+/// module docs.
+fn follow_renames(
+    cur: &DbtProject,
+    prev: &DbtProject,
+    macros: &BTreeSet<String>,
+    fp: &AstFingerprinter,
+    diff: &mut Diff,
+) {
+    let fingerprint = |m: &Model| fp.fingerprint_model(m).fingerprint;
+    let added: Vec<String> =
+        diff.changed.iter().filter(|c| c.because == ["new model"]).map(|c| c.model.clone()).collect();
+    if added.is_empty() || diff.removed.is_empty() {
+        return;
+    }
+    // Apart from their names, what dbt compares: how each is built and what it reads.
+    let same_otherwise = |now: &crate::project::DbtModel, then: &crate::project::DbtModel| {
+        now.materialized == then.materialized
+            && now.inputs == then.inputs
+            && !now.macros.iter().chain(&then.macros).any(|m| macros.contains(m))
+    };
+
+    // Planner names now -> then; and every spelling of a renamed relation in the SQL
+    // (its unique_id where the compiled name was rewritten to it, its name where not).
+    let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+    let mut relations: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let mut now: BTreeMap<u64, Vec<&String>> = BTreeMap::new();
+        for name in added.iter().filter(|n| !renamed.contains_key(*n)) {
+            let model = cur.model(name);
+            let f = if model.depends_on.iter().any(|d| renamed.contains_key(d)) {
+                fp.fingerprint_renamed(model, &relations, &renamed)
+            } else {
+                Some(fingerprint(model))
+            };
+            if let Some(f) = f {
+                now.entry(f).or_default().push(name);
+            }
+        }
+        let paired: BTreeSet<&String> = renamed.values().collect();
+        let mut then: BTreeMap<u64, Vec<&String>> = BTreeMap::new();
+        for name in diff.removed.iter().filter(|n| !paired.contains(n)) {
+            then.entry(fingerprint(prev.model(name))).or_default().push(name);
+        }
+        let found: Vec<(String, String)> = now
+            .iter()
+            .filter_map(|(f, news)| match (news.as_slice(), then.get(f).map(Vec::as_slice)) {
+                ([new], Some([old])) if same_otherwise(&cur.models[*new], &prev.models[*old]) => {
+                    Some(((*new).clone(), (*old).clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        for (new, old) in found {
+            relations.insert(cur.models[&new].unique_id.clone(), prev.models[&old].unique_id.clone());
+            relations.insert(new.clone(), old.clone());
+            renamed.insert(new, old);
+        }
+    }
+    if renamed.is_empty() {
+        return;
+    }
+
+    diff.changed.retain_mut(|c| {
+        if let Some(old) = renamed.get(&c.model) {
+            c.because = vec![format!("renamed from `{old}`")];
+            c.columns = Some(BTreeSet::new());
+            c.all_columns_because = None;
+            return true;
+        }
+        let model = &cur.models[&c.model];
+        let Some(prev_name) = prev.name_of(&model.unique_id) else { return true };
+        let follows = holds_no_sql(&model.materialized)
+            && c.because.iter().all(|b| FINGERPRINTED.contains(&b.as_str()))
+            && fp.fingerprint_renamed(cur.model(&c.model), &relations, &renamed)
+                == Some(fingerprint(prev.model(prev_name)));
+        !follows
+    });
+}
+
+/// A reader built this way keeps no SQL of its own in the warehouse, so it can go on as
+/// it was when what it reads is renamed: a table or an incremental model holds rows, and
+/// an ephemeral one is inlined where it is read. A view, a materialized view or a
+/// materialization this does not know may keep SQL that names the old relation.
+fn holds_no_sql(materialized: &str) -> bool {
+    matches!(materialized, "table" | "incremental" | "ephemeral")
 }
 
 /// The form fingerprints compare SQL in: AST-canonical when it parses, else
@@ -191,61 +301,24 @@ fn changed_macros(cur: &Manifest, prev: &Manifest) -> BTreeSet<String> {
     }
 }
 
-/// The output columns a SQL edit can reach, or why that cannot be proven.
-///
-/// Proven only when: both versions parse; the query's skeleton — everything except the
-/// expressions of comparable projection items (see [`sqlscan::shape`]) — is identical,
-/// so no FROM, JOIN, WHERE, GROUP BY, CTE or subquery-in-a-filter moved; the changed
-/// expressions' names, followed by name through every item that mentions them, never
-/// reach a row-deciding clause; and the query uses nothing whose row semantics the scan
-/// does not model. Following *by name* only over-approximates: an unrelated item that
-/// happens to mention a same-named column counts as reached.
-pub(crate) fn changed_columns(prev_sql: &str, cur_sql: &str, cur: &Model) -> Result<BTreeSet<String>, &'static str> {
+/// The output columns an edit can reach, or why that cannot be proven: the proof
+/// `freshet plan` narrows a redefined model with
+/// ([`freshet_fingerprint::columns::changed_columns`]), here against the previous
+/// manifest's version instead of a digest of it. `prev` and `cur` give each version's
+/// output columns and dependencies; `folding` is how both were built reading names.
+pub(crate) fn changed_columns(
+    prev_sql: &str,
+    prev: &Model,
+    cur_sql: &str,
+    cur: &Model,
+    folding: Folding,
+) -> Result<BTreeSet<String>, &'static str> {
     const UNREADABLE: &str = "one version of its SQL could not be parsed";
-    let prev_q = sqlscan::parse_query(prev_sql).ok_or(UNREADABLE)?;
-    let cur_q = sqlscan::parse_query(cur_sql).ok_or(UNREADABLE)?;
-    // Only the references are read here, so no CTE needs treating as inlined.
-    let rows = sqlscan::scan_rows(&cur_q, &BTreeSet::new());
-    if rows.opaque.is_some() {
-        return Err("the query uses a construct whose row semantics Freshet does not model");
+    if sqlscan::parse_query(prev_sql).is_none() || sqlscan::parse_query(cur_sql).is_none() {
+        return Err(UNREADABLE);
     }
-    let (Some(before), Some(after)) = (sqlscan::shape(&prev_q), sqlscan::shape(&cur_q)) else {
-        return Err("the query uses a set operation, which Freshet compares as a whole");
-    };
-    if before.skeleton != after.skeleton || before.items.len() != after.items.len() {
-        return Err("the edit changes the query's structure (a FROM, JOIN, WHERE, GROUP BY or CTE), \
-                    not just what a column computes");
-    }
-    let mut reached: BTreeSet<String> = before
-        .items
-        .iter()
-        .zip(&after.items)
-        .filter(|(a, b)| a.1 != b.1)
-        .map(|(_, b)| b.0.clone())
-        .collect();
-    if reached.is_empty() {
-        return Err("the edit is outside every column expression");
-    }
-    loop {
-        let size = reached.len();
-        for (name, mentions) in &after.flows {
-            if !reached.contains(name) && mentions.iter().any(|m| reached.contains(m)) {
-                reached.insert(name.clone());
-            }
-        }
-        if reached.len() == size {
-            break;
-        }
-    }
-    if rows.refs.iter().any(|r| r.path.iter().any(|part| reached.contains(&part.value))) {
-        return Err("a changed column feeds a filter, join or grouping, which decides every column's rows");
-    }
-    let columns: BTreeSet<String> =
-        cur.columns.iter().filter(|c| reached.contains(&c.name)).map(|c| c.name.clone()).collect();
-    if columns.is_empty() {
-        return Err("the edit reaches no output column by name");
-    }
-    Ok(columns)
+    let before = columns::digest(prev_sql, prev, folding)?;
+    columns::changed_columns(&before, cur_sql, cur, folding)
 }
 
 #[cfg(test)]
@@ -261,6 +334,11 @@ mod tests {
             columns: cols.iter().map(|c| Column::new(*c, Vec::new())).collect(),
             depends_on: Vec::new(),
         }
+    }
+
+    /// One model on both sides, as most of these edits keep its columns.
+    fn changed_columns(prev: &str, cur: &str, m: &Model) -> Result<BTreeSet<String>, &'static str> {
+        super::changed_columns(prev, m, cur, m, Folding::AsWritten)
     }
 
     const STG: &str = "with source as (select * from raw), \
@@ -326,6 +404,19 @@ mod tests {
             changed_columns(prev, cur, &model(&["id", "v"])).unwrap(),
             BTreeSet::from(["v".to_string()])
         );
+    }
+
+    /// Each side's columns come from its own model: a `*` over a source that grew
+    /// changes only the column it gained, and reordered columns change none.
+    #[test]
+    fn a_star_over_a_grown_source_changes_only_the_new_column() {
+        let sql = "select * from raw";
+        let then = model(&["id", "a"]);
+        let cols = super::changed_columns(sql, &then, sql, &model(&["id", "a", "c"]), Folding::AsWritten).unwrap();
+        assert_eq!(cols, BTreeSet::from(["c".to_string()]));
+        let (was, moved) = ("select id, a from raw", "select a, id from raw");
+        let changed = super::changed_columns(was, &then, moved, &model(&["a", "id"]), Folding::AsWritten);
+        assert!(changed.unwrap().is_empty());
     }
 
     #[test]

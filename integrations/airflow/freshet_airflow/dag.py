@@ -31,9 +31,10 @@ ones that do not.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from freshet_plan import (
     NoCommand,
@@ -44,7 +45,10 @@ from freshet_plan import (
     Task,
     compile_plan,
     misspelled_placeholders,
+    warnings_elsewhere,
 )
+from freshet_plan.costs import check_costs
+from freshet_plan.links import LinksInput, PlanLinks
 from freshet_plan.explain import count as _count
 from freshet_plan.explain import summary as _summary
 from freshet_plan.explain import ticked as _ticked
@@ -101,6 +105,10 @@ class OperatorSpec:
     #: ``kind == "sql"``: the connection, and the statements to run on it, in order.
     conn_id: Optional[str] = None
     statements: Tuple[str, ...] = ()
+    #: With ``record_costs``: the ``costs.json`` the task records its run in, and the
+    #: partitions it rebuilds (``None`` for the whole model), which a run is kept by.
+    record_costs: Optional[str] = None
+    partitions: Optional[Tuple[str, ...]] = None
 
 
 def plan_operators(
@@ -111,6 +119,8 @@ def plan_operators(
     graph: Optional[Mapping[str, Sequence[str]]] = None,
     ordering: str = "derived",
     jinja_environment_kwargs: Optional[Mapping[str, Any]] = None,
+    record_costs: Optional[Union[str, "os.PathLike[str]"]] = None,
+    links: LinksInput = None,
 ) -> Tuple[OperatorSpec, ...]:
     """Decide every task of the DAG :func:`build_dag` would build, without Airflow.
 
@@ -125,6 +135,8 @@ def plan_operators(
         graph=graph,
         ordering=ordering,
         jinja_environment_kwargs=jinja_environment_kwargs,
+        record_costs=record_costs,
+        links=PlanLinks.of(links),
     )[1]
 
 
@@ -137,6 +149,8 @@ def build_dag(
     graph: Optional[Mapping[str, Sequence[str]]] = None,
     ordering: str = "derived",
     dag_kwargs: Optional[Mapping[str, Any]] = None,
+    record_costs: Optional[Union[str, "os.PathLike[str]"]] = None,
+    links: LinksInput = None,
 ) -> Any:
     """Build an Airflow DAG with one task per plan model, wired with ``>>`` from its edges.
 
@@ -161,8 +175,19 @@ def build_dag(
     ``default_args`` for retries, pools and the like. They cannot override the
     SQL operator's ``autocommit``, ``parameters`` or ``split_statements``: those are
     passed explicitly, and explicit arguments win over ``default_args``.
+
+    ``record_costs`` is a ``costs.json`` to record each successful task's wall-clock
+    run into, in seconds, as ``freshet cost record`` would: the record ``freshet plan``
+    then prices plans from. A file in another unit is refused here; one that does not
+    exist yet is created by the first run. A failed task records nothing, and a task
+    whose record fails still succeeds, with a warning.
+
+    ``links`` is where the plan is shown (:class:`freshet_plan.links.PlanLinks`, or
+    the file ``freshet submit --links`` wrote): each task's doc then opens with a link
+    to its model's place in the plan, and the DAG's with one to the plan.
     """
     dag_kwargs = dict(dag_kwargs or {})
+    plan_links = PlanLinks.of(links)
     tasks, specs = _prepare(
         plan,
         command_template=command_template,
@@ -170,6 +195,8 @@ def build_dag(
         graph=graph,
         ordering=ordering,
         jinja_environment_kwargs=dag_kwargs.get("jinja_environment_kwargs"),
+        record_costs=record_costs,
+        links=plan_links,
     )
     summary = _summary(tasks, graph)
     defaults: Dict[str, Any] = {
@@ -177,7 +204,7 @@ def build_dag(
         "catchup": False,
         "tags": list(DEFAULT_TAGS),
         "description": f"Freshet state plan: {summary}",
-        "doc_md": _dag_doc(summary, tasks, specs),
+        "doc_md": _dag_doc(summary, tasks, specs, warnings_elsewhere(plan), plan_links.plan_markdown()),
     }
     dag = _dag_class()(dag_id=dag_id, **{**defaults, **dag_kwargs})
 
@@ -201,23 +228,34 @@ def _prepare(
     graph: Optional[Mapping[str, Sequence[str]]],
     ordering: str,
     jinja_environment_kwargs: Optional[Mapping[str, Any]],
+    record_costs: Optional[Union[str, "os.PathLike[str]"]] = None,
+    links: PlanLinks = PlanLinks(),
 ) -> Tuple[Tuple[Task, ...], Tuple[OperatorSpec, ...]]:
     # The plan's own refusals come first, in dagron-state's order: a failed plan,
     # then an empty one, and only then "you gave me nothing to run it with".
     tasks = compile_plan(plan, graph=graph, ordering=ordering)
     kind = _execution_kind(tasks, command_template, conn_id, jinja_environment_kwargs)
+    costs = None
+    if record_costs is not None:
+        check_costs(record_costs)
+        # A string, so the task carries a value every Airflow serializer takes.
+        costs = os.fspath(record_costs)
     runs_sql = kind == "sql" or bool(_SQL_PLACEHOLDER_RE.search(command_template or ""))
 
     specs: List[OperatorSpec] = []
     for task in tasks:
-        warnings = _warnings(task.model, runs_sql)
+        # The planner's own warnings about this model (contract v8) beside the ones
+        # read off it here: in the task's doc and its run's log, and the DAG's doc.
+        warnings = (*task.warnings, *_warnings(task.model, runs_sql))
         common: Dict[str, Any] = {
             "task_id": task.task_id,
             "upstream": task.upstream,
             "kind": kind,
             "facts": task.facts,
             "warnings": warnings,
-            "doc_md": _task_doc(task, kind, warnings, runs_sql),
+            "doc_md": _task_doc(task, kind, warnings, runs_sql, links.model_markdown(task.model.name)),
+            "record_costs": costs,
+            "partitions": task.model.partitions,
         }
         if kind == "sql":
             # _execution_kind has already refused a model without sql.
@@ -312,10 +350,13 @@ def _check_command(template: str, jinja_environment_kwargs: Optional[Mapping[str
 # ── explaining ─────────────────────────────────────────────────────────────────
 
 
-def _task_doc(task: Task, kind: str, warnings: Sequence[str], runs_sql: bool) -> str:
-    """A task's ``doc_md``: the warnings first, then why it runs, then the record."""
+def _task_doc(task: Task, kind: str, warnings: Sequence[str], runs_sql: bool, link: Optional[str] = None) -> str:
+    """A task's ``doc_md``: the link back to the plan, the warnings, then why it
+    runs, then the record."""
     model = task.model
     lines = [f"#### Freshet plan: `{model.name}`", ""]
+    if link is not None:
+        lines += [link, ""]
     for warning in warnings:
         lines += [f"> **WARNING:** {warning}", ""]
     lines += [
@@ -340,10 +381,21 @@ def _task_doc(task: Task, kind: str, warnings: Sequence[str], runs_sql: bool) ->
     return "\n".join(lines) + "\n"
 
 
-def _dag_doc(summary: str, tasks: Sequence[Task], specs: Sequence[OperatorSpec]) -> str:
-    """The DAG's ``doc_md``: dagron-state's ``explain``, trimmed to what fits a DAG page."""
+def _dag_doc(
+    summary: str,
+    tasks: Sequence[Task],
+    specs: Sequence[OperatorSpec],
+    elsewhere: Sequence[str] = (),
+    link: Optional[str] = None,
+) -> str:
+    """The DAG's ``doc_md``: dagron-state's ``explain``, trimmed to what fits a DAG page.
+
+    ``elsewhere`` is the planner's warnings about models no task here rebuilds, which
+    only the DAG can say; ``link`` the plan where it is shown."""
     lines = ["### Freshet state plan", "", f"**{summary}**", ""]
-    warnings = [w for spec in specs for w in spec.warnings]
+    if link is not None:
+        lines += [link, ""]
+    warnings = [*elsewhere, *(w for spec in specs for w in spec.warnings)]
     if warnings:
         lines.append("> **WARNING: read before triggering.**")
         lines += [f"> - {w}" for w in warnings]
@@ -406,6 +458,8 @@ def _operator(spec: OperatorSpec, dag: Any) -> Any:
         "doc_md": spec.doc_md,
         "freshet_facts": spec.facts,
         "freshet_warnings": spec.warnings,
+        "freshet_record_costs": spec.record_costs,
+        "freshet_partitions": spec.partitions,
         "dag": dag,
     }
     if spec.kind == "sql":

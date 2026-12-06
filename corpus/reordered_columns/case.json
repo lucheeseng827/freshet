@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders lists its columns in another order; orders_copy selects * from it",
+  "must": {
+    "stg_orders": "its columns come in another order, which a positional reader sees",
+    "orders_copy": "select * takes stg_orders' new column order"
+  }
+}

@@ -70,8 +70,9 @@ fn stderr(out: &Output) -> String {
     String::from_utf8(out.stderr.clone()).unwrap()
 }
 
-/// Commit the cold plan, then edit exactly one root. The warm plan that follows
-/// rebuilds `stg_orders` and its downstream `mart_revenue`, and skips the other two.
+/// Commit the cold plan, then edit exactly one root, in the column the mart sums. The
+/// warm plan that follows rebuilds `stg_orders` and its downstream `mart_revenue`, and
+/// skips the other two.
 fn warm_up(dir: &Path) {
     let models = dir.join("models");
     let state = dir.join("state.json");
@@ -84,13 +85,7 @@ fn warm_up(dir: &Path) {
         "--commit",
     ]);
     assert!(out.status.success(), "priming plan failed: {}", stderr(&out));
-    write(&models, "stg_orders.sql", "select order_id, customer_id, amount, currency from raw_orders");
-    write(
-        &models,
-        "sources.json",
-        r#"{"raw_orders":["order_id","customer_id","amount","currency"],
-            "raw_customers":["customer_id","region"]}"#,
-    );
+    write(&models, "stg_orders.sql", "select order_id, customer_id, amount * 100 as amount from raw_orders");
 }
 
 /// The request body `submit` would have sent.
@@ -548,4 +543,85 @@ fn a_successful_submit_does_not_advance_state() {
         "and it should say so rather than leaving the operator to notice: {}",
         stderr(&out)
     );
+}
+
+// ------------------------------------------------------------------ links --
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn the_links_a_consumer_names_are_printed_and_written_for_a_runner() {
+    let dir = project("links");
+    warm_up(&dir);
+    let stub = Stub::replying(
+        200,
+        "OK",
+        r#"{"run_id":"p7","url":"https://review.example.com/#/plans/p7",
+            "model_url":"https://review.example.com/#/plans/p7/{model}"}"#,
+    );
+    let links = dir.join("links.json");
+
+    let out = submit_to(&dir, &stub.url(), &["--command", "echo hi", "--links", links.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("plan: https://review.example.com/#/plans/p7\n"), "{}", stdout(&out));
+    assert_eq!(
+        read_json(&links),
+        serde_json::json!({"url": "https://review.example.com/#/plans/p7",
+                           "model_url": "https://review.example.com/#/plans/p7/{model}"})
+    );
+}
+
+/// A reply that names no link, or one that is no link, writes `null` over what an
+/// earlier submit left, and says what it did not link.
+#[test]
+fn a_reply_without_links_writes_nulls_over_an_earlier_file() {
+    let dir = project("nolinks");
+    warm_up(&dir);
+    let links = dir.join("links.json");
+    std::fs::write(&links, r#"{"url":"https://review.example.com/#/plans/old","model_url":null}"#).unwrap();
+    let stub = Stub::replying(201, "Created", r#"{"run_id":"r1","url":"javascript:alert(1)"}"#);
+
+    let out = submit_to(&dir, &stub.url(), &["--command", "echo hi", "--links", links.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("plan:"), "{}", stdout(&out));
+    assert!(stderr(&out).contains("not linked: `url` is not an http(s) link"), "{}", stderr(&out));
+    assert_eq!(read_json(&links), serde_json::json!({"url": null, "model_url": null}));
+}
+
+#[test]
+fn an_empty_plan_writes_nulls_and_a_refused_one_no_file() {
+    // Nothing to rebuild: nothing submitted, nothing to link to.
+    let dir = project("linksempty");
+    let models = dir.join("models");
+    let state = dir.join("state.json");
+    let primed = freshet(&["plan", "--project", models.to_str().unwrap(), "--state", state.to_str().unwrap(), "--commit"]);
+    assert!(primed.status.success(), "{}", stderr(&primed));
+    let links = dir.join("links.json");
+    std::fs::write(&links, r#"{"url":"https://review.example.com/#/plans/old","model_url":null}"#).unwrap();
+    let stub = Stub::replying(500, "Internal Server Error", "should never be asked");
+    let out = submit_to(&dir, &stub.url(), &["--command", "echo hi", "--links", links.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(read_json(&links), serde_json::json!({"url": null, "model_url": null}));
+
+    // A refusal: the earlier file is gone, so a runner fails to find it rather
+    // than links to another plan.
+    let dir = project("linksrefused");
+    warm_up(&dir);
+    let links = dir.join("links.json");
+    std::fs::write(&links, r#"{"url":"https://review.example.com/#/plans/old","model_url":null}"#).unwrap();
+    let stub = Stub::replying(400, "Bad Request", "no");
+    let out = submit_to(&dir, &stub.url(), &["--command", "echo hi", "--links", links.to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(!links.exists(), "the earlier links must not outlive a submit that failed");
+}
+
+#[test]
+fn a_dry_run_writes_no_links() {
+    let dir = project("linksdry");
+    warm_up(&dir);
+    let out = submit_to(&dir, "http://127.0.0.1:9/never", &["--dry-run", "--links", "links.json"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("cannot be used with"), "{}", stderr(&out));
 }

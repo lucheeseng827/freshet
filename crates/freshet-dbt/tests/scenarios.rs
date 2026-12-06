@@ -60,6 +60,8 @@ struct Dbt {
     nodes: Map<String, Value>,
     sources: Map<String, Value>,
     macros: Map<String, Value>,
+    /// `metadata.adapter_type`: the warehouse the manifest was compiled for.
+    adapter: Option<&'static str>,
 }
 
 impl Dbt {
@@ -97,9 +99,16 @@ impl Dbt {
         self.macros.insert(id.to_string(), json!({"macro_sql": sql, "depends_on": {"macros": calls}}));
         self
     }
+    fn on(mut self, adapter: &'static str) -> Self {
+        self.adapter = Some(adapter);
+        self
+    }
     fn manifest(&self) -> Manifest {
         serde_json::from_value(json!({
-            "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+            "metadata": {
+                "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+                "adapter_type": self.adapter,
+            },
             "nodes": self.nodes, "sources": self.sources, "macros": self.macros,
         }))
         .expect("a manifest")
@@ -317,6 +326,31 @@ fn an_edit_to_one_expression_rebuilds_only_what_reads_that_column() {
     assert_eq!(rebuilt(&r), vec!["stg", "mart_amounts"]);
 }
 
+/// The adapter is the warehouse, and decides how names are read: on Postgres, a model
+/// re-cased is the model it was; an edit in it is narrowed by the names it means.
+#[test]
+fn a_re_cased_model_is_no_change_where_its_adapter_folds_names() {
+    let lower = "select id, amount from \"raw\".\"app\".\"orders\"";
+    let shouted = "SELECT ID, AMOUNT FROM \"raw\".\"app\".\"orders\"";
+    for adapter in ["postgres", "snowflake"] {
+        let r = compare(&stg_and_marts(lower).on(adapter), &stg_and_marts(shouted).on(adapter));
+        assert_eq!(rebuilt(&r), Vec::<String>::new(), "{adapter}");
+    }
+    let edited = "SELECT ID, AMOUNT * 100 AS AMOUNT FROM \"raw\".\"app\".\"orders\"";
+    let r = compare(&stg_and_marts(lower).on("postgres"), &stg_and_marts(edited).on("postgres"));
+    assert_eq!(r.comparison.as_ref().unwrap().changed[0].columns, Some(vec!["amount".to_string()]));
+    assert_eq!(rebuilt(&r), vec!["stg", "mart_amounts"]);
+    // As written: without an adapter, on one Freshet does not know, or on two.
+    for (before, after) in [(None, None), (Some("duckdb"), Some("duckdb")), (Some("postgres"), Some("snowflake"))] {
+        let side = |sql, adapter: Option<&'static str>| match adapter {
+            Some(a) => stg_and_marts(sql).on(a),
+            None => stg_and_marts(sql),
+        };
+        let r = compare(&side(lower, before), &side(shouted, after));
+        assert_eq!(rebuilt(&r), vec!["stg", "mart_amounts", "mart_ids"], "{before:?} -> {after:?}");
+    }
+}
+
 #[test]
 fn an_edit_to_a_filter_changes_every_column_so_every_reader_rebuilds() {
     let before = stg_and_marts("select id, amount from \"raw\".\"app\".\"orders\"");
@@ -362,6 +396,47 @@ fn a_materialization_change_is_a_change() {
     let with = |m: &str| Dbt::default().model(M::new("t", "select 1 as id").materialized(m));
     let r = compare(&with("view"), &with("table"));
     assert_eq!(r.comparison.as_ref().unwrap().changed[0].because, vec!["materialized: view -> table"]);
+}
+
+/// `stg_and_marts`, its staging model named `stg` with the SQL `stg_sql`, and
+/// `mart_ids` materialized as `ids_as`.
+fn renamed(stg: &str, stg_sql: &str, ids_as: &str) -> Dbt {
+    let from = format!("\"db\".\"s\".\"{stg}\"");
+    Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(M::new(stg, stg_sql).reads(&["source.pkg.app.orders"]))
+        .model(M::new("mart_ids", &format!("select id from {from}")).reads(&[&uid(stg)]).materialized(ids_as))
+        .model(M::new("mart_amounts", &format!("select sum(amount) as total from {from}")).reads(&[&uid(stg)]))
+}
+
+/// A model renamed and otherwise left as it was is built under its new name and
+/// reaches no column of what reads it. A reader that names it there and is otherwise
+/// as it was is not built again, unless the warehouse may keep its SQL, which names the
+/// old relation: a view, a materialized view, a materialization Freshet does not know.
+#[test]
+fn a_renamed_model_is_built_alone_and_its_readers_follow_unless_they_are_views() {
+    const STG: &str = "select id, amount from \"raw\".\"app\".\"orders\"";
+    let r = compare(&renamed("stg", STG, "table"), &renamed("stg_lines", STG, "table"));
+    let c = r.comparison.as_ref().unwrap();
+    assert_eq!(rebuilt(&r), vec!["stg_lines"]);
+    assert_eq!(c.changed.len(), 1, "{:?}", c.changed);
+    assert_eq!(c.changed[0].because, vec!["renamed from `stg`"]);
+    assert_eq!(c.changed[0].columns, Some(Vec::new()));
+    assert_eq!(c.removed, vec!["stg"]);
+
+    let r = compare(&renamed("stg", STG, "incremental"), &renamed("stg_lines", STG, "incremental"));
+    assert_eq!(rebuilt(&r), vec!["stg_lines"]);
+    for kept in ["view", "materialized_view", "dynamic_table"] {
+        let r = compare(&renamed("stg", STG, kept), &renamed("stg_lines", STG, kept));
+        assert_eq!(rebuilt(&r), vec!["stg_lines", "mart_ids"], "{kept}");
+    }
+
+    // Renamed and edited at once is a new model, and a new model changes every column.
+    let edited = "select id, amount * 100 as amount from \"raw\".\"app\".\"orders\"";
+    let r = compare(&renamed("stg", STG, "table"), &renamed("stg_lines", edited, "table"));
+    assert_eq!(rebuilt(&r), vec!["stg_lines", "mart_amounts", "mart_ids"]);
+    let stg = r.comparison.as_ref().unwrap().changed.iter().find(|c| c.model == "stg_lines").unwrap();
+    assert_eq!(stg.because, vec!["new model"]);
 }
 
 #[test]

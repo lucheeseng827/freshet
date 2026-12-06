@@ -1,0 +1,8 @@
+{
+  "edit": "stg_orders upper-cases status; report reads stg_orders only in a WHERE subquery",
+  "must": {
+    "stg_orders": "status is upper-cased",
+    "order_status": "it outputs status",
+    "report": "no order is 'paid' any more, so the subquery keeps no customer"
+  }
+}

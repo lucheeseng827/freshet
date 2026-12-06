@@ -4,6 +4,7 @@ Skips without Dagster. CI installs a pinned release and runs these; they pass on
 Dagster 1.13.27.
 """
 
+import json
 import pathlib
 
 import pytest
@@ -135,3 +136,88 @@ def test_job_kwargs_override_the_defaults():
 def test_an_airflow_macro_is_refused_before_dagster_sees_it():
     with pytest.raises(RefusedRequest, match="has no meaning here"):
         build_job(fixture("golden.json"), name="macro", command_template="dbt run -s {{ model }} --vars '{{ ds }}'")
+
+
+# ── asset materializations and recorded runs ───────────────────────────────────
+
+
+def materialized(result):
+    """(asset key, partition, metadata) for each materialization the run reported."""
+    out = []
+    for event in result.all_events:
+        if event.event_type_value == "ASSET_MATERIALIZATION":
+            m = event.event_specific_data.materialization
+            out.append((m.asset_key.to_user_string(), m.partition, {k: v.value for k, v in m.metadata.items()}))
+    return sorted(out, key=lambda x: (x[0], x[1] or ""))
+
+
+def test_a_run_materializes_each_model_it_rebuilt_under_the_prefix():
+    job = build_job(
+        fixture("captured_v3_with_a_widening.json"),
+        name="assets",
+        command_template="true",
+        asset_key_prefix=["warehouse"],
+    )
+    result = job.execute_in_process()
+    assert result.success
+    seen = materialized(result)
+    assert [(key, partition) for key, partition, _ in seen] == [
+        ("warehouse/daily_rollup", "2026-06-20"),
+        ("warehouse/events", "2026-06-20"),
+        ("warehouse/user_dim", None),
+    ]
+    for _, _, meta in seen:
+        assert meta["freshet/seconds"] >= 0
+        assert meta["freshet/reason"] and meta["freshet/unit"]
+
+
+def test_with_links_each_materialization_and_description_links_the_plan():
+    job = build_job(
+        fixture("captured_v3_with_a_widening.json"),
+        name="linked",
+        command_template="true",
+        asset_key_prefix=["warehouse"],
+        links={"url": "https://review.example.com/#/plans/p7",
+               "model_url": "https://review.example.com/#/plans/p7/{model}"},
+    )
+    assert "[The plan](<https://review.example.com/#/plans/p7>)" in job.description
+    result = job.execute_in_process()
+    assert result.success
+    by_key = {(key, partition): meta for key, partition, meta in materialized(result)}
+    assert by_key[("warehouse/user_dim", None)]["freshet/plan"] == "https://review.example.com/#/plans/p7/user_dim"
+    events = [m for m in result.all_events if m.event_type_value == "ASSET_MATERIALIZATION"]
+    assert all(isinstance(e.event_specific_data.materialization.metadata["freshet/plan"], dg.UrlMetadataValue)
+               for e in events), "a link Dagster shows as one"
+
+
+def test_without_a_prefix_a_run_materializes_nothing():
+    result = build_job(fixture("captured_v2_fan_in.json"), name="plain", command_template="true").execute_in_process()
+    assert result.success and materialized(result) == []
+
+
+def test_a_run_records_what_each_rebuild_took_and_a_failed_one_records_nothing(tmp_path):
+    costs = tmp_path / "costs.json"
+    plan = plan_of({"name": "ok"}, {"name": "slow"}, {"name": "broken", "depends_on": []})
+    job = build_job(
+        plan,
+        name="recorded",
+        command_template="case {{ model }} in broken) exit 3;; slow) sleep 0.2;; esac",
+        record_costs=costs,
+    )
+    # The three ops are independent, so the in-process executor runs `ok` and `slow`
+    # to completion though `broken` fails: the record holds exactly the two rebuilds.
+    result = job.execute_in_process(raise_on_error=False)
+    assert not result.success
+    record = json.loads(costs.read_text())
+    assert record["unit"] == "seconds"
+    assert sorted(record["models"]) == ["ok", "slow"], "a failed rebuild is not a cost"
+    assert record["models"]["slow"]["full"][0] >= 0.2
+
+
+def test_a_costs_file_in_another_unit_is_refused_when_the_job_is_built(tmp_path):
+    from freshet_dagster import CostsRefused
+
+    costs = tmp_path / "costs.json"
+    costs.write_text('{"unit": "credits", "models": {}}')
+    with pytest.raises(CostsRefused, match="not 'seconds'"):
+        build_job(plan_of({"name": "m"}), name="refused", command_template="true", record_costs=costs)

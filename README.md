@@ -10,7 +10,7 @@ and prices the plan. It never runs a query: your orchestrator does that.
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/lucheeseng827/freshet?sort=semver)](https://github.com/lucheeseng827/freshet/releases)
 
-**Status: released.** The current release is **0.2.0**, a tagged source release with
+**Status: released.** The current release is **0.3.0**, a tagged source release with
 its notes on the [release page](https://github.com/lucheeseng827/freshet/releases) and in
 [`CHANGELOG.md`](CHANGELOG.md). Nothing is published to crates.io, PyPI or Docker Hub
 yet: build from the tagged source ([Install](#install)).
@@ -33,7 +33,7 @@ Get started at **[freshet.mancube.net/docs](https://freshet.mancube.net/docs/)**
 Freshet is released as source. From a checkout of a release tag:
 
 ```sh
-git clone --branch v0.2.0 https://github.com/lucheeseng827/freshet && cd freshet
+git clone --branch v0.3.0 https://github.com/lucheeseng827/freshet && cd freshet
 cargo install --locked --path crates/freshet-cli    # the `freshet` binary
 cargo install --locked --path crates/freshet-serve  # the daemon
 docker build -t freshet .                           # the CLI, daemon and state server on scratch

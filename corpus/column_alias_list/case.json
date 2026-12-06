@@ -1,0 +1,18 @@
+{
+  "edit": "an expression under a derived table's column list changes; the list renames it by position",
+  "must": {
+    "m": "b doubles",
+    "read_b": "it outputs b"
+  },
+  "over": {
+    "engine": {
+      "read_a": "the column diff does not reason about a derived table's column list, so every column of m counts as changed, and read_a reads it"
+    },
+    "funnel": {
+      "read_a": "the column diff does not reason about a derived table's column list, so every column of m counts as changed, and read_a reads it"
+    },
+    "dbt": {
+      "read_a": "the column diff does not reason about a derived table's column list, so every column of m counts as changed, and read_a reads it"
+    }
+  }
+}

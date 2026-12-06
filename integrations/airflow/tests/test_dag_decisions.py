@@ -195,8 +195,128 @@ def test_the_task_doc_leads_with_its_warnings_and_ends_with_the_planner_facts():
     assert json.loads(facts_json) == user_dim.facts, "the doc carries the exact record"
 
 
+def test_with_links_each_task_doc_opens_with_its_models_place_in_the_plan(tmp_path):
+    links = tmp_path / "links.json"
+    links.write_text(json.dumps({"url": "https://review.example.com/#/plans/p7",
+                                 "model_url": "https://review.example.com/#/plans/p7/{model}"}))
+    specs = by_id(plan_operators(fixture("handwritten_v4_sql.json"), conn_id="wh", links=links))
+    doc = specs["user_dim"].doc_md
+    line = "[This model in the plan](<https://review.example.com/#/plans/p7/user_dim>)"
+    assert line in doc
+    assert doc.index(line) < doc.index("> **WARNING:**"), "the link first, so it is seen"
+
+    # Only the plan's page: each task links to it. No links: no line.
+    only = by_id(plan_operators(fixture("handwritten_v4_sql.json"), conn_id="wh",
+                                links={"url": "https://review.example.com/#/plans/p7"}))
+    assert "[The plan](<https://review.example.com/#/plans/p7>)" in only["events"].doc_md
+    assert "plan](<" not in by_id(plan_operators(fixture("handwritten_v4_sql.json"), conn_id="wh"))["events"].doc_md
+
+
+def test_a_link_that_is_no_link_is_refused_before_a_dag_is_built():
+    from freshet_plan.links import LinkRefused
+
+    with pytest.raises(LinkRefused, match="not an http"):
+        plan_operators(fixture("handwritten_v4_sql.json"), conn_id="wh", links={"url": "javascript:alert(1)"})
+
+
 def test_the_facts_are_the_same_record_whichever_operator_runs_the_model():
     sql = by_id(plan_operators(fixture("handwritten_v4_sql.json"), conn_id="wh"))
     bash = by_id(plan_operators(fixture("handwritten_v4_sql.json"), command_template="run {{ model }}"))
     for task_id in sql:
         assert sql[task_id].facts == bash[task_id].facts
+
+
+# ── recording what each run took ───────────────────────────────────────────────
+
+
+def test_record_costs_reaches_each_task_with_the_partitions_it_rebuilds(tmp_path):
+    costs = tmp_path / "costs.json"
+    specs = by_id(plan_operators(fixture("captured_v3_with_a_widening.json"), command_template="true", record_costs=costs))
+    assert {s.record_costs for s in specs.values()} == {str(costs)}, "a plain string, which Airflow serializes"
+    assert specs["events"].partitions == ("2026-06-20",)
+    assert specs["user_dim"].partitions is None, "a whole rebuild"
+    assert all(s.record_costs is None for s in plan_operators(fixture("captured_v3_with_a_widening.json"), command_template="true"))
+
+
+def test_a_costs_file_in_another_unit_is_refused_when_the_dag_is_built(tmp_path):
+    from freshet_plan.costs import CostsRefused
+
+    costs = tmp_path / "costs.json"
+    costs.write_text('{"unit": "credits", "models": {}}')
+    with pytest.raises(CostsRefused, match="not 'seconds'"):
+        plan_operators(fixture("captured_v2_fan_in.json"), command_template="true", record_costs=costs)
+
+
+class _Logged:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, message):
+        self.lines.append(("info", message))
+
+    def warning(self, message):
+        self.lines.append(("warning", message))
+
+
+def _task(costs, partitions=None):
+    from freshet_airflow.operators import FreshetTaskMixin
+
+    task = FreshetTaskMixin()
+    task.log = _Logged()
+    task.task_id = "events_task"
+    task._init_freshet({"model": "events"}, (), str(costs), partitions)
+    return task
+
+
+def test_a_task_that_succeeds_records_its_run_and_one_that_fails_records_nothing(tmp_path):
+    costs = tmp_path / "costs.json"
+    task = _task(costs, ["d1", "d2"])
+    assert task._run_freshet(lambda: "done") == "done"
+    record = json.loads(costs.read_text())
+    assert record["unit"] == "seconds" and len(record["models"]["events"]["partition"]) == 1
+
+    def broken():
+        raise RuntimeError("the warehouse said no")
+
+    with pytest.raises(RuntimeError):
+        task._run_freshet(broken)
+    assert len(json.loads(costs.read_text())["models"]["events"]["partition"]) == 1, "a failed run is not a cost"
+
+
+def test_a_record_that_fails_warns_and_leaves_the_task_a_success(tmp_path):
+    costs = tmp_path / "costs.json"
+    task = _task(costs)
+    costs.write_text('{"unit": "credits", "models": {}}')  # changed under the running DAG
+    assert task._run_freshet(lambda: 7) == 7
+    (level, message), = [line for line in task.log.lines if line[0] == "warning"]
+    assert "`events` was rebuilt, but its run was not recorded" in message and "CostsRefused" in message
+
+
+def test_the_planners_own_warning_reaches_the_task_and_the_dags_doc():
+    # Contract v8: a near miss the planner reported is said where the plan's other
+    # loud notes are.
+    plan = {
+        "models": [{"name": "mart", "reason": "directly_changed", "unit": "full_model", "depends_on": []}],
+        "warnings": [{"code": "undeclared_table", "message": "model `mart` reads `stgg`: did you mean `stg`?",
+                      "model": "mart", "table": "stgg", "candidates": ["stg"]}],
+    }
+    (spec,) = plan_operators(plan, command_template="true")
+    assert spec.warnings[0] == "model `mart` reads `stgg`: did you mean `stg`?"
+    assert "model `mart` reads `stgg`" in spec.doc_md
+
+
+def test_a_warning_about_a_model_no_task_rebuilds_is_the_dags_to_say():
+    # `mart` reads a misspelled table but is not rebuilt this time: it has no task,
+    # so the DAG's doc says it rather than nobody.
+    from freshet_airflow.dag import _dag_doc
+    from freshet_plan import compile_plan, warnings_elsewhere
+
+    plan = {
+        "models": [{"name": "stg", "reason": "directly_changed", "unit": "full_model", "depends_on": []}],
+        "warnings": [{"code": "undeclared_table", "message": "model `mart` reads `stgg`: did you mean `stg`?",
+                      "model": "mart", "table": "stgg", "candidates": ["stg"]}],
+    }
+    (spec,) = plan_operators(plan, command_template="true")
+    assert spec.task_id == "stg" and spec.warnings == ()
+    doc = _dag_doc("1 model rebuilds", compile_plan(plan), [spec], warnings_elsewhere(plan))
+    assert "> **WARNING: read before triggering.**\n> - model `mart` reads `stgg`" in doc

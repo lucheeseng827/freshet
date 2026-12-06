@@ -15,7 +15,7 @@ keywords = ["airflow", "backfill", "freshet", "planner", "dag", "lineage", "incr
 # constraints file. Declaring apache-airflow here would invite pip to re-resolve the
 # scheduler's own install; the `airflow` extra is for a fresh environment, not for a
 # production one.
-dependencies = ["freshet-plan>=0.2,<0.3"]
+dependencies = ["freshet-plan>=0.3,<0.4"]  # freshet_plan.costs since 0.2.1
 
 [project.optional-dependencies]
 airflow = [

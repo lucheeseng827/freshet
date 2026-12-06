@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders gains a column; orders_copy selects * from it and copy_ids reads only id",
+  "must": {
+    "stg_orders": "it has a new column, amount",
+    "orders_copy": "select * takes the new column, though its SQL did not change"
+  }
+}

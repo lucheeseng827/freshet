@@ -1,0 +1,10 @@
+{
+  "edit": "report read stg_orders and now reads stg_ordrs, a stale table under a misspelled name",
+  "must": {
+    "report": "it reads another table"
+  },
+  "over": {},
+  "warnings": [
+    "undeclared_table report stg_ordrs"
+  ]
+}

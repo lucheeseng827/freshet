@@ -28,13 +28,16 @@ for task in tasks:
 
 ## What is in it
 
-* **`parse_plan`**: the contract, v1 to v5, strict about what it defines (a missing
+* **`parse_plan`**: the contract, v1 to v8, strict about what it defines (a missing
   field or an unknown variant is a `ContractViolation`) and blind to what it does not
   (an unknown field is ignored), as serde is.
 * **`compile_plan`**: tasks with ids and edges. The edges come from the plan's own
   `depends_on`, else a `graph` you pass, else the single-cause `because_of`, and only
   to models earlier in the plan, so a stale graph cannot make a cycle. Task ids are
-  dagron-state's: `[A-Za-z0-9_-]`, collisions suffixed `_2`.
+  dagron-state's: `[A-Za-z0-9_-]`, collisions suffixed `_2`. Each task carries the
+  planner's warnings about its model (`Task.warnings`, contract v8);
+  `warnings_elsewhere` gives the ones about models the plan does not rebuild, which no
+  task can say.
 * **`task_facts`**: the planner's facts about a model, kept with its task.
 * **`render_template`**: the placeholders `{{ model }}`, `{{ unit }}`,
   `{{ partitions }}`, `{{ replace }}`, `{{ partition_column }}`, `{{ unique_key }}`,
@@ -45,6 +48,23 @@ for task in tasks:
   percentage only when the project size is known), why each model is in the plan,
   what each one writes, and the warnings that must not be missed: a replace op the
   planner widened to a full refresh, and a non-atomic write.
+* **`freshet_plan.costs`**: a run recorded in `costs.json`, the record `freshet plan`
+  prices plans from, by `freshet cost record`'s rules: `record_run(path, model,
+  seconds, partitions)`. Each record is a read-modify-write under an exclusive `flock`
+  on `.costs.json.lock` (the lock `freshet cost record` takes too), written to a
+  synced temporary file renamed over the record, so runs that finish at once lose
+  none of each other's. `freshet-dagster`'s ops and `freshet-airflow`'s tasks record
+  through it (`record_costs=`).
+* **`freshet_plan.links`**: where the plan is shown, for linking each task back to it.
+  `PlanLinks.read(path)` takes the file `freshet submit --links` writes (`{"url",
+  "model_url"}`, either `null`); `PlanLinks.model(name)` is a model's place in the
+  plan (`model_url` with the name put in percent-encoded, else `url`), and
+  `plan_markdown()` / `model_markdown(name)` the lines a runner's descriptions open
+  with, as `[label](<url>)`. A value that is not an absolute `http`/`https` URL, has
+  anything in it that would end a link early (whitespace, a control character, `<`,
+  `>`, `"`, a backtick), or is a `model_url` without `{model}`, is a `LinkRefused`:
+  the rule `freshet submit` and dagron-state take links by. `freshet-airflow` and
+  `freshet-dagster` take it as `links=`.
 
 `next_state` rides along opaquely on `parse_plan(...).next_state`. Committing it
 after a successful run belongs to whatever owns the state file.

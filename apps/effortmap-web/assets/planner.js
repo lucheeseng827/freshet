@@ -36,15 +36,129 @@
  *   rule could not. Requests are written by `stringifyExact` for the same reason.
  */
 
-import initWasm, { plan as wasmPlan } from "./freshet_wasm.js";
+import * as glue from "./freshet_wasm.js";
 import { parseExact, stringifyExact } from "./json.js";
 
-let started = null;
+// ── one instance at a time, and a fresh one after a crash ─────────────────────
+//
+// A panic in WebAssembly does not unwind (SHORTFALLS.md §4). The module's panic hook
+// turns it into a thrown Error carrying the panic's location and message, but the
+// instance it came out of is left stopped mid-call: a second panic in it is a bare
+// `RuntimeError: unreachable`, its shadow stack and heap as the first one left them.
+// So any throw out of the module ends that instance, and `__wbg_reset_state()`
+// (wasm-bindgen's `--experimental-reset-state-function`, which `scripts/build.sh`
+// passes) replaces it in place: a fresh instance of the module the glue already
+// holds, its start function run again, the old one and its memory dropped. Nothing
+// is fetched or compiled again, and nothing accumulates however often it happens.
+// The planner keeps nothing between calls (state lives in the page, as text), so the
+// fresh instance loses nothing.
 
-/** Load the WebAssembly module. Idempotent; the page awaits it once at startup. */
-export function ready(url = new URL("./freshet_wasm_bg.wasm", import.meta.url)) {
-  if (!started) started = initWasm({ module_or_path: url });
+const WASM_URL = new URL("./freshet_wasm_bg.wasm", import.meta.url);
+
+/** What `ready()` returns: the one load at startup. */
+let started = null;
+/** Whether that load finished, so a call before it is told so, not taken for a crash. */
+let loaded = false;
+/** Why the last restart failed, while it has not been retried successfully. */
+let unrestarted = null;
+let restarts = 0;
+
+/** Load the WebAssembly module. Idempotent; the page awaits it at startup and before
+ *  each plan. `source` is the `.wasm`'s URL in the page, or its bytes (or a compiled
+ *  `WebAssembly.Module`), as a test under node hands it. A load that fails is tried
+ *  again by the next call. */
+export function ready(source = WASM_URL) {
+  if (!started) {
+    started = load(source);
+    started.catch(() => {
+      started = null;
+    });
+  }
   return started;
+}
+
+async function load(source) {
+  await glue.default({ module_or_path: await compile(source) });
+  loaded = true;
+}
+
+async function compile(source) {
+  if (source instanceof WebAssembly.Module) return source;
+  if (!(source instanceof URL) && typeof source !== "string") return WebAssembly.compile(source);
+  const response = await fetch(source);
+  if (!response.ok) throw new Error(`fetching ${source}: HTTP ${response.status}`);
+  try {
+    return await WebAssembly.compileStreaming(response.clone());
+  } catch {
+    // Served without `application/wasm`: compile the bytes instead, as the glue would.
+    return WebAssembly.compile(await response.arrayBuffer());
+  }
+}
+
+/** A throw out of the planner: a panic, with where it happened and what it said, or a
+ *  trap. By the time the caller sees it, the planner has been restarted (`restarted`)
+ *  or could not be, in which case the next call tries again first. */
+export class PlannerCrashed extends Error {
+  constructor(cause, restartFailure = null) {
+    const said = cause instanceof Error ? cause.message : String(cause);
+    const what = said.startsWith("the planner panicked")
+      ? said
+      : `the planner stopped (${cause instanceof Error ? cause.name : "Error"}: ${said})`;
+    const after = restartFailure
+      ? `It could not be restarted (${restartFailure.message}): reload the page.`
+      : "It has been restarted, and nothing was lost: plan again.";
+    super(`${what}\n${after}`);
+    this.name = "PlannerCrashed";
+    this.cause = cause;
+    this.restarted = !restartFailure;
+  }
+}
+
+/** A call refused because the planner crashed earlier and has not been restarted
+ *  since: the restart was tried again first, and failed again. */
+export class PlannerUnavailable extends Error {
+  constructor(why) {
+    super(`the planner could not be restarted (${why.message}): reload the page`);
+    this.name = "PlannerUnavailable";
+    this.cause = why;
+    this.restarted = false;
+  }
+}
+
+/** Replace the instance in place; false, and why kept, when that fails. */
+function restart() {
+  restarts += 1;
+  try {
+    glue.__wbg_reset_state();
+    unrestarted = null;
+  } catch (e) {
+    unrestarted = e instanceof Error ? e : new Error(String(e));
+  }
+  return !unrestarted;
+}
+
+/** Call into the instance; replace it if the call throws. */
+function guarded(call) {
+  if (!loaded) throw new Error("the planner is not loaded yet: await ready() first");
+  // A restart that failed is tried again before anything reaches the stopped instance.
+  if (unrestarted && !restart()) throw new PlannerUnavailable(unrestarted);
+  try {
+    return call(glue);
+  } catch (e) {
+    restart();
+    throw new PlannerCrashed(e, unrestarted);
+  }
+}
+
+/** How many times the planner has been restarted after a crash. */
+export function restartCount() {
+  return restarts;
+}
+
+/** Panic, on purpose, through the same guard a plan goes through. For the restart
+ *  test only: nothing in the page calls it. */
+export function panicForTest() {
+  return guarded((instance) => instance.panic_for_test());
 }
 
 /** Run one plan.
@@ -55,12 +169,13 @@ export function ready(url = new URL("./freshet_wasm_bg.wasm", import.meta.url)) 
  *
  * Returns `{ plan, nextStateRaw, responseText }`: `plan` is parsed exactly (a u64 past
  * 2^53 is a BigInt), `nextStateRaw` is exact text to persist, `responseText` is the
- * untouched output.
+ * untouched output. A refusal is in band, as `plan.error`; a crash throws
+ * [`PlannerCrashed`], with the planner already restarted for the next call.
  */
 export function plan(request, priorStateRaw = null) {
   let requestText = stringifyExact(request);
   if (priorStateRaw) requestText = withRawField(requestText, "prior_state", priorStateRaw);
-  const responseText = wasmPlan(requestText);
+  const responseText = guarded((instance) => instance.plan(requestText));
   return {
     plan: parseExact(responseText),
     nextStateRaw: rawField(responseText, "next_state"),

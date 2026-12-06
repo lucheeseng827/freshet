@@ -28,6 +28,18 @@
 //! re-applied or stored. [`Response::Reloaded`] reports how many models were reparsed,
 //! and whether (and why) the full build ran.
 //!
+//! ## Strict refs
+//!
+//! Every reload finds the tables a model reads that are neither a model nor a declared
+//! source, as the CLI's `--strict-refs` does; the incremental path finds them for the
+//! models it reparses and keeps every other model's (they depend only on its SQL, the
+//! model names and the sources, which that path holds fixed). A strict reload — the
+//! request's `strict_refs`, or every reload under [`ProjectCache::with_strict_refs`] —
+//! refuses them with the strict build's own message and leaves the last good project
+//! serving; a lenient one plans them as external and names the near misses in
+//! [`Response::Reloaded`]'s `warnings`. The differential test checks the list against
+//! a from-scratch build after every reload.
+//!
 //! ## The plan -> commit handoff (correct across the request boundary)
 //!
 //! The planner core's discipline is "state advances only after a successful run". Across a
@@ -51,15 +63,16 @@
 
 mod reparse;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use freshet_core::{plan_backfill, CostModel, Materialization, Project};
-use freshet_embed::{to_wire_with_estimate, PlanResponse};
-use freshet_fingerprint::{AstFingerprinter, SqlHash};
+use freshet_embed::{attach_measured, measured::Costs, to_wire_with_estimate, undeclared_warnings, PlanResponse, WireWarning};
+use freshet_fingerprint::columns::SqlShape;
+use freshet_fingerprint::{sqlscan, AstFingerprinter, SqlHash};
 use freshet_incremental::IncrementalConfig;
-use freshet_sql::Catalog;
+use freshet_sql::{Catalog, Folding};
 use freshet_state::{changed_models, MemoryStateBackend, StateSnapshot};
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +95,29 @@ pub enum Request {
         /// Defaulted, so a pre-v3 caller's `Reload` is unchanged.
         #[serde(default)]
         incremental: IncrementalConfig,
+        /// Refuse the project if a model reads a table that is neither a model nor a
+        /// declared source, as `--strict-refs` does for the CLI and `strict_refs` for a
+        /// plan request. The refusal is an error naming each table and the names one
+        /// edit from it, and the last good project keeps serving. Off by default, as
+        /// it is everywhere; a daemon started with `--strict-refs`
+        /// ([`ProjectCache::with_strict_refs`]) refuses whatever this says.
+        #[serde(default)]
+        strict_refs: bool,
+        /// What the team's runs of each model cost, `costs.json`'s shape (contract v7).
+        /// Held with the project, like `incremental`: a plan or restatement that asks
+        /// for `include_cost` then carries `cost.measured`, the effort map in the
+        /// team's own unit. Replaced by every reload, so a reload without it drops
+        /// them. A record with no unit or a negative run refuses the reload, and the
+        /// last good project keeps serving.
+        #[serde(default)]
+        costs: Option<Costs>,
+        /// The warehouse the project runs on (`postgres`, `snowflake`, …), as
+        /// `project.json` names it: names are then compared as it reads them, as
+        /// `freshet_embed::PlanRequest::warehouse` says. Replaced by every reload, so a
+        /// reload without it compares names as written. An unknown name refuses the
+        /// reload, and the last good project keeps serving.
+        #[serde(default)]
+        warehouse: Option<String>,
     },
     /// Plan code changes vs. committed state; returns a commit token.
     ///
@@ -130,6 +166,22 @@ pub enum Response {
         /// Why it did; present only when `full_rebuild` is.
         #[serde(skip_serializing_if = "Option::is_none")]
         full_rebuild_reason: Option<String>,
+        /// Each table a model reads that is neither a model nor a declared source but is
+        /// one edit from one, which is most likely a typo planned as an external table:
+        /// the warning the CLI prints without `--strict-refs`. Present only when there
+        /// is one; a strict reload refuses them instead.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+        /// Whether this reload refused undeclared tables: the request's `strict_refs`,
+        /// or every reload under `--strict-refs`. Always present, so a client that asked
+        /// can see it was honoured — a daemon older than the field accepts the request
+        /// and ignores it, and its answer has no `strict_refs` to show.
+        strict_refs: bool,
+        /// The warehouse whose names this reload reads, in lower case, as the request
+        /// named it; absent when it named none. A client that names one checks it is
+        /// here: a daemon older than the field ignores it and compares names as written.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warehouse: Option<String>,
     },
     Committed { revision: u64 },
     Error { message: String },
@@ -190,6 +242,13 @@ struct CacheState {
     /// Held across plans, like the project itself: replace declarations belong to
     /// the project, so a caller should not have to resend them on every `plan`.
     incremental: IncrementalConfig,
+    /// The team's recorded run costs, held with the project for the same reason.
+    /// They price the effort map and nothing else: no plan depends on them, so they
+    /// never move the revision.
+    costs: Option<Costs>,
+    /// The project's near misses, which every plan and restatement of it carries as
+    /// contract v8's `warnings`: what the reload that installed it reported.
+    warnings: Vec<WireWarning>,
     /// Last committed state (fingerprints + watermarks).
     snapshot: StateSnapshot,
     /// Bumped whenever the project or the incremental config changes; stamps staged
@@ -202,10 +261,10 @@ struct CacheState {
     /// What `project` was built from, for the next reload to reparse against. `None`
     /// until the first successful reload.
     built: Option<Arc<Built>>,
-    /// The SQL half of each model's fingerprint, beside the SQL it was hashed from
-    /// ([`fingerprints`]): seeded by a full reload from the trees it parsed anyway,
-    /// topped up by a plan for a model whose SQL it has not seen.
-    sql_hashes: BTreeMap<String, (String, SqlHash)>,
+    /// The SQL halves of each model's fingerprint and shape, beside the SQL they came
+    /// from ([`fingerprints`]): seeded by a full reload from the trees it parsed
+    /// anyway, topped up by a plan for a model whose SQL it has not seen.
+    sql_halves: BTreeMap<String, SqlHalves>,
 }
 
 impl CacheState {
@@ -246,6 +305,8 @@ pub struct ProjectCache {
     inner: RwLock<CacheState>,
     clock: Arc<dyn Clock>,
     staged_plan_ttl: Duration,
+    /// Refuse every reload over an undeclared table, whatever the request says.
+    strict_refs: bool,
 }
 
 impl Default for ProjectCache {
@@ -266,16 +327,19 @@ impl ProjectCache {
             inner: RwLock::new(CacheState {
                 project: Arc::new(Project::default()),
                 incremental: IncrementalConfig::default(),
+                costs: None,
+                warnings: Vec::new(),
                 snapshot: StateSnapshot::default(),
                 revision: 0,
                 staged: BTreeMap::new(),
                 evicted: BTreeMap::new(),
                 next_token: 0,
                 built: None,
-                sql_hashes: BTreeMap::new(),
+                sql_halves: BTreeMap::new(),
             }),
             clock,
             staged_plan_ttl: DEFAULT_STAGED_PLAN_TTL,
+            strict_refs: false,
         }
     }
 
@@ -285,11 +349,21 @@ impl ProjectCache {
         self
     }
 
+    /// Refuse every reload whose project reads a table that is neither a model nor a
+    /// declared source (`freshet-serve --strict-refs`), whatever the request says: for
+    /// a daemon in CI, where a typo must fail rather than be planned as an external
+    /// table, and where `--watch`'s reloads carry no flag of their own.
+    pub fn with_strict_refs(mut self, strict: bool) -> Self {
+        self.strict_refs = strict;
+        self
+    }
+
     /// Dispatch one request.
     pub fn handle(&self, req: Request) -> Response {
         match req {
-            Request::Reload { models, sources, materializations, incremental } => {
-                self.reload(models, sources, materializations, incremental)
+            Request::Reload { models, sources, materializations, incremental, strict_refs, costs, warehouse } => {
+                let strict_refs = strict_refs || self.strict_refs;
+                self.reload(models, sources, materializations, incremental, strict_refs, costs, warehouse.as_deref())
             }
             Request::Plan { include_cost, include_queue } => self.plan(include_cost, include_queue),
             Request::Restate { model, partitions, include_cost, include_queue } => {
@@ -317,24 +391,49 @@ impl ProjectCache {
 
     // --- handlers ---
 
+    #[allow(clippy::too_many_arguments)] // one per `reload` field
     fn reload(
         &self,
         models: Vec<(String, String)>,
         sources: Catalog,
         materializations: BTreeMap<String, String>,
         incremental: IncrementalConfig,
+        strict_refs: bool,
+        costs: Option<Costs>,
+        warehouse: Option<&str>,
     ) -> Response {
         let hints = match parse_materializations(materializations) {
             Ok(h) => h,
             Err(e) => return Response::Error { message: e },
         };
+        if let Some(Err(e)) = costs.as_ref().map(Costs::check) {
+            return Response::Error { message: format!("{e:#}") };
+        }
+        let folding = match freshet_embed::folding_of(warehouse) {
+            Ok(folding) => folding,
+            Err(e) => return Response::Error { message: format!("{e:#}") },
+        };
         // Reparse against a snapshot, outside the lock, so plans keep being answered
         // meanwhile; the write lock in `install` covers the swap and little else.
         let base = self.reload_base();
-        match reparse::reload(base.built.as_deref(), &models, &sources, &hints) {
-            Ok(outcome) => self.install(&base, outcome, incremental),
-            Err(e) => Response::Error { message: format!("build_project: {e}") },
+        let outcome = match reparse::reload(base.built.as_deref(), &models, &sources, &hints, folding) {
+            Ok(outcome) => outcome,
+            Err(e) => return Response::Error { message: format!("build_project: {e}") },
+        };
+        let undeclared = outcome.built.undeclared_in_order(&models);
+        if strict_refs && !undeclared.is_empty() {
+            // Worded as the strict build words it, and refused before the swap, so the
+            // last good project keeps serving, as it does after any failed reload.
+            let refusal = freshet_sql::UndeclaredTables(undeclared);
+            return Response::Error { message: format!("build_project: {refusal}") };
         }
+        // Worded once, in freshet-embed, for the reload's answer and for every plan.
+        let warnings = undeclared_warnings(&undeclared);
+        let mut answer = self.install(&base, outcome, incremental, costs, warnings, strict_refs);
+        if let Response::Reloaded { warehouse: applied, .. } = &mut answer {
+            *applied = warehouse.map(str::to_ascii_lowercase);
+        }
+        answer
     }
 
     fn reload_base(&self) -> ReloadBase {
@@ -352,9 +451,14 @@ impl ProjectCache {
         base: &ReloadBase,
         outcome: reparse::Outcome,
         incremental: IncrementalConfig,
+        costs: Option<Costs>,
+        warnings: Vec<WireWarning>,
+        strict_refs: bool,
     ) -> Response {
         let project = outcome.built.project.clone();
-        let changed = plan_state_differs(&base.project, &base.incremental, &project, &incremental);
+        let folding = outcome.built.folding;
+        let changed = plan_state_differs(&base.project, &base.incremental, &project, &incremental)
+            || folding_of_build(&base.built) != folding;
 
         let mut st = self.inner.write().unwrap();
         // Another reload may have landed while this one parsed. The revision has to
@@ -365,17 +469,21 @@ impl ProjectCache {
             changed
         } else {
             plan_state_differs(&st.project, &st.incremental, &project, &incremental)
+                || folding_of_build(&st.built) != folding
         };
-        // Keyed by the SQL they were hashed from, so a hash from any reload is exact for
-        // any project — this one, or one another reload swaps in after it.
-        for (name, hash) in outcome.sql_hashes {
+        // Keyed by the SQL they were hashed from and how its names were read, so a hash
+        // from any reload is exact for any project — this one, or one another reload
+        // swaps in after it.
+        for (name, (hash, shape)) in outcome.sql_halves {
             if let Some(m) = project.get(&name) {
-                st.sql_hashes.insert(name, (m.sql.clone(), hash));
+                st.sql_halves.insert(name, SqlHalves { sql: m.sql.clone(), folding, hash, shape });
             }
         }
         st.project = project;
         st.built = Some(Arc::new(outcome.built));
         st.incremental = incremental;
+        st.costs = costs;
+        st.warnings = warnings.clone();
         if changed {
             st.revision += 1;
         }
@@ -388,6 +496,9 @@ impl ProjectCache {
             reparsed: outcome.reparsed,
             full_rebuild: outcome.full_rebuild.is_some(),
             full_rebuild_reason: outcome.full_rebuild.map(|why| why.reason().to_string()),
+            warnings: warnings.into_iter().map(|w| w.message).collect(),
+            strict_refs,
+            warehouse: None,
         }
     }
 
@@ -396,16 +507,29 @@ impl ProjectCache {
         let st = &mut *guard;
         // v2 AST-canonical fingerprints (drop-in for freshet_state::fingerprint_project),
         // parsing only SQL the cache has not hashed before.
-        let current = fingerprints(&st.project, &mut st.sql_hashes);
-        let changed = changed_models(&st.snapshot, &current);
+        let folding = folding_of_build(&st.built);
+        let current = fingerprints(&st.project, &mut st.sql_halves, folding);
+        let mut changed = changed_models(&st.snapshot, &current);
+        // A renamed model is built under its new name, and a model that reads it there
+        // and is otherwise as it was is not redefined: `freshet plan`'s rule.
+        let fp = AstFingerprinter::new().folding(folding);
+        let renames = freshet_fingerprint::follow_renames(&st.snapshot, &st.project, &current, &mut changed, &fp);
 
-        let mut cols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for name in &changed {
-            cols.insert(name.clone(), st.project.get(name).map(|m| m.output_columns()).unwrap_or_default());
-        }
-        let plan = plan_backfill(&st.project, &cols);
+        // A redefined model seeds only the columns its edit can reach, proven against
+        // the shape the snapshot recorded when it was last built: `freshet plan`'s rule.
+        // Every shape to write comes from the cache `fingerprints` just filled.
+        let narrowed =
+            freshet_embed::narrow_renamed(&st.project, &st.snapshot, &changed, &renames, folding, |name, model| {
+                let halves = st.sql_halves.get(name).filter(|h| h.made_from(&model.sql, folding))?;
+                halves.shape.as_ref().map(|shape| shape.digest(model))
+            });
+        let plan = plan_backfill(&st.project, &narrowed.columns);
 
-        let next = StateSnapshot { fingerprints: current, watermarks: st.snapshot.watermarks.clone() };
+        let next = StateSnapshot {
+            fingerprints: current,
+            watermarks: st.snapshot.watermarks.clone(),
+            shapes: narrowed.shapes,
+        };
         let revision = st.revision;
         let token = st.next_token;
         st.next_token += 1;
@@ -432,6 +556,12 @@ impl ProjectCache {
         // Contract v6: planned against no committed fingerprints — a daemon that has
         // never had a plan committed, or was started with an empty snapshot.
         wire.cold = st.snapshot.fingerprints.is_empty();
+        // Contract v7: the effort map in the team's unit, when it records its runs.
+        if let Some(costs) = &st.costs {
+            attach_measured(&mut wire, &st.project, &plan, costs);
+        }
+        // Contract v8: the near misses the project was reloaded with.
+        wire.warnings = st.warnings.clone();
         Response::Plan { revision, token: Some(token), plan: Box::new(wire) }
     }
 
@@ -447,14 +577,14 @@ impl ProjectCache {
         // to a code-change plan — and `plan` a few lines up honours them. Passing the
         // default here instead (which is what this did) sent a restatement consumer a
         // response with no `replace` op and nothing saying why.
-        let (project, incremental) = {
+        let (project, incremental, costs, warnings) = {
             let st = self.inner.read().unwrap();
-            (st.project.clone(), st.incremental.clone())
+            (st.project.clone(), st.incremental.clone(), st.costs.clone(), st.warnings.clone())
         };
         let planner = freshet_api::BackfillPlanner::new((*project).clone(), MemoryStateBackend::default());
         match planner.plan_restatement(model, partitions) {
             Ok(plan) => {
-                let wire = to_wire_with_estimate(
+                let mut wire = to_wire_with_estimate(
                     planner.project(),
                     &plan,
                     &incremental,
@@ -462,6 +592,10 @@ impl ProjectCache {
                     include_cost,
                     include_queue,
                 );
+                if let Some(costs) = &costs {
+                    attach_measured(&mut wire, planner.project(), &plan, costs);
+                }
+                wire.warnings = warnings;
                 Response::Plan { revision: self.revision(), token: None, plan: Box::new(wire) }
             }
             Err(e) => Response::Error { message: e.to_string() },
@@ -508,37 +642,74 @@ impl ProjectCache {
     }
 }
 
-/// Whether a plan computed from one state could differ from one computed from the
-/// other: the project (every field of every model) and the incremental config are
-/// everything `plan` and `restate` read.
-/// Each model's AST fingerprint — exactly `AstFingerprinter::new().fingerprint_project`
-/// — parsing only a model whose SQL `cache` holds no hash for.
+/// What a plan reads of a model's SQL alone, kept beside the SQL it came from and how
+/// its names were read ([`fingerprints`]): its fingerprint's SQL half, and its shape's
+/// (`freshet_fingerprint::columns`), if the column proof reads its query.
+struct SqlHalves {
+    sql: String,
+    folding: Folding,
+    hash: SqlHash,
+    shape: Option<SqlShape>,
+}
+
+impl SqlHalves {
+    /// Both halves from one parse of `sql`, its names read as `folding` reads them:
+    /// what a full reload keeps from the tree it parsed anyway, made here for a model
+    /// whose SQL that reload did not see.
+    fn of(sql: &str, fp: &AstFingerprinter, folding: Folding) -> SqlHalves {
+        let (hash, shape) = match sqlscan::parse_folded(sql, folding) {
+            Some(query) => {
+                let shape = SqlShape::of_query(&query).ok();
+                (SqlHash::of_query(query), shape)
+            }
+            None => (fp.hash_sql(sql), None),
+        };
+        SqlHalves { sql: sql.to_string(), folding, hash, shape }
+    }
+
+    /// Whether these are the halves of `sql` with its names read as `folding` reads them.
+    fn made_from(&self, sql: &str, folding: Folding) -> bool {
+        self.sql == sql && self.folding == folding
+    }
+}
+
+/// How the names of `built` were read; as written before the first reload.
+fn folding_of_build(built: &Option<Arc<Built>>) -> Folding {
+    built.as_ref().map_or(Folding::AsWritten, |b| b.folding)
+}
+
+/// Each model's AST fingerprint — exactly `AstFingerprinter::new().folding(folding)
+/// .fingerprint_project` — parsing only a model whose SQL `cache` holds no halves for,
+/// read as `folding` reads it.
 ///
-/// Exact by construction rather than by invalidation: a model's SQL half is a function
-/// of its SQL text alone, so a cached half is used only beside the very text it was
-/// hashed from, and the rest of the fingerprint — the column names and dependencies,
-/// which a reload can change without touching a model's SQL — is hashed from the model
-/// as it is now, every time. Without the cache, a plan parsed every model: 3.3 s of a
-/// replan at 100,000 models, under the write lock.
-fn fingerprints(project: &Project, cache: &mut BTreeMap<String, (String, SqlHash)>) -> BTreeMap<String, u64> {
-    let fp = AstFingerprinter::new();
+/// Exact by construction rather than by invalidation: a model's SQL halves are a
+/// function of its SQL text alone, so a cached half is used only beside the very text
+/// it was made from, and the rest of the fingerprint — the column names and
+/// dependencies, which a reload can change without touching a model's SQL — is hashed
+/// from the model as it is now, every time. Without the cache, a plan parsed every
+/// model: 3.3 s of a replan at 100,000 models, under the write lock.
+fn fingerprints(project: &Project, cache: &mut BTreeMap<String, SqlHalves>, folding: Folding) -> BTreeMap<String, u64> {
+    let fp = AstFingerprinter::new().folding(folding);
     cache.retain(|name, _| project.get(name).is_some());
     let mut out = BTreeMap::new();
     for name in project.names() {
         let model = project.get(name).expect("names() yields known models");
-        let hash = match cache.get_mut(name) {
-            Some((sql, hash)) if *sql == model.sql => hash,
+        let halves = match cache.get_mut(name) {
+            Some(halves) if halves.made_from(&model.sql, folding) => halves,
             Some(stale) => {
-                *stale = (model.sql.clone(), fp.hash_sql(&model.sql));
-                &stale.1
+                *stale = SqlHalves::of(&model.sql, &fp, folding);
+                stale
             }
-            None => &cache.entry(name.clone()).or_insert((model.sql.clone(), fp.hash_sql(&model.sql))).1,
+            None => cache.entry(name.clone()).or_insert(SqlHalves::of(&model.sql, &fp, folding)),
         };
-        out.insert(name.clone(), hash.finish(model).fingerprint);
+        out.insert(name.clone(), halves.hash.finish(model).fingerprint);
     }
     out
 }
 
+/// Whether a plan computed from one state could differ from one computed from the
+/// other: the project (every field of every model) and the incremental config are
+/// everything `plan` and `restate` read.
 fn plan_state_differs(
     project_a: &Project,
     incremental_a: &IncrementalConfig,
@@ -632,6 +803,8 @@ pub struct ProjectFiles {
     pub materializations: Option<std::path::PathBuf>,
     /// Per-model incremental declarations, `incremental.json`'s shape.
     pub incremental: Option<std::path::PathBuf>,
+    /// What the team's runs cost, `costs.json`'s shape (`freshet cost record`).
+    pub costs: Option<std::path::PathBuf>,
 }
 
 impl ProjectFiles {
@@ -647,7 +820,27 @@ impl ProjectFiles {
             sources: json(&self.sources)?,
             materializations: json(&self.materializations)?,
             incremental: json(&self.incremental)?,
+            // The daemon's own `--strict-refs` decides for files on disk.
+            strict_refs: false,
+            // A record nobody has written yet is no record, as it is for `freshet plan`:
+            // a daemon can be started before the first `freshet cost record`, and a
+            // `--watch` reads the file when it appears (and drops it if it goes).
+            costs: match &self.costs {
+                Some(path) if path.exists() => Some(json(&Some(path.clone()))?),
+                _ => None,
+            },
+            // Beside the models, as the CLI reads it: no file is no warehouse.
+            warehouse: match self.settings() {
+                path if path.exists() => json::<freshet_embed::ProjectSettings>(&Some(path))?.warehouse,
+                _ => None,
+            },
         })
+    }
+
+    /// `project.json` in [`dir`](Self::dir): what the project says about itself,
+    /// today the warehouse it runs on ([`freshet_embed::ProjectSettings`]).
+    pub fn settings(&self) -> std::path::PathBuf {
+        self.dir.join("project.json")
     }
 }
 
@@ -719,15 +912,18 @@ pub mod watch {
         report: impl Fn(&Response) + Send + 'static,
     ) -> anyhow::Result<Watching> {
         let dir = canonical(&files.dir)?;
-        let configs: Vec<PathBuf> = [&files.sources, &files.materializations, &files.incremental]
+        let configs: Vec<PathBuf> = [&files.sources, &files.materializations, &files.incremental, &files.costs]
             .into_iter()
             .flatten()
             .map(|p| canonical(p))
             .collect::<anyhow::Result<_>>()?;
         let wanted = {
             let (dir, configs) = (dir.clone(), configs.clone());
+            // In `dir`, which is watched anyway; written, removed or not there yet.
+            let settings = dir.join("project.json");
             move |path: &Path| {
                 (path.parent() == Some(dir.as_path()) && path.extension().is_some_and(|e| e == "sql"))
+                    || path == settings
                     || configs.iter().any(|c| c == path)
             }
         };
@@ -768,8 +964,19 @@ pub mod watch {
         Ok(Watching { _watcher: watcher })
     }
 
+    /// `path`, canonical. One that does not exist yet (a `--costs` file before the
+    /// first run is recorded) is its directory's canonical path joined with its name,
+    /// so the event that creates it is still recognised.
     fn canonical(path: &Path) -> anyhow::Result<PathBuf> {
-        path.canonicalize().map_err(|e| anyhow::anyhow!("watching {}: {e}", path.display()))
+        let missing = |e: std::io::Error| anyhow::anyhow!("watching {}: {e}", path.display());
+        match (path.canonicalize(), path.parent(), path.file_name()) {
+            (Ok(p), _, _) => Ok(p),
+            (Err(_), Some(parent), Some(name)) if !path.exists() => {
+                let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+                Ok(parent.canonicalize().map_err(missing)?.join(name))
+            }
+            (Err(e), _, _) => Err(missing(e)),
+        }
     }
 }
 
@@ -1163,6 +1370,7 @@ mod http_concurrency_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
 
     use freshet_core::ColumnRef;
@@ -1180,6 +1388,9 @@ mod tests {
             sources: Catalog::from([("raw".to_string(), vec!["a".to_string()])]),
             materializations: BTreeMap::new(),
             incremental: Default::default(),
+            strict_refs: false,
+            costs: None,
+            warehouse: None,
         })
     }
 
@@ -1215,7 +1426,15 @@ mod tests {
         materializations: BTreeMap<String, String>,
         incremental: IncrementalConfig,
     ) -> Response {
-        cache.handle(Request::Reload { models: owned(models), sources, materializations, incremental })
+        cache.handle(Request::Reload {
+            models: owned(models),
+            sources,
+            materializations,
+            incremental,
+            strict_refs: false,
+            costs: None,
+            warehouse: None,
+        })
     }
 
     /// The report a successful reload carries; `full_rebuild` is the reason, if any.
@@ -1283,6 +1502,113 @@ mod tests {
         }
     }
 
+    fn planned(cache: &ProjectCache) -> (u64, BTreeSet<String>) {
+        match cache.handle(Request::Plan { include_cost: false, include_queue: false }) {
+            Response::Plan { token: Some(t), plan, .. } => (t, plan.models.iter().map(|m| m.name.clone()).collect()),
+            other => panic!("expected Plan, got {other:?}"),
+        }
+    }
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// The daemon narrows a redefined model as `freshet plan` does, against the shapes
+    /// its last commit kept, and writes the shapes `freshet plan` would: made from the
+    /// trees a full reload parsed, or by a plan for what an incremental one reparsed.
+    #[test]
+    fn an_expression_edit_rebuilds_only_what_reads_its_column() {
+        let models =
+            [("stg", "select a, b + 1 as b from raw"), ("reads_a", "select a from stg"), ("reads_b", "select b from stg")];
+        let shapes_as_the_cli_writes = |cache: &ProjectCache| {
+            let project = project(cache);
+            let all = project.names().cloned().collect();
+            freshet_embed::narrow(&project, &StateSnapshot::default(), &all, Folding::AsWritten).shapes
+        };
+        let committed = |cache: &ProjectCache| cache.inner.read().unwrap().snapshot.clone();
+        let cache = ProjectCache::new();
+        load(&cache, &models);
+        let (token, cold) = planned(&cache);
+        assert_eq!(cold, names(&["stg", "reads_a", "reads_b"]));
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+        assert_eq!(committed(&cache).shapes.len(), 3);
+        assert_eq!(committed(&cache).shapes, shapes_as_the_cli_writes(&cache));
+
+        let edited = edit(&models, "stg", "select a, b + 2 as b from raw");
+        assert_eq!(reloaded(load(&cache, &edited)).full_rebuild, None);
+        let (token, plan) = planned(&cache);
+        assert_eq!(plan, names(&["stg", "reads_b"]));
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+        assert_eq!(committed(&cache).shapes, shapes_as_the_cli_writes(&cache));
+
+        load(&cache, &edit(&models, "stg", "select a, b + 2 as b from raw where a > 0"));
+        assert_eq!(planned(&cache).1, names(&["stg", "reads_a", "reads_b"]), "a filter reaches every column");
+    }
+
+    /// A renamed model is built alone, as `freshet plan` builds it: what reads it under
+    /// its new name is re-keyed by the commit, except a view, which the warehouse made
+    /// from SQL that names the old one.
+    #[test]
+    fn a_renamed_model_is_built_alone_and_a_view_that_reads_it_made_again() {
+        let models =
+            [("stg", "select a, b from raw"), ("reads_a", "select a from stg"), ("reads_b", "select b from stg")];
+        let renamed = [
+            ("stg_lines", "select a, b from raw"),
+            ("reads_a", "select a from stg_lines"),
+            ("reads_b", "select b from stg_lines"),
+        ];
+        let view = BTreeMap::from([("reads_b".to_string(), "view".to_string())]);
+        let cache = ProjectCache::new();
+        load_with(&cache, &models, raw(), view.clone(), IncrementalConfig::default());
+        let (token, _) = planned(&cache);
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+
+        load_with(&cache, &renamed, raw(), view, IncrementalConfig::default());
+        let (token, plan) = planned(&cache);
+        assert_eq!(plan, names(&["stg_lines", "reads_b"]));
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+        assert!(planned(&cache).1.is_empty(), "re-keyed by the commit");
+
+        let cache = ProjectCache::new();
+        load(&cache, &models);
+        let (token, _) = planned(&cache);
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+        load(&cache, &renamed);
+        assert_eq!(planned(&cache).1, names(&["stg_lines"]));
+    }
+
+    /// The halves a plan makes from its own parse are the ones `freshet plan` makes, for
+    /// any SQL: a state either commits plans the same through the other.
+    #[test]
+    fn halves_a_plan_makes_fingerprint_and_shape_as_the_cli_does() {
+        for folding in [Folding::AsWritten, Folding::Lower, Folding::Upper] {
+            let fp = AstFingerprinter::new().folding(folding);
+            for sql in [
+                "select a from raw",
+                "-- the rows\nSELECT (A)\n  FROM \"RAW\"",
+                "select a from raw union all select a from raw_too",
+                "insert into t select a from raw",
+                "select a from raw; select a from raw",
+                "selec a frm raw",
+            ] {
+                let model = freshet_core::Model {
+                    name: "m".into(),
+                    sql: sql.into(),
+                    materialization: Materialization::Table,
+                    columns: vec![freshet_core::Column::new("a", Vec::new())],
+                    depends_on: Vec::new(),
+                };
+                let halves = SqlHalves::of(sql, &fp, folding);
+                assert_eq!(halves.hash.finish(&model), fp.fingerprint_model(&model), "{sql} {folding:?}");
+                assert_eq!(
+                    halves.shape.map(|s| s.digest(&model)),
+                    freshet_fingerprint::columns::digest(sql, &model, folding).ok(),
+                    "{sql} {folding:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_reload_that_changes_the_project_leaves_earlier_tokens_stale() {
         let cache = ProjectCache::new();
@@ -1296,6 +1622,9 @@ mod tests {
             sources: Catalog::from([("raw".to_string(), vec!["a".to_string()])]),
             materializations: BTreeMap::new(),
             incremental: Default::default(),
+            strict_refs: false,
+            costs: None,
+            warehouse: None,
         });
         let message = commit_error(&cache, token);
         assert!(message.starts_with("stale plan"), "{message}");
@@ -1460,6 +1789,151 @@ mod tests {
         assert_eq!((back.revision, back.reparsed, back.full_rebuild), (first.revision, 0, None));
     }
 
+    // --- strict refs ---
+
+    /// `mart_a` reads `stgg`, one edit from the model `stg`: the typo `--strict-refs`
+    /// exists to catch, and an edit that keeps every model name, so it reloads
+    /// incrementally.
+    const TYPO: (&str, &str) = ("mart_a", "select a from stgg");
+
+    fn strict_load(cache: &ProjectCache, models: &[(&str, &str)]) -> Response {
+        cache.handle(Request::Reload {
+            models: owned(models),
+            sources: raw(),
+            materializations: BTreeMap::new(),
+            incremental: IncrementalConfig::default(),
+            strict_refs: true,
+            costs: None,
+            warehouse: None,
+        })
+    }
+
+    fn refusal(response: Response) -> String {
+        match response {
+            Response::Error { message } => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_strict_reload_refuses_a_typo_as_the_strict_build_words_it_and_keeps_serving() {
+        let cache = ProjectCache::new();
+        let first = reloaded(strict_load(&cache, CHAIN));
+        let token = plan_token(&cache);
+
+        let typo = edit(CHAIN, TYPO.0, TYPO.1);
+        let message = refusal(strict_load(&cache, &typo));
+        let strict =
+            freshet_sql::build_project_with(&owned(&typo), &raw(), freshet_sql::Undeclared::Refuse).unwrap_err();
+        assert_eq!(message, format!("build_project: {strict}"));
+        assert!(
+            message.contains(
+                "model `mart_a` reads `stgg`, which is neither a model nor a declared source: did you mean `stg`?"
+            ),
+            "{message}"
+        );
+
+        // The last good project serves on: the same revision, and a plan staged
+        // against it still commits.
+        assert_eq!(cache.revision(), first.revision);
+        assert_full_build(&cache, CHAIN);
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+    }
+
+    #[test]
+    fn the_same_typo_reloads_leniently_with_a_warning_and_a_later_strict_reload_refuses_it() {
+        let cache = ProjectCache::new();
+        reloaded(load(&cache, CHAIN));
+        let typo = edit(CHAIN, TYPO.0, TYPO.1);
+
+        // Lenient: planned as an external table, as it always was, and said so. The
+        // edit kept the names, so it is found incrementally, without a full build.
+        let body = serde_json::to_value(load(&cache, &typo)).unwrap();
+        assert_eq!(body["status"], "reloaded", "{body}");
+        assert_eq!(body["full_rebuild"], false, "{body}");
+        let warnings = body["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{body}");
+        assert!(
+            warnings[0].as_str().unwrap().starts_with(
+                "model `mart_a` reads `stgg`, which is neither a model nor a declared source: did you mean `stg`? It is"
+            ),
+            "{body}"
+        );
+        assert!(project(&cache).get("mart_a").unwrap().depends_on.is_empty(), "the hazard itself");
+
+        // Contract v8: every plan and restatement of this project says so too, as a
+        // structured warning, for a client that reads plans rather than reloads.
+        let planned = |req: Request| match cache.handle(req) {
+            Response::Plan { plan, .. } => plan.warnings,
+            other => panic!("{other:?}"),
+        };
+        let restate = || Request::Restate {
+            model: "stg".into(),
+            partitions: vec!["p1".into()],
+            include_cost: false,
+            include_queue: false,
+        };
+        for warnings in [planned(Request::Plan { include_cost: false, include_queue: false }), planned(restate())] {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!((warnings[0].code.as_str(), warnings[0].model.as_str()), ("undeclared_table", "mart_a"));
+            assert_eq!((warnings[0].table.as_str(), warnings[0].candidates.as_slice()), ("stgg", ["stg".to_string()].as_slice()));
+        }
+
+        // An identical reload asking for strict refs refuses it, with nothing parsed.
+        let message = refusal(strict_load(&cache, &typo));
+        assert!(message.contains("did you mean `stg`?"), "{message}");
+
+        // Fixed, it loads strictly, and no warning is left. The answer says it was
+        // strict, as the lenient one said it was not.
+        let body = serde_json::to_value(strict_load(&cache, CHAIN)).unwrap();
+        assert_eq!(body["status"], "reloaded", "{body}");
+        assert!(body.get("warnings").is_none(), "absent when there are none: {body}");
+        assert_eq!(body["strict_refs"], true, "{body}");
+        assert!(planned(Request::Plan { include_cost: false, include_queue: false }).is_empty(), "fixed, plans warn of nothing");
+        assert_eq!(serde_json::to_value(load(&cache, CHAIN)).unwrap()["strict_refs"], false);
+    }
+
+    #[test]
+    fn a_table_one_edit_from_nothing_is_external_without_a_warning_but_strict_refuses_it() {
+        let cache = ProjectCache::new();
+        let far = edit(CHAIN, "other", "select a from nowhere_near_any_model");
+        let body = serde_json::to_value(load(&cache, &far)).unwrap();
+        assert_eq!(body["status"], "reloaded", "{body}");
+        assert!(body.get("warnings").is_none(), "only a near miss warns: {body}");
+        let message = refusal(strict_load(&cache, &far));
+        assert!(message.contains("reads `nowhere_near_any_model`"), "{message}");
+    }
+
+    #[test]
+    fn a_daemon_started_strict_refuses_a_reload_that_does_not_ask() {
+        let cache = ProjectCache::new().with_strict_refs(true);
+        reloaded(load(&cache, CHAIN));
+        // `load` sends `strict_refs: false`, as `--watch`'s reloads from disk do.
+        let message = refusal(load(&cache, &edit(CHAIN, TYPO.0, TYPO.1)));
+        assert!(message.contains("did you mean `stg`?"), "{message}");
+        assert_full_build(&cache, CHAIN);
+        // A declared source is not undeclared: declaring the table is the way to read it.
+        let mut sources = raw();
+        sources.insert("stgg".to_string(), vec!["a".to_string()]);
+        let declared = load_with(&cache, &edit(CHAIN, TYPO.0, TYPO.1), sources, BTreeMap::new(), Default::default());
+        // Strict because the daemon is, though the request did not ask, and it says so.
+        assert!(matches!(declared, Response::Reloaded { strict_refs: true, .. }), "{declared:?}");
+    }
+
+    #[test]
+    fn strict_refs_is_optional_on_the_wire() {
+        let cache = ProjectCache::new();
+        let body =
+            r#"{"op":"reload","models":[["stg","select a from rawx"]],"sources":{"raw":["a"]},"strict_refs":true}"#;
+        let out: serde_json::Value = serde_json::from_str(&cache.handle_json(body)).unwrap();
+        assert_eq!(out["status"], "error", "{out}");
+        assert!(out["message"].as_str().unwrap().contains("did you mean `raw`?"), "{out}");
+        let lenient = body.replace(r#","strict_refs":true"#, "");
+        let out: serde_json::Value = serde_json::from_str(&cache.handle_json(&lenient)).unwrap();
+        assert_eq!(out["status"], "reloaded", "{out}");
+        assert_eq!(out["warnings"].as_array().map(Vec::len), Some(1), "{out}");
+    }
+
     #[test]
     fn a_dependency_cycle_is_reported_by_the_full_build() {
         let cache = ProjectCache::new();
@@ -1468,6 +1942,49 @@ mod tests {
             Response::Error { message } => assert!(message.contains("dependency cycle"), "{message}"),
             other => panic!("expected a cycle error, got {other:?}"),
         }
+    }
+
+    /// A reload naming the warehouse reads names as it does: a re-cased project is no
+    /// edit on PostgreSQL, and needs no full rebuild. Changing the warehouse does.
+    #[test]
+    fn a_re_cased_project_is_no_edit_on_the_warehouse_a_reload_names() {
+        let cache = ProjectCache::new();
+        let reload = |models: Vec<(String, String)>, warehouse: Option<&str>| {
+            cache.handle(Request::Reload {
+                models,
+                sources: raw(),
+                materializations: BTreeMap::new(),
+                incremental: IncrementalConfig::default(),
+                strict_refs: false,
+                costs: None,
+                warehouse: warehouse.map(str::to_string),
+            })
+        };
+        let shouted: Vec<(String, String)> = owned(CHAIN).into_iter().map(|(n, s)| (n, s.to_uppercase())).collect();
+        // The answer says which warehouse it read names as, so a client can tell this
+        // daemon from one that ignored the field.
+        let first = reload(owned(CHAIN), Some("Postgres"));
+        assert!(matches!(&first, Response::Reloaded { warehouse: Some(w), .. } if w == "postgres"), "{first:?}");
+        let (token, _) = planned(&cache);
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+
+        let recased = reloaded(reload(shouted.clone(), Some("postgres")));
+        assert_eq!(recased.full_rebuild, None);
+        assert_eq!(planned(&cache).1, names(&[]), "nothing was edited");
+
+        let unsaid = reload(shouted.clone(), None);
+        assert!(matches!(&unsaid, Response::Reloaded { warehouse: None, .. }), "{unsaid:?}");
+        let unsaid = reloaded(unsaid);
+        assert!(unsaid.full_rebuild.as_deref().is_some_and(|why| why.contains("warehouse")), "{unsaid:?}");
+        assert_eq!(unsaid.revision, recased.revision + 1, "output names moved, so plans may differ");
+        assert_eq!(planned(&cache).1.len(), CHAIN.len(), "as written, every output name moved");
+
+        let refused = reload(shouted, Some("oracle"));
+        assert!(
+            matches!(&refused, Response::Error { message } if message.starts_with("unknown warehouse `oracle`")),
+            "{refused:?}"
+        );
+        assert_eq!(cache.revision(), unsaid.revision, "a refused reload keeps the revision");
     }
 
     #[test]
@@ -1479,14 +1996,15 @@ mod tests {
         // identical reload, which would keep the revision...
         let base = cache.reload_base();
         let outcome =
-            reparse::reload(base.built.as_deref(), &owned(CHAIN), &raw(), &BTreeMap::new()).unwrap();
+            reparse::reload(base.built.as_deref(), &owned(CHAIN), &raw(), &BTreeMap::new(), Folding::AsWritten)
+                .unwrap();
 
         // ...but reload B lands first with an edit, and a plan is staged against it.
         let b = reloaded(load(&cache, &edit(CHAIN, "mart_a", "select a as x from stg")));
         let token = plan_token(&cache);
 
         // A replaces B's project with a different one, so B's plan has gone stale.
-        let a = reloaded(cache.install(&base, outcome, IncrementalConfig::default()));
+        let a = reloaded(cache.install(&base, outcome, IncrementalConfig::default(), None, Vec::new(), false));
         assert_eq!(a.revision, b.revision + 1);
         assert!(commit_error(&cache, token).starts_with("stale plan"));
     }
@@ -1598,5 +2116,91 @@ mod tests {
         let cache = ProjectCache::new();
         reload(&cache);
         assert!(commit_error(&cache, 7).starts_with("unknown"));
+    }
+
+    // --- measured cost (contract v7) -------------------------------------------
+
+    fn reload_costs(cache: &ProjectCache, costs: Option<Costs>) -> Response {
+        cache.handle(Request::Reload {
+            models: owned(CHAIN),
+            sources: raw(),
+            materializations: BTreeMap::new(),
+            incremental: IncrementalConfig::default(),
+            strict_refs: false,
+            costs,
+            warehouse: None,
+        })
+    }
+
+    fn costs(json: serde_json::Value) -> Costs {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn priced(response: Response) -> Option<freshet_embed::WireMeasured> {
+        match response {
+            Response::Plan { plan, .. } => plan.cost.and_then(|c| c.measured),
+            other => panic!("expected a plan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_plan_that_asks_for_cost_is_priced_from_the_recorded_runs() {
+        let cache = ProjectCache::new();
+        let recorded = costs(json!({"unit": "seconds", "models": {"stg": {"full": [6.0]}, "other": {"full": [2.0]}}}));
+        assert!(matches!(reload_costs(&cache, Some(recorded)), Response::Reloaded { .. }));
+
+        let m = priced(cache.handle(Request::Plan { include_cost: true, include_queue: false })).expect("measured");
+        // Cold, so all four models: stg and other measured, the marts at the median
+        // rate of 6 and 2 seconds a CU, 4.
+        assert_eq!((m.unit.as_str(), m.per_cu, m.total, m.measured), ("seconds", 4.0, 16.0, 8.0));
+        // Unasked, the plan is what it was.
+        assert!(priced(cache.handle(Request::Plan { include_cost: false, include_queue: false })).is_none());
+
+        let restated = cache.handle(Request::Restate {
+            model: "stg".into(),
+            partitions: vec!["p1".into()],
+            include_cost: true,
+            include_queue: false,
+        });
+        let m = priced(restated).expect("a restatement is priced the same way");
+        assert_eq!(m.per_model.iter().map(|x| x.model.as_str()).collect::<Vec<_>>(), ["stg", "mart_a", "mart_b"]);
+    }
+
+    #[test]
+    fn new_costs_leave_a_staged_plan_committable_and_a_bad_record_is_refused() {
+        let cache = ProjectCache::new();
+        assert!(matches!(reload_costs(&cache, None), Response::Reloaded { .. }));
+        let (revision, token) = match cache.handle(Request::Plan { include_cost: true, include_queue: false }) {
+            Response::Plan { revision, token: Some(t), plan } => {
+                assert!(plan.cost.unwrap().measured.is_none(), "no costs, no measured estimate");
+                (revision, t)
+            }
+            other => panic!("{other:?}"),
+        };
+        // Costs price plans; they change none, so the staged plan stays committable.
+        let recorded = costs(json!({"unit": "credits", "models": {"stg": {"full": [3.0]}}}));
+        match reload_costs(&cache, Some(recorded.clone())) {
+            Response::Reloaded { revision: r, .. } => assert_eq!(r, revision),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+
+        // A negative run refuses the reload, and the last good costs keep pricing.
+        let bad = costs(json!({"unit": "credits", "models": {"stg": {"full": [-3.0]}}}));
+        match reload_costs(&cache, Some(bad)) {
+            Response::Error { message } => assert!(message.contains("`stg` has a full run that cost -3"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        let restate = || Request::Restate {
+            model: "stg".into(),
+            partitions: vec!["p1".into()],
+            include_cost: true,
+            include_queue: false,
+        };
+        assert_eq!(priced(cache.handle(restate())).expect("still priced").unit, "credits");
+
+        // A reload replaces the project's files, costs included: without them, none.
+        assert!(matches!(reload_costs(&cache, None), Response::Reloaded { .. }));
+        assert!(priced(cache.handle(restate())).is_none());
     }
 }

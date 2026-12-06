@@ -157,8 +157,13 @@ doc, and the provider logs each one as it runs.
 
 ## Said loudly
 
-Two things are put in the task's doc, in the DAG's doc under **read before
+Three things are put in the task's doc, in the DAG's doc under **read before
 triggering**, and at WARNING level in every run's log:
+
+* **The planner's own warnings** about the task's model (contract v8): a table it reads
+  that is one edit from a model or source, planned as external, so the model lost its
+  edge and runs beside the one it most likely meant. A warning about a model this plan
+  does not rebuild has no task to carry it, so the DAG's doc says it first.
 
 * **A widened replace op**, whichever operator runs the model. The planner could not
   honour the declared strategy and widened to a full refresh of the whole relation:
@@ -166,6 +171,47 @@ triggering**, and at WARNING level in every run's log:
 * **A non-atomic write** (`"atomic": false`), when the task runs the SQL (through
   `conn_id`, or a command that uses `{{ sql }}`): a failure part-way can leave the
   relation partially written, and a retry starts again from the first statement.
+
+## What each run took (`record_costs`)
+
+```python
+dag = build_dag(plan_json, dag_id="freshet_state_plan",
+                command_template="dbt run --select {{ model }}",
+                record_costs="/opt/airflow/project/models/costs.json")
+```
+
+Each task that succeeds records its wall-clock time into `costs.json`, in seconds:
+the record `freshet cost record` keeps, which the next `freshet plan` prices from (a
+measured estimate beside the rate card), and `freshet submit`, the daemon and the
+browser page too. The task times its own `execute`, so the DAG's
+`on_success_callback` stays yours. Freshet's rules apply (`freshet_plan.costs`, the
+module `freshet-dagster` records through): a whole rebuild is kept under `full`, a
+partition-scoped one as its time over its partitions under `partition`, and the last
+20 runs of each.
+
+* A file in another unit is refused when the DAG is built; one that does not exist
+  yet is created by the first run. The path must be one every worker can write.
+* A failed task records nothing. A task whose record fails (the file changed unit, a
+  full disk) still succeeds, with a warning in its log: the model was rebuilt.
+* Tasks record under a lock, a `.costs.json.lock` file beside the record (ignore it in
+  version control), which `freshet cost record` takes too, so runs that finish at
+  once lose none of each other's. It is `flock`'s: it holds on Linux and macOS, not
+  reliably on every network filesystem.
+
+## Links back to the plan (`links`)
+
+```python
+dag = build_dag(plan_json, dag_id="freshet_state_plan",
+                command_template="dbt run --select {{ model }}",
+                links="/opt/airflow/plans/links.json")
+```
+
+Where the plan is shown, as `freshet submit --links` wrote it (or a
+`freshet_plan.links.PlanLinks`, or a mapping): each task's `doc_md` then opens with a
+link to its model's place in the plan, and the DAG's with one to the plan, so whoever
+looks at a failed task is one click from why it ran. A consumer that named no
+`model_url` gets each task linked to the plan's page; one that named neither, no
+links. A link that is not an `http`/`https` URL is refused when the DAG is built.
 
 ## Refusals
 

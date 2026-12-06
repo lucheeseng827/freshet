@@ -26,12 +26,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use freshet_core::{Column, ColumnRef, Materialization, Model, Project};
-use freshet_sql::Catalog;
+use freshet_sql::{Catalog, Folding};
 use serde::Serialize;
 
 use crate::artifacts::{ColumnInfo, Manifest, Node};
 use crate::jinja::{self, Call};
-use crate::sqlscan;
+use freshet_fingerprint::sqlscan;
 
 /// The one column given to a model whose columns cannot be listed. Never zero columns:
 /// a downstream with no columns gives the planner nothing to test, and a model with
@@ -97,17 +97,22 @@ pub struct DbtProject {
     pub project: Project,
     pub models: BTreeMap<String, DbtModel>,
     by_uid: BTreeMap<String, String>,
+    /// How names were read when the models were: what a fingerprint or a column
+    /// proof of them must read them as too.
+    pub(crate) folding: Folding,
 }
 
 impl DbtProject {
-    /// Read every model from its compiled SQL when the manifest has it, else its raw SQL.
+    /// Read every model from its compiled SQL when the manifest has it, else its raw SQL,
+    /// with names as the manifest's adapter reads them.
     pub fn build(manifest: &Manifest) -> Self {
-        Self::build_with(manifest, &default_basis)
+        Self::build_with(manifest, &default_basis, manifest.folding())
     }
 
-    /// Build with the basis decided per model — the diff reads both manifests the same way.
-    pub(crate) fn build_with(manifest: &Manifest, basis: &dyn Fn(&Node) -> SqlBasis) -> Self {
-        Builder::new(manifest).build(basis)
+    /// Build with the basis decided per model and names read as `folding` reads them —
+    /// the diff reads both manifests the same way.
+    pub(crate) fn build_with(manifest: &Manifest, basis: &dyn Fn(&Node) -> SqlBasis, folding: Folding) -> Self {
+        Builder::new(manifest, folding).build(basis)
     }
 
     /// The planner name of the model with this `unique_id`.
@@ -372,6 +377,7 @@ struct Builder<'m> {
     catalog: Catalog,
     /// planner name → its final column names (what a downstream can reference).
     columns_of: BTreeMap<String, Vec<String>>,
+    folding: Folding,
 }
 
 /// What reading one model's SQL produced.
@@ -394,7 +400,7 @@ impl Read {
 }
 
 impl<'m> Builder<'m> {
-    fn new(manifest: &'m Manifest) -> Self {
+    fn new(manifest: &'m Manifest, folding: Folding) -> Self {
         let names = planner_names(manifest);
         let registry = Registry::new(manifest, &names);
         let known_keys = names.keys().filter_map(|uid| registry.key_of.get(uid).cloned()).collect();
@@ -418,9 +424,11 @@ impl<'m> Builder<'m> {
                 catalog.insert(key.clone(), cols);
             }
         }
+        // Read as the SQL reading them is; a model's are its folded build's already.
+        folding.fold_catalog(&mut catalog);
         let ephemeral =
             names.iter().filter(|(uid, _)| is_ephemeral_node(&manifest.nodes[*uid])).map(|(_, n)| n.clone()).collect();
-        Builder { manifest, names, ephemeral, registry, known_keys, catalog, columns_of: BTreeMap::new() }
+        Builder { manifest, names, ephemeral, registry, known_keys, catalog, columns_of: BTreeMap::new(), folding }
     }
 
     fn build(mut self, basis_for: &dyn Fn(&Node) -> SqlBasis) -> DbtProject {
@@ -498,7 +506,7 @@ impl<'m> Builder<'m> {
             );
         }
         let by_uid = self.names.iter().map(|(uid, name)| (uid.clone(), name.clone())).collect();
-        DbtProject { project: Project::from_models(planner_models), models, by_uid }
+        DbtProject { project: Project::from_models(planner_models), models, by_uid, folding: self.folding }
     }
 
     /// The SQL fingerprints are taken over: environment-independent, and the same
@@ -553,7 +561,7 @@ impl<'m> Builder<'m> {
             Ok(sql) => sql,
             Err(reason) => return fallback(reason),
         };
-        let lineage = match freshet_sql::analyze(&sql, &self.known_keys, &self.catalog) {
+        let lineage = match freshet_sql::analyze_with(&sql, &self.known_keys, &self.catalog, self.folding) {
             Ok(l) => l,
             Err(e) => {
                 let msg = e.to_string();
@@ -612,7 +620,7 @@ impl<'m> Builder<'m> {
 
         // Row-deciding references: a filter, join key or grouping decides the rows of
         // every output column, so each one joins every column's upstream.
-        let Some(query) = sqlscan::parse_query(&sql) else {
+        let Some(query) = sqlscan::parse_folded(&sql, self.folding) else {
             return dropped("Freshet could not re-read its SQL".to_string());
         };
         let inlined = if basis == SqlBasis::Compiled { self.inlined_ctes(node) } else { BTreeSet::new() };
@@ -723,7 +731,10 @@ impl<'m> Builder<'m> {
             }
             let Some(inlined) = self.manifest.nodes.get(uid).filter(|n| is_ephemeral_node(n)) else { continue };
             if let Some(key) = self.registry.key_of.get(uid) {
-                out.insert(format!("__dbt__cte__{key}"));
+                // Unquoted in the compiled SQL, so read as the SQL around it is.
+                let mut cte = sqlparser::ast::Ident::new(format!("__dbt__cte__{key}"));
+                self.folding.respell(&mut cte);
+                out.insert(cte.value);
             }
             pending.extend(inlined.depends_on.nodes.iter().map(String::as_str));
         }

@@ -1,0 +1,21 @@
+{
+  "edit": "stg_orders spells its unquoted identifiers in another case, in a project that does not say it runs on PostgreSQL",
+  "must": {},
+  "over": {
+    "engine": {
+      "order_status": "stg_orders' output columns are spelled ID, Customer_ID, AMOUNT_CENTS, Status now, which the column proof reads as renamed, so every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "stg_orders' output columns are spelled ID, Customer_ID, AMOUNT_CENTS, Status now, which the column proof reads as renamed, so every column of stg_orders counts as changed, and revenue reads it",
+      "stg_orders": "no project.json names the warehouse, so identifiers are compared as written: ID is not id to the fingerprint"
+    },
+    "funnel": {
+      "order_status": "stg_orders' output columns are spelled ID, Customer_ID, AMOUNT_CENTS, Status now, which the column proof reads as renamed, so every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "stg_orders' output columns are spelled ID, Customer_ID, AMOUNT_CENTS, Status now, which the column proof reads as renamed, so every column of stg_orders counts as changed, and revenue reads it",
+      "stg_orders": "no warehouse is named on the request, so identifiers are compared as written: ID is not id to the fingerprint"
+    },
+    "dbt": {
+      "order_status": "stg_orders' columns are spelled ID, Status now, so order_status' lineage cannot be read from its SQL and every input reaches it",
+      "revenue": "stg_orders' columns are spelled ID, Customer_ID, AMOUNT_CENTS now, so revenue's lineage cannot be read from its SQL and every input reaches it",
+      "stg_orders": "the manifest names no adapter, so identifiers are compared as written: ID is not id to the fingerprint"
+    }
+  }
+}

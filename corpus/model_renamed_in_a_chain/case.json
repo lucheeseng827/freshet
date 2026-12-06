@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders is renamed stg_order_lines and order_status, which reads it, is renamed order_statuses; status_counts reads the new name",
+  "must": {
+    "stg_order_lines": "it is new; it holds what stg_orders held",
+    "order_statuses": "it is new; it holds what order_status held"
+  }
+}

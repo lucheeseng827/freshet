@@ -42,11 +42,32 @@ fn a_misspelled_model_is_warned_about_and_still_planned() {
     assert!(out.status.success(), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(err.contains(&format!("warning: {NAMED}")), "{err}");
-    assert!(err.contains("--strict-refs refuses it"), "{err}");
-    // The warning is on stderr only: stdout is still the plan, and still the old one.
+    assert!(err.contains("strict_refs (--strict-refs) refuses it"), "{err}");
+    // stdout is still the plan, planned as before: `mart` lost its edge to `stg`. Since
+    // contract v8 the plan says so too, for whoever reads it rather than the terminal.
     let plan: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     let mart = plan["models"].as_array().unwrap().iter().find(|m| m["name"] == "mart").unwrap();
     assert_eq!(mart["depends_on"], serde_json::json!([]));
+    let warning = &plan["warnings"][0];
+    assert_eq!(warning["code"], "undeclared_table");
+    assert_eq!((warning["model"].as_str(), warning["table"].as_str()), (Some("mart"), Some("stgg")));
+    assert_eq!(warning["candidates"], serde_json::json!(["stg"]));
+    assert!(warning["message"].as_str().unwrap().starts_with(NAMED), "{warning}");
+}
+
+/// The plan `submit` sends, and a restatement's, carry the same warnings (v8).
+#[test]
+fn a_submitted_plan_and_a_restatement_carry_the_warning() {
+    let dir = project("carry");
+    let (d, state) = (dir.to_str().unwrap(), dir.join("state.json"));
+    let submitted = freshet(&["submit", "--project", d, "--state", state.to_str().unwrap(), "--dry-run"]);
+    assert!(submitted.status.success(), "{}", stderr(&submitted));
+    let envelope: serde_json::Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    assert_eq!(envelope["plan"]["warnings"][0]["table"], "stgg");
+    let restated = freshet(&["restate", "--project", d, "--model", "stg", "--partitions", "p1", "--json"]);
+    assert!(restated.status.success(), "{}", stderr(&restated));
+    let plan: serde_json::Value = serde_json::from_slice(&restated.stdout).unwrap();
+    assert_eq!(plan["warnings"][0]["table"], "stgg");
 }
 
 #[test]
@@ -90,4 +111,9 @@ fn a_table_read_on_purpose_is_not_warned_about() {
     let out = freshet(&["graph", "--project", dir.to_str().unwrap()]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+    // Nor on the plan: no `warnings` key, so its JSON is what v7 wrote.
+    let state = dir.join("state.json");
+    let out = freshet(&["plan", "--project", dir.to_str().unwrap(), "--state", state.to_str().unwrap(), "--json"]);
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert!(plan.get("warnings").is_none(), "{plan}");
 }

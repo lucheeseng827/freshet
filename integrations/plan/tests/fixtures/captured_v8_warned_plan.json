@@ -1,0 +1,28 @@
+{
+  "models": [
+    {
+      "name": "daily",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": []
+    },
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": []
+    }
+  ],
+  "cold": true,
+  "warnings": [
+    {
+      "code": "undeclared_table",
+      "message": "model `daily` reads `eventz`, which is neither a model nor a declared source: did you mean `events`? It is planned as an external table; strict_refs (--strict-refs) refuses it.",
+      "model": "daily",
+      "table": "eventz",
+      "candidates": [
+        "events"
+      ]
+    }
+  ]
+}

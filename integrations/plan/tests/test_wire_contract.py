@@ -30,6 +30,7 @@ COPIED_FROM_DAGRON_STATE = {
     "captured_v2_fan_in.json": "CAPTURED_V2_FAN_IN",
     "captured_v3_with_a_widening.json": "CAPTURED_V3_WITH_A_WIDENING",
     "captured_from_planner_cli.json": "CAPTURED_FROM_PLANNER_CLI",
+    "captured_v8_warned_plan.json": "CAPTURED_V8_WARNED_PLAN",
 }
 
 # A dagron checkout, when there is one to compare against (CI sets it); the check
@@ -162,7 +163,7 @@ def test_the_golden_plan_compiles_end_to_end():
 
 
 def test_the_contract_version_is_stamped():
-    assert WIRE_CONTRACT_VERSION == "planner-embed/6"
+    assert WIRE_CONTRACT_VERSION == "planner-embed/8"
 
 
 def test_a_cold_plan_says_so_and_a_warm_one_is_unchanged():
@@ -262,3 +263,70 @@ def test_the_fixtures_are_still_byte_for_byte_what_dagron_state_tests_against():
     )
     for name, const in COPIED_FROM_DAGRON_STATE.items():
         assert fixture(name) == consts[const] + "\n", f"{name} has drifted from {const}"
+
+
+# ── contract v8: the planner's warnings ────────────────────────────────────────
+
+NEAR_MISS = {
+    "models": [
+        {"name": "stg", "reason": "directly_changed", "unit": "full_model", "depends_on": []},
+        {"name": "mart", "reason": "directly_changed", "unit": "full_model", "depends_on": []},
+    ],
+    "warnings": [
+        {
+            "code": "undeclared_table",
+            "message": "model `mart` reads `stgg`, which is neither a model nor a declared source: "
+            "did you mean `stg`? It is planned as an external table; strict_refs (--strict-refs) refuses it.",
+            "model": "mart",
+            "table": "stgg",
+            "candidates": ["stg"],
+        }
+    ],
+}
+
+
+def test_a_v8_plan_carries_the_planners_warnings_and_each_task_its_models():
+    from freshet_plan import PlanWarning, compile_plan
+
+    plan = parse_plan(NEAR_MISS)
+    (w,) = plan.warnings
+    assert w == PlanWarning(
+        code="undeclared_table", message=NEAR_MISS["warnings"][0]["message"], model="mart", table="stgg", candidates=("stg",)
+    )
+    tasks = {t.model.name: t for t in compile_plan(NEAR_MISS)}
+    assert tasks["mart"].warnings == (w.message,)
+    assert tasks["stg"].warnings == (), "a warning is its model's"
+
+
+def test_a_plan_without_warnings_has_none_and_a_malformed_one_is_a_violation():
+    from freshet_plan import ContractViolation
+
+    assert parse_plan('{"models":[]}').warnings == ()
+    for bad in ({"warnings": {}}, {"warnings": [{"code": "undeclared_table"}]}, {"warnings": [{**NEAR_MISS["warnings"][0], "candidates": "stg"}]}):
+        with pytest.raises(ContractViolation, match="warnings"):
+            parse_plan({"models": [], **bad})
+    # An unknown kind is read, not refused: a warning is to be shown.
+    future = {**NEAR_MISS["warnings"][0], "code": "something_new"}
+    assert parse_plan({"models": [], "warnings": [future]}).warnings[0].code == "something_new"
+
+
+def test_the_captured_v8_plan_reads_with_its_warning_on_its_task():
+    # What the CLI printed for a model that reads a misspelled table (dagron-state's copy).
+    plan = parse_plan(fixture("captured_v8_warned_plan.json"))
+    (w,) = plan.warnings
+    assert (w.code, w.model, w.table, w.candidates) == ("undeclared_table", "daily", "eventz", ("events",))
+    assert w.message.endswith("It is planned as an external table; strict_refs (--strict-refs) refuses it.")
+    tasks = {t.model.name: t for t in compile_plan(plan)}
+    assert tasks["daily"].warnings == (w.message,)
+
+
+def test_a_warning_about_a_model_the_plan_does_not_rebuild_is_said_elsewhere():
+    from freshet_plan import warnings_elsewhere
+
+    # Only `stg` is rebuilt; the misspelling is `mart`'s, which has no task to carry it.
+    only_stg = {**NEAR_MISS, "models": NEAR_MISS["models"][:1]}
+    assert [t.model.name for t in compile_plan(only_stg)] == ["stg"]
+    assert warnings_elsewhere(only_stg) == (NEAR_MISS["warnings"][0]["message"],)
+    # Rebuilt, it rides on its task, and nothing is said twice.
+    assert warnings_elsewhere(NEAR_MISS) == ()
+    assert warnings_elsewhere({"models": []}) == ()

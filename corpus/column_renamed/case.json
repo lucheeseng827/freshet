@@ -1,0 +1,20 @@
+{
+  "edit": "stg_orders renames amount_cents to amount and revenue reads the new name, keeping its own output",
+  "must": {
+    "stg_orders": "a column is named amount, not amount_cents"
+  },
+  "over": {
+    "engine": {
+      "order_status": "amount_cents is gone, renamed, and a reference to its old name could now mean another column, so every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "its SQL names amount now, which a fingerprint cannot tell from a change to what it computes"
+    },
+    "funnel": {
+      "order_status": "amount_cents is gone, renamed, and a reference to its old name could now mean another column, so every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "its SQL names amount now, which a fingerprint cannot tell from a change to what it computes"
+    },
+    "dbt": {
+      "order_status": "amount_cents is gone, renamed, and a reference to its old name could now mean another column, so every column of stg_orders counts as changed, and order_status reads it",
+      "revenue": "its SQL names amount now, which a fingerprint cannot tell from a change to what it computes"
+    }
+  }
+}

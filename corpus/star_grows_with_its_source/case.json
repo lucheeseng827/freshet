@@ -1,0 +1,6 @@
+{
+  "edit": "raw_orders gains a currency column; no model's SQL changes, and stg_orders selects * from it",
+  "must": {
+    "stg_orders": "select * takes raw_orders' new currency column"
+  }
+}

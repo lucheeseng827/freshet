@@ -7,7 +7,7 @@
  */
 
 import * as em from "./effortmap.js";
-import { plan as runPlan, ready } from "./planner.js";
+import { plan as runPlan, ready, PlannerCrashed, PlannerUnavailable } from "./planner.js";
 import { parseExact, stringifyExact } from "./json.js";
 import { barChart } from "./charts.js";
 
@@ -18,6 +18,8 @@ const state = {
   models: {},          // name -> sql
   sources: {},
   materializations: {},
+  costs: null,         // costs.json, parsed: what the team's runs cost, in its own unit
+  warehouse: null,     // project.json's: how the planner reads the project's names
   plan: null,          // the parsed PlanResponse
   folder: null,        // a directory handle to re-read, where the browser gives one
   priorState: null,    // RAW TEXT — stored and sent as text; see planner.js
@@ -89,6 +91,8 @@ async function loadFromFileList(fileList) {
   const models = {};
   let sources = null;
   let materializations = null;
+  let costs = null;
+  let settings = null;
 
   for (const file of files) {
     // `webkitRelativePath` is "folder/sub/file.sql". Only the top level is taken, to
@@ -106,15 +110,21 @@ async function loadFromFileList(fileList) {
       sources = await file.text();
     } else if (name === "materializations.json" || name === "mat.json") {
       materializations = await file.text();
+    } else if (name === "costs.json" && depth === 1) {
+      costs = await file.text();
+    } else if (name === "project.json" && depth === 1) {
+      settings = await file.text();
     }
   }
-  applyProject(models, sources, materializations, files.length);
+  applyProject(models, sources, materializations, files.length, costs, settings);
 }
 
 async function loadFromDirectoryHandle(handle) {
   const models = {};
   let sources = null;
   let materializations = null;
+  let costs = null;
+  let settings = null;
   let seen = 0;
   for await (const [name, entry] of handle.entries()) {
     if (entry.kind !== "file") continue;
@@ -123,23 +133,67 @@ async function loadFromDirectoryHandle(handle) {
     else if (name === "sources.json") sources = await (await entry.getFile()).text();
     else if (name === "materializations.json" || name === "mat.json")
       materializations = await (await entry.getFile()).text();
+    else if (name === "costs.json") costs = await (await entry.getFile()).text();
+    else if (name === "project.json") settings = await (await entry.getFile()).text();
   }
-  return applyProject(models, sources, materializations, seen);
+  return applyProject(models, sources, materializations, seen, costs, settings);
 }
 
-/** Take a project as the one to plan. False when there was nothing to take. */
-function applyProject(models, sourcesText, materializationsText, seen) {
+/** Take a project as the one to plan. False when there was nothing to take.
+ *
+ *  `costsText` is the folder's `costs.json`, which `freshet cost record` keeps: with
+ *  it, each plan is also priced in the team's own unit. One the planner would refuse
+ *  (not JSON, no unit, a negative run) refuses the folder, as it fails `freshet
+ *  plan`, rather than fail every plan after it. `settingsText` is its `project.json`,
+ *  which names the warehouse whose reading of names the plan uses; refused the same
+ *  way. */
+function applyProject(models, sourcesText, materializationsText, seen, costsText = null, settingsText = null) {
   const names = Object.keys(models);
   if (!names.length) {
     note("project-status", `no .sql files among ${seen} file(s)`, "bad");
     return false;
   }
+  let costs = null;
+  if (costsText) {
+    let problem;
+    try {
+      costs = parseExact(costsText);
+      problem = em.costsProblem(costs);
+    } catch (e) {
+      problem = e.message;
+    }
+    if (problem) {
+      note("project-status", `costs.json: ${problem}`, "bad");
+      return false;
+    }
+  }
+  let warehouse = null;
+  // An empty project.json is a broken one, not an absent one: parse it and refuse it.
+  if (settingsText != null) {
+    let problem;
+    try {
+      const settings = parseExact(settingsText);
+      problem = em.settingsProblem(settings);
+      warehouse = settings.warehouse ?? null;
+    } catch (e) {
+      problem = e.message;
+    }
+    if (problem) {
+      note("project-status", `project.json: ${problem}`, "bad");
+      return false;
+    }
+  }
   state.models = models;
+  state.costs = costs;
+  state.warehouse = warehouse;
   if (sourcesText) $("sources").value = sourcesText.trim();
   if (materializationsText) $("materializations").value = materializationsText.trim();
 
+  const recorded = costs ? Object.keys(costs.models ?? {}).length : 0;
   $("project-status").textContent =
-    `${names.length} model(s): ${names.slice(0, 4).join(", ")}${names.length > 4 ? "…" : ""}`;
+    `${names.length} model(s): ${names.slice(0, 4).join(", ")}${names.length > 4 ? "…" : ""}` +
+    (warehouse ? ` · names read as ${warehouse} reads them` : "") +
+    (costs ? ` · costs.json: runs of ${recorded} model(s), in ${costs.unit}` : "");
   $("run").disabled = false;
   refreshRestateModels();
   return true;
@@ -176,6 +230,11 @@ function buildRequest() {
   };
   // Only when asked, so the request is otherwise the one the golden fixture pins.
   if ($("strict-refs").checked) request.strict_refs = true;
+  // Contract v7: the folder's costs.json prices the effort map in the team's unit.
+  if (state.costs) request.costs = state.costs;
+  // The folder's project.json: names compared as its warehouse reads them.
+  // Even an empty name goes, so the planner refuses it rather than plan as written.
+  if (state.warehouse != null) request.warehouse = state.warehouse;
   if (state.mode === "restate") {
     const partitions = $("restate-partitions").value.split("\n").map((s) => s.trim()).filter(Boolean);
     if (!partitions.length) throw new Error("a restatement needs at least one partition");
@@ -184,7 +243,7 @@ function buildRequest() {
   return request;
 }
 
-function doPlan() {
+async function doPlan() {
   try {
     state.sources = em.sourcesFromJson($("sources").value);
     state.materializations = em.sourcesFromJson($("materializations").value);
@@ -201,6 +260,14 @@ function doPlan() {
     return;
   }
 
+  // Loaded at startup; this waits for that load if a plan is asked for first.
+  try {
+    await ready();
+  } catch (e) {
+    note("plan-status", `could not load the planner: ${e.message}`, "bad");
+    return;
+  }
+
   const started = performance.now();
   // A restatement must not read committed fingerprints: it rebuilds data, and the
   // planner's own contract is that it neither reads nor advances code state.
@@ -211,15 +278,20 @@ function doPlan() {
     result = runPlan(request, prior);
   } catch (e) {
     // The planner reports refusals in band, as `plan.error` below; this is the other
-    // kind — a wasm trap, or output that is not JSON, which `plan()` throws out of.
-    // SHORTFALLS.md §4 is the reason it has to be caught here: a panic across the wasm
-    // boundary leaves nothing useful in the console, so an uncaught throw would leave
-    // the previous plan on screen looking like the answer to this request.
-    note("plan-status", `the planner failed: ${e.message}`, "bad");
+    // kind — a panic or a trap, or output that is not JSON, which `plan()` throws out
+    // of. Caught so the previous plan is not left on screen looking like the answer to
+    // this request. A crash (SHORTFALLS.md §4) names where the planner panicked and
+    // what it said, and the planner has been restarted, or says it could not be; a
+    // planner that could not be restarted refuses the next call the same way.
+    const crashed = e instanceof PlannerCrashed || e instanceof PlannerUnavailable;
+    note("plan-status", crashed ? e.message : `the planner failed: ${e.message}`, "bad");
     $("result").hidden = true;
+    if (crashed) showRestart(e);
     return;
   }
   const elapsed = performance.now() - started;
+  // A restart that failed was tried again before this plan, and worked.
+  if (unrestarted) showRestart({ restarted: true });
 
   if (result.plan.error) {
     note("plan-status", `${result.plan.error.code}: ${result.plan.error.message}`, "bad");
@@ -246,6 +318,7 @@ const colors = () => {
 function render() {
   const plan = state.plan;
   $("result").hidden = false;
+  renderWarnings(plan);
 
   if (!plan.models.length) {
     $("stats").innerHTML = "";
@@ -257,15 +330,30 @@ function render() {
   }
 
   const s = em.summary(plan);
+  // Beside the rate card, never in place of it: CU ranks plans, the measured figure
+  // says what this one is likely to cost, and how much of that was measured.
+  const m = s.measured;
+  const unit = m && `<small>${escapeHtml(m.unit)}</small>`;
+  const measured = m
+    ? [
+        ["Measured cost", `${fmtCu(m.total)} ${unit}`, `${Math.round(m.share * 100)}% from recorded runs`],
+        ["Avoided, measured", `${fmtCu(m.avoided)} ${unit}`],
+      ]
+    : [];
   $("stats").innerHTML = [
     ["Models rebuilding", s.models],
     ["Predicted cost", `${fmtCu(s.totalCu)} <small>CU</small>`],
     ["Avoided by pruning", s.avoidedCu === null ? "—" : `${fmtCu(s.avoidedCu)} <small>CU</small>`],
+    ...measured,
     ["Work items", s.workItems ?? "—"],
     ["Critical path", s.depth ?? "—"],
     ["Widest wave", s.width ?? "—"],
   ]
-    .map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`)
+    .map(
+      ([k, v, sub]) =>
+        `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div>` +
+        `${sub ? `<div class="s">${sub}</div>` : ""}</div>`
+    )
     .join("");
 
   const verb = state.mode === "restate" ? "restated" : "changed directly";
@@ -277,6 +365,15 @@ function render() {
   renderBreakdown(plan);
   renderQueue(plan);
   selectTab("effort");
+}
+
+/** The planner's warnings (contract v8), above everything else: today each table one
+ *  edit from a model or source, planned as external, so the model that misspelled it
+ *  lost its edge. About the project, so shown whatever the plan rebuilds. */
+function renderWarnings(plan) {
+  $("plan-warnings").innerHTML = (plan.warnings ?? [])
+    .map((w) => `<div class="note warn">${escapeHtml(w.message)}</div>`)
+    .join("");
 }
 
 function renderEffort(plan) {
@@ -553,3 +650,15 @@ ready()
     $("engine-dot").className = "dot bad";
     $("engine-status").textContent = `could not load the planner: ${e.message}`;
   });
+
+/** Whether the engine status says the planner could not be restarted. */
+let unrestarted = false;
+
+/** After a crash: the engine status says the planner was restarted, or could not be. */
+function showRestart(crash) {
+  unrestarted = !crash.restarted;
+  $("engine-dot").className = crash.restarted ? "dot ok" : "dot bad";
+  $("engine-status").textContent = crash.restarted
+    ? "planner restarted after a crash — running locally in this page, nothing is uploaded"
+    : "the planner crashed and could not be restarted: reload the page";
+}

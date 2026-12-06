@@ -49,11 +49,12 @@ class FreshetSQLExecuteQueryOperator(FreshetTaskMixin, SQLExecuteQueryOperator):
         *,
         freshet_facts: Optional[Mapping[str, Any]] = None,
         freshet_warnings: Iterable[str] = (),
+        freshet_record_costs: Optional[str] = None,
+        freshet_partitions: Optional[Sequence[str]] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self._init_freshet(freshet_facts, freshet_warnings)
+        self._init_freshet(freshet_facts, freshet_warnings, freshet_record_costs, freshet_partitions)
 
     def execute(self, context: Any) -> Any:
-        self._announce_freshet()
-        return super().execute(context)
+        return self._run_freshet(lambda: super(FreshetSQLExecuteQueryOperator, self).execute(context))

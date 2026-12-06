@@ -70,13 +70,22 @@ it — and each model is fingerprinted with `freshet-fingerprint`'s `AstFingerpr
 with the node's `unique_id` so a development schema is not a change. Also a change, as in
 dbt's own `state:modified`: the materialization, the relation it builds, a macro it calls
 (transitively), and a non-model input (a seed's contents, a snapshot, a source's
-location). New models are changed; removed ones are listed.
+location). New models are changed; removed ones are listed. A new model that is a
+removed one renamed (the same SQL, columns, materialization and inputs, and no changed
+macro) is changed `renamed from` it with no changed column, and a model that reads it
+under its new name and is otherwise unchanged is not changed at all, unless it is a
+view, a materialized view or a materialization Freshet does not know: the warehouse may
+have made it from SQL that names the old relation.
 
 The planner core then marks every output column of a changed model as changed —
-unless the only edit is inside individual projection expressions, in which case the
-**column diff** narrows it to the columns those expressions reach (followed by name
-through every CTE). Any structural edit, or a changed column that later feeds a filter,
-join or grouping, means every column.
+unless the edit only changes, adds or reorders projection items (or a `select *` gained
+a column), in which case the **column diff** narrows it to the columns the edit reaches,
+matched by name and followed by name through every CTE; a reorder reaches none. Any
+structural edit, a removed or renamed column, a new column named as something the
+query already reads, or a changed column that later feeds a filter, join or grouping,
+means every column. `freshet plan`, `freshet-serve` and the bindings narrow a redefined
+model with the same proof (`freshet_fingerprint::columns`), against the shape their
+state kept of the model's last version.
 
 ## Reading the numbers
 

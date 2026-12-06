@@ -49,7 +49,7 @@ use freshet_core::{CostModel, Materialization, Project};
 use freshet_embed::{to_wire, to_wire_with_estimate_and_budget, with_hints};
 use freshet_fingerprint::{AstFingerprinter, TreeHashes};
 use freshet_incremental::IncrementalConfig;
-use freshet_sql::{build_project_taking, Catalog, Undeclared, UndeclaredTables};
+use freshet_sql::{build_project_taking, Catalog, Folding, Undeclared, UndeclaredTables};
 use freshet_state::StateSnapshot;
 use state::{ExpectedVersion, StateLocation};
 
@@ -275,6 +275,12 @@ enum Cmd {
         /// commit it later receives against the one it approved.
         #[arg(long)]
         with_next_state: bool,
+        /// Write where the consumer shows the plan — `{"url", "model_url"}` from its
+        /// reply, `null` where it names none — for a runner that links each task
+        /// back to the plan (freshet-airflow, freshet-dagster, dagron-state).
+        /// Written on every submit that succeeds, an empty plan's too.
+        #[arg(long, value_name = "FILE", conflicts_with = "dry_run")]
+        links: Option<PathBuf>,
         /// Carry each model's SQL in the plan (contract v4), so the consumer can run
         /// it — e.g. through `{{ sql }}` in dagron-state.
         #[command(flatten)]
@@ -301,7 +307,7 @@ fn main() -> Result<()> {
             cmd_cost_record(&project, &model, value, partitions, unit.as_deref())
         }
         #[cfg(feature = "submit")]
-        Cmd::Submit { project, state, to, command, options_file, no_graph, dry_run, headers, with_next_state, render } => {
+        Cmd::Submit { project, state, to, command, options_file, no_graph, dry_run, headers, with_next_state, links, render } => {
             cmd_submit(SubmitArgs {
                 project_dir: &project,
                 state: &state,
@@ -312,6 +318,7 @@ fn main() -> Result<()> {
                 dry_run,
                 headers: &headers,
                 with_next_state,
+                links: links.as_deref(),
                 render: &render,
             })
         }
@@ -351,9 +358,10 @@ fn diff_against_state(
     project: &Project,
     trees: TreeHashes,
     incremental: &IncrementalConfig,
+    folding: Folding,
     previous: &StateSnapshot,
 ) -> freshet_embed::CodeChangePlan {
-    let fp = AstFingerprinter::new();
+    let fp = AstFingerprinter::new().folding(folding);
     let current = fp.report_hashed(project, trees).into_state_map();
     // A scheme upgrade re-keys unchanged models instead of rebuilding them.
     let r = freshet_fingerprint::reconcile_from(previous, project, &fp, current);
@@ -364,7 +372,19 @@ fn diff_against_state(
             r.rekeyed.len()
         );
     }
-    freshet_embed::plan_code_change(project, previous, r.current, r.changed, incremental)
+    let planned = freshet_embed::plan_code_change(project, previous, r.current, r.changed, incremental, folding);
+    // A renamed model is built under its new name; what reads it there is not rebuilt.
+    for (now, then) in &planned.renames.renamed {
+        eprintln!("note: `{then}` is now `{now}`: built under its new name, as its old self");
+    }
+    if !planned.renames.followed.is_empty() {
+        eprintln!(
+            "note: {} model(s) read a renamed model under its new name and are otherwise unchanged — \
+             re-keyed on the next commit, not rebuilt",
+            planned.renames.followed.len()
+        );
+    }
+    planned
 }
 
 /// Load `--state`, saying which hosted version the plan is computed against.
@@ -426,11 +446,11 @@ fn cmd_plan(
     with_next_state: bool,
     render: &RenderArgs,
 ) -> Result<()> {
-    let (Loaded { project, incremental }, trees) = load_project_hashed(project_dir)?;
+    let (Loaded { project, incremental, warnings, folding }, trees) = load_project_hashed(project_dir)?;
     let location = StateLocation::parse(state_arg)?;
     let prior = load_state(&location, expect)?;
-    let freshet_embed::CodeChangePlan { plan, redefined, next_state } =
-        diff_against_state(&project, trees, &incremental, &prior.snapshot);
+    let freshet_embed::CodeChangePlan { plan, redefined, next_state, .. } =
+        diff_against_state(&project, trees, &incremental, folding, &prior.snapshot);
 
     let budget_millicu = budget.map(budget_to_millicu).transpose()?;
     // One call produces both the JSON and the headroom, so the number printed to a
@@ -448,6 +468,8 @@ fn cmd_plan(
     // no state file yet, or an empty one. Not a scheme upgrade, which re-keys the
     // models it finds unchanged above instead of rebuilding them.
     resp.cold = prior.snapshot.fingerprints.is_empty();
+    // Contract v8: the near misses the build warned of on stderr, on the plan too.
+    resp.warnings = warnings;
     let headroom = resp.headroom.clone();
     let over_budget = headroom.as_ref().is_some_and(|h| h.exceeded);
 
@@ -612,6 +634,7 @@ struct SubmitArgs<'a> {
     dry_run: bool,
     headers: &'a [String],
     with_next_state: bool,
+    links: Option<&'a Path>,
     render: &'a RenderArgs,
 }
 
@@ -623,11 +646,21 @@ struct SubmitArgs<'a> {
 /// loop it exists for.
 #[cfg(feature = "submit")]
 fn cmd_submit(args: SubmitArgs<'_>) -> Result<()> {
-    let (Loaded { project, incremental }, trees) = load_project_hashed(args.project_dir)?;
+    // A links file an earlier submit left goes first: should this one fail, a
+    // runner finds no file rather than links to another plan.
+    if let Some(path) = args.links {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("removing the earlier {}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    let (Loaded { project, incremental, warnings, folding }, trees) = load_project_hashed(args.project_dir)?;
     let location = StateLocation::parse(args.state)?;
     let prior = load_state(&location, None)?;
-    let freshet_embed::CodeChangePlan { plan, redefined, next_state } =
-        diff_against_state(&project, trees, &incremental, &prior.snapshot);
+    let freshet_embed::CodeChangePlan { plan, redefined, next_state, .. } =
+        diff_against_state(&project, trees, &incremental, folding, &prior.snapshot);
 
     // An empty plan opens no socket. But `--dry-run` promises the request body on
     // stdout, and the README pipes that straight into `dagron-state explain -`, so
@@ -636,7 +669,7 @@ fn cmd_submit(args: SubmitArgs<'_>) -> Result<()> {
     if plan.is_empty() {
         if !args.dry_run {
             println!("nothing to backfill — state is up to date. Submitted nothing.");
-            return Ok(());
+            return write_links(args.links, &submit::Links::default());
         }
         eprintln!("nothing to backfill — state is up to date; the body below is empty.");
     }
@@ -648,6 +681,14 @@ fn cmd_submit(args: SubmitArgs<'_>) -> Result<()> {
     let mut wire = freshet_embed::to_wire_with_estimate(&project, &plan, &incremental, &CostModel::default(), true, false);
     // Contract v6, as `plan` says it: no committed fingerprints to diff against.
     wire.cold = prior.snapshot.fingerprints.is_empty();
+    // Contract v8, as `plan` carries them.
+    wire.warnings = warnings;
+    // Contract v7: the same effort map in the team's own unit, when it records what
+    // its runs cost, so a consumer that meters a plan can read what it is likely to
+    // cost rather than only the rate card.
+    if let Some(costs) = read_costs(args.project_dir)? {
+        freshet_embed::attach_measured(&mut wire, &project, &plan, &costs);
+    }
     if args.with_next_state {
         wire.next_state = Some(next_state);
     }
@@ -682,6 +723,15 @@ fn cmd_submit(args: SubmitArgs<'_>) -> Result<()> {
         // Not an error: the response schema belongs to the consumer, not to us.
         None => println!("submitted {n} model(s); HTTP {} — {}", reply.status, reply.body.trim()),
     }
+    // Where the consumer shows the plan, when it says.
+    let links = reply.links();
+    if let Some(url) = &links.url {
+        println!("plan: {url}");
+    }
+    for why in &links.ignored {
+        eprintln!("not linked: {why}");
+    }
+    write_links(args.links, &links)?;
     eprintln!(
         "state not committed: the run has not finished. Once it has:\n  \
          freshet plan --project {} --state {} --commit{}",
@@ -690,6 +740,14 @@ fn cmd_submit(args: SubmitArgs<'_>) -> Result<()> {
         expect_flag(prior.expect_version_arg()),
     );
     Ok(())
+}
+
+/// `--links`: where the consumer shows the plan, for a runner to link its tasks to.
+#[cfg(feature = "submit")]
+fn write_links(path: Option<&Path>, links: &submit::Links) -> Result<()> {
+    let Some(path) = path else { return Ok(()) };
+    let body = serde_json::to_string_pretty(&links.to_json()).context("serializing the links")?;
+    std::fs::write(path, body + "\n").with_context(|| format!("writing {}", path.display()))
 }
 
 #[allow(clippy::too_many_arguments)] // one per flag; the dispatch arm names them all
@@ -703,7 +761,7 @@ fn cmd_restate(
     expect: Option<ExpectedVersion>,
     render: &RenderArgs,
 ) -> Result<()> {
-    let Loaded { project, incremental, .. } = load_project(project_dir)?;
+    let Loaded { project, incremental, warnings, .. } = load_project(project_dir)?;
     // Parsed before planning, so a bad URL or a missing token fails before the plan
     // is printed as though it will be recorded.
     let location = state_arg.map(StateLocation::parse).transpose()?;
@@ -713,6 +771,8 @@ fn cmd_restate(
     let plan = freshet_embed::plan_restatement(&project, &incremental, model, partitions)
         .context("planning restatement")?;
     let mut resp = to_wire(&plan, &project, &incremental);
+    // Contract v8: a restatement reads the same project, near misses and all.
+    resp.warnings = warnings;
     // A restatement rewrites data, never definitions: nothing is recreated unless
     // named with --recreate.
     if let Some(opts) = render.options(BTreeSet::new())? {
@@ -788,8 +848,8 @@ fn print_sql_human(resp: &freshet_embed::PlanResponse) {
 }
 
 fn cmd_fingerprint(project_dir: &Path) -> Result<()> {
-    let (Loaded { project, .. }, trees) = load_project_hashed(project_dir)?;
-    let report = AstFingerprinter::new().report_hashed(&project, trees);
+    let (Loaded { project, folding, .. }, trees) = load_project_hashed(project_dir)?;
+    let report = AstFingerprinter::new().folding(folding).report_hashed(&project, trees);
     for (name, fp) in &report.per_model {
         println!("{name:<24} {:016x}  [{:?}]", fp.fingerprint, fp.scheme);
     }
@@ -816,9 +876,15 @@ fn cmd_graph(project_dir: &Path) -> Result<()> {
     }
 }
 
-/// `costs.json` in `dir`, if the team keeps one.
+/// `costs.json` in `dir`, if the team keeps one. A record with no unit or a negative
+/// run is an error naming the file, never an estimate priced from it.
 fn read_costs(dir: &Path) -> Result<Option<freshet_embed::measured::Costs>> {
-    read_json_map(&dir.join("costs.json"))
+    let path = dir.join("costs.json");
+    let costs: Option<freshet_embed::measured::Costs> = read_json_map(&path)?;
+    if let Some(costs) = &costs {
+        costs.check().with_context(|| format!("reading {}", path.display()))?;
+    }
+    Ok(costs)
 }
 
 fn cmd_cost_record(dir: &Path, model: &str, value: f64, partitions: Option<usize>, unit: Option<&str>) -> Result<()> {
@@ -826,6 +892,11 @@ fn cmd_cost_record(dir: &Path, model: &str, value: f64, partitions: Option<usize
         anyhow::bail!("{} has no model `{model}` ({model}.sql)", dir.display());
     }
     let path = dir.join("costs.json");
+    // The same lock freshet-dagster's ops and freshet-airflow's tasks take around their
+    // records (freshet_plan.costs): an exclusive flock on a sidecar file, held across
+    // the read and the rename, so a run recorded here and one a job records at the
+    // same moment cannot drop each other. Released when `_lock` drops.
+    let _lock = lock_costs(dir)?;
     let mut costs = match (read_costs(dir)?, unit) {
         (Some(costs), Some(unit)) if costs.unit != unit => anyhow::bail!(
             "{} records costs in {}, not {unit}: one file holds one unit",
@@ -853,6 +924,19 @@ fn cmd_cost_record(dir: &Path, model: &str, value: f64, partitions: Option<usize
     };
     eprintln!("recorded {model}: {what} at {value} {} -> {}", costs.unit, path.display());
     Ok(())
+}
+
+/// An exclusive lock on `.costs.json.lock` beside `costs.json`, held while the guard lives.
+fn lock_costs(dir: &Path) -> Result<std::fs::File> {
+    let path = dir.join(".costs.json.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock().with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
 }
 
 /// The measured line beside the rate card, when the team records what runs cost.
@@ -1039,7 +1123,8 @@ fn describe_widening(w: &freshet_incremental::Widening) -> String {
 }
 
 /// Load a project directory: `*.sql` models + optional `sources.json` +
-/// optional `materializations.json` + optional `incremental.json`.
+/// optional `materializations.json` + optional `incremental.json` + optional
+/// `project.json`, which names the warehouse whose reading of names the build uses.
 fn load_project(dir: &Path) -> Result<Loaded> {
     load(dir, None)
 }
@@ -1070,9 +1155,10 @@ fn load(dir: &Path, mut trees: Option<&mut TreeHashes>) -> Result<Loaded> {
 
     let sources: Catalog = read_json_map(&dir.join("sources.json"))?.unwrap_or_default();
     let hints = read_materializations(&dir.join("materializations.json"))?;
+    let folding = read_folding(&dir.join("project.json"))?;
 
     let undeclared = UNDECLARED.get().copied().unwrap_or_default();
-    let built = build_project_taking(&models, &sources, Some(undeclared), |name, query| {
+    let built = build_project_taking(&models, &sources, Some(undeclared), folding, |name, query| {
         if let Some(trees) = trees.as_deref_mut() {
             trees.take(name, query);
         }
@@ -1080,13 +1166,22 @@ fn load(dir: &Path, mut trees: Option<&mut TreeHashes>) -> Result<Loaded> {
     .context("building project from SQL")?;
     // Without --strict-refs an undeclared table is planned as external, as it
     // always was. One spelled a single edit from a model or source is most likely
-    // a typo, so it is named; the rest are tables read on purpose.
-    for t in built.undeclared.iter().filter(|t| !t.candidates.is_empty()) {
-        eprintln!("warning: {t} It is planned as an external table; --strict-refs refuses it.");
+    // a typo, so it is named, on stderr and on the plan (contract v8), in the one
+    // wording freshet-embed gives it; the rest are tables read on purpose.
+    let warnings = freshet_embed::undeclared_warnings(&built.undeclared);
+    for w in &warnings {
+        eprintln!("warning: {}", w.message);
     }
     let project = with_hints(built.project, &hints);
     let incremental = read_incremental(&dir.join("incremental.json"))?;
-    Ok(Loaded { project, incremental })
+    Ok(Loaded { project, incremental, warnings, folding })
+}
+
+/// How `project.json`'s warehouse reads names; as written without the file, or
+/// without a warehouse in it. An unknown warehouse or field is an error.
+fn read_folding(path: &Path) -> Result<Folding> {
+    let settings: freshet_embed::ProjectSettings = read_json_map(path)?.unwrap_or_default();
+    settings.folding().with_context(|| format!("reading {}", path.display()))
 }
 
 /// Everything a project directory yields that a caller still needs.
@@ -1099,6 +1194,12 @@ fn load(dir: &Path, mut trees: Option<&mut TreeHashes>) -> Result<Loaded> {
 struct Loaded {
     project: Project,
     incremental: IncrementalConfig,
+    /// Contract v8's `warnings`: each undeclared table one edit from a model or
+    /// source, which every plan of this project carries.
+    warnings: Vec<freshet_embed::WireWarning>,
+    /// How `project.json`'s warehouse reads names, as the build did: what the
+    /// fingerprints and the column proof must read them as too.
+    folding: Folding,
 }
 
 /// Read `incremental.json`: per-model `grain`, per-edge lookback `edges`, and the

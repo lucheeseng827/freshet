@@ -41,10 +41,24 @@ from freshet_plan import (
     compile_plan,
     misspelled_placeholders,
     unknown_placeholders,
+    warnings_elsewhere,
 )
 from freshet_plan.explain import count, summary, ticked, unit_words, warnings, why, writes_words
+from freshet_plan.links import LinksInput, PlanLinks
 
-__all__ = ["DEFAULT_TAGS", "SHELL", "OpSpec", "JobSpec", "CommandFailed", "plan_ops", "op_names", "run_command"]
+__all__ = [
+    "DEFAULT_TAGS",
+    "SHELL",
+    "OpSpec",
+    "JobSpec",
+    "CommandFailed",
+    "plan_ops",
+    "op_names",
+    "run_command",
+    "asset_key_parts",
+    "materializations",
+    "materialization_metadata",
+]
 
 #: Tags for the generated job unless ``job_kwargs`` sets its own. ``state-plan`` is
 #: what dagron-state and freshet-airflow label a plan's runs with, too.
@@ -73,6 +87,9 @@ class OpSpec:
     warnings: Tuple[str, ...]
     #: The command with this model's placeholders expanded; ``None`` when ``run`` runs it.
     command: Optional[str] = None
+    #: Where the model is shown in the plan (``links``), or ``None``: first in the
+    #: description, and on each materialization.
+    link: Optional[str] = None
 
     @property
     def facts(self) -> Dict[str, Any]:
@@ -109,6 +126,7 @@ def plan_ops(
     graph: Optional[Mapping[str, Sequence[str]]] = None,
     ordering: str = "derived",
     valid_name: Callable[[str], bool] = lambda name: True,
+    links: LinksInput = None,
 ) -> JobSpec:
     """Decide the job for ``plan``: one op per model, wired from the plan's own edges.
 
@@ -120,7 +138,12 @@ def plan_ops(
     Refuses, in dagron-state's order: a failed plan, an empty one, then nothing to run
     it with; after those, both ways at once, and a template whose ``{{ }}`` Freshet
     would not expand.
+
+    ``links`` is where the plan is shown (:class:`freshet_plan.links.PlanLinks`, or the
+    file ``freshet submit --links`` wrote): each op's description opens with a link to
+    its model's place in the plan, and the job's with one to the plan.
     """
+    plan_links = PlanLinks.of(links)
     tasks = compile_plan(plan, graph=graph, ordering=ordering)
     runs_sql = _check_way(command_template, run)
 
@@ -128,22 +151,32 @@ def plan_ops(
     ops: List[OpSpec] = []
     for task in tasks:
         upstream = tuple(sorted(names[t] for t in task.upstream))
-        notes = warnings(task.model, runs_sql)
+        # The planner's own warnings about this model (contract v8) beside the ones
+        # read off it here: said in the description and logged when the op runs.
+        notes = (*task.warnings, *warnings(task.model, runs_sql))
         ops.append(
             OpSpec(
                 name=names[task.task_id],
                 task=task,
                 upstream=upstream,
-                description=_op_description(task, upstream, notes, run is not None, runs_sql),
+                description=_op_description(
+                    task, upstream, notes, run is not None, runs_sql, plan_links.model_markdown(task.model.name)
+                ),
                 tags=_op_tags(task),
                 warnings=notes,
                 # From the way _check_way chose: with `run`, a blank template beside
                 # it is no command, and rendering it would run `bash -c ""` instead.
                 command=None if run is not None else task.render(command_template),
+                link=plan_links.model(task.model.name),
             )
         )
     headline = summary(tasks, graph)
-    return JobSpec(ops=tuple(ops), summary=headline, description=_job_description(headline, ops))
+    elsewhere = warnings_elsewhere(plan)
+    return JobSpec(
+        ops=tuple(ops),
+        summary=headline,
+        description=_job_description(headline, ops, elsewhere, plan_links.plan_markdown()),
+    )
 
 
 def op_names(tasks: Sequence[Task], valid_name: Callable[[str], bool] = lambda name: True) -> Dict[str, str]:
@@ -202,6 +235,52 @@ def run_command(
             log(line)
     if proc.returncode:
         raise CommandFailed(model, proc.returncode, tail)
+
+
+# ── what a run reports ─────────────────────────────────────────────────────────
+
+
+def asset_key_parts(prefix: Optional[Sequence[str]]) -> Optional[Tuple[str, ...]]:
+    """``prefix`` checked: ``None`` (no materializations), or the key parts every model's
+    asset key starts with, ``()`` for none.
+
+    A bare string is refused rather than read as one part per character.
+    """
+    if prefix is None:
+        return None
+    if isinstance(prefix, (str, bytes)) or not all(isinstance(p, str) and p for p in prefix):
+        raise TypeError(
+            "asset_key_prefix is a sequence of key parts, such as ['warehouse'] or [] for none, "
+            f"each a non-empty string, not {prefix!r}"
+        )
+    return tuple(prefix)
+
+
+def materializations(task: Task, prefix: Sequence[str]) -> List[Tuple[Tuple[str, ...], Optional[str]]]:
+    """The ``(asset key, partition)`` a successful rebuild of ``task`` materialized.
+
+    The asset key is ``prefix`` and the model's own name, not the op's sanitized one.
+    A whole rebuild is one materialization with no partition; a partition-scoped one is
+    one per partition, and a rebuild of no partitions materialized nothing.
+    """
+    key = (*prefix, task.model.name)
+    if task.model.partitions is None:
+        return [(key, None)]
+    return [(key, p) for p in task.model.partitions]
+
+
+def materialization_metadata(task: Task, seconds: float) -> Dict[str, Any]:
+    """What each materialization of ``task`` says: why Freshet rebuilt it, in what
+    unit, what the write does, and how long the op took."""
+    model = task.model
+    meta: Dict[str, Any] = {
+        "freshet/reason": why(model),
+        "freshet/unit": unit_words(model),
+        "freshet/seconds": round(seconds, 3),
+    }
+    if model.replace is not None:
+        meta["freshet/writes"] = writes_words(model.replace)
+    return meta
 
 
 # ── deciding ───────────────────────────────────────────────────────────────────
@@ -274,10 +353,20 @@ def _op_tags(task: Task) -> Dict[str, str]:
 # ── explaining ─────────────────────────────────────────────────────────────────
 
 
-def _op_description(task: Task, upstream: Sequence[str], notes: Sequence[str], by_run: bool, runs_sql: bool) -> str:
-    """An op's description: the warnings first, then why it runs, then the record."""
+def _op_description(
+    task: Task,
+    upstream: Sequence[str],
+    notes: Sequence[str],
+    by_run: bool,
+    runs_sql: bool,
+    link: Optional[str] = None,
+) -> str:
+    """An op's description: the link back to the plan, the warnings, then why it
+    runs, then the record."""
     model = task.model
     lines = [f"**Freshet plan: `{model.name}`**", ""]
+    if link is not None:
+        lines += [link, ""]
     for note in notes:
         lines += [f"> **WARNING:** {note}", ""]
     lines += [
@@ -309,10 +398,17 @@ def _sql_words(sql: Sql, by_run: bool, runs_sql: bool) -> str:
     return f"{what}, rendered by Freshet; this op's command does not use them"
 
 
-def _job_description(headline: str, ops: Sequence[OpSpec]) -> str:
-    """The job's description: dagron-state's ``explain``, trimmed to what fits a job page."""
+def _job_description(
+    headline: str, ops: Sequence[OpSpec], elsewhere: Sequence[str] = (), link: Optional[str] = None
+) -> str:
+    """The job's description: dagron-state's ``explain``, trimmed to what fits a job page.
+
+    ``elsewhere`` is the planner's warnings about models no op here rebuilds, which
+    only the job can say; ``link`` the plan where it is shown."""
     lines = ["**Freshet state plan**", "", f"**{headline}**", ""]
-    notes = [w for op in ops for w in op.warnings]
+    if link is not None:
+        lines += [link, ""]
+    notes = [*elsewhere, *(w for op in ops for w in op.warnings)]
     if notes:
         lines.append("> **WARNING: read before launching.**")
         lines += [f"> - {w}" for w in notes]

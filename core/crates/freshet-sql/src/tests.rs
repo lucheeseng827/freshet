@@ -872,6 +872,30 @@ fn an_empty_column_list_declares_a_source_whose_columns_are_unknown() {
 }
 
 #[test]
+fn a_whole_row_passed_to_a_function_reads_every_column() {
+    let sources = Catalog::from([("t".to_string(), vec!["id".to_string(), "x".to_string()])]);
+    for sql in [
+        "select t.id, row_to_json(t.*) as j from t",
+        "select t.id, to_json(t) as j from t",
+        "select t.id, hash(*) as j from t",
+        "select t.id, count(t.*) as j from t group by t.id",
+    ] {
+        let built = build_project(&pairs(&[("m", sql)]), &sources).unwrap();
+        let j = &built.get("m").unwrap().columns[1];
+        // An empty `upstream` is lineage unknown, which the planner reads as every
+        // column of every relation the model reads (`freshet_core::Column`).
+        assert!(j.upstream.is_empty(), "{sql}: {:?}", j.upstream);
+    }
+    // `count(*)` reads no value: it depends on the rows alone.
+    let built = build_project(
+        &pairs(&[("m", "select t.id, count(*) as n from t group by t.id")]),
+        &sources,
+    )
+    .unwrap();
+    assert!(!built.get("m").unwrap().columns[1].upstream.is_empty());
+}
+
+#[test]
 fn star_over_a_model_with_no_derivable_columns_still_expands_to_none() {
     // An empty list means "declared without its columns" only for a source, which
     // someone wrote down. A model whose columns cannot be derived (a VALUES body) is
@@ -1028,4 +1052,353 @@ fn edit_distance_agrees_with_the_full_table() {
             }
         }
     }
+}
+
+/// `undeclared_in` gives a model the build's own answer, for every model or for a few:
+/// what the daemon's incremental reparse relies on to check only the models it parsed.
+#[test]
+fn undeclared_in_answers_for_a_model_as_the_build_does() {
+    let sources = cat(&[("raw", &["a"]), ("events", &[])]);
+    let models = pairs(&[
+        ("stg", "select a from raw join events using (a)"),
+        // A typo one edit from a model, and one from a source.
+        ("mart", "select a from stgg join rawx using (a)"),
+        // Folding, schemas and quoting, as the build resolves them.
+        ("m1", "select a from STG join analytics.mart using (a)"),
+        ("m2", "select a from \"Stg\""),
+        // CTEs scoped as SQL scopes them: the import CTE reads the model it shadows,
+        // a later CTE hides nothing from an earlier one, a nested CTE only its query.
+        ("m3", "with stg as (select a from stg), x as (select a from y), y as (select a from stg) select a from x"),
+        ("m4", "select a from (with t as (select a from raw) select a from t) s join t using (a)"),
+        ("m5", "select a from nowhere_close_to_anything"),
+    ]);
+    let names: BTreeSet<String> = models.iter().map(|(n, _)| n.clone()).collect();
+    let whole = build_project_with(&models, &sources, Undeclared::External)
+        .unwrap()
+        .undeclared;
+    let found: Vec<(&str, &str)> = whole
+        .iter()
+        .map(|u| (u.model.as_str(), u.table.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("mart", "stgg"),
+            ("mart", "rawx"),
+            ("m2", "\"Stg\""),
+            ("m3", "y"),
+            ("m4", "t"),
+            ("m5", "nowhere_close_to_anything"),
+        ],
+        "the project exercises every case: {whole:?}"
+    );
+
+    let all: Vec<(&str, &str)> = models
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    assert_eq!(
+        undeclared_in(&all, &names, &sources, Folding::AsWritten).unwrap(),
+        whole
+    );
+
+    // A few models, in the order given: each one's entries, and only those.
+    let some = [all[5], all[1]];
+    let want: Vec<UndeclaredTable> = ["m4", "mart"]
+        .iter()
+        .flat_map(|m| whole.iter().filter(move |u| u.model == *m).cloned())
+        .collect();
+    assert_eq!(
+        undeclared_in(&some, &names, &sources, Folding::AsWritten).unwrap(),
+        want
+    );
+    assert_eq!(
+        undeclared_in(&[all[0]], &names, &sources, Folding::AsWritten).unwrap(),
+        vec![]
+    );
+
+    let err = undeclared_in(
+        &[("broken", "select from")],
+        &names,
+        &sources,
+        Folding::AsWritten,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("parsing model `broken`"),
+        "{err:#}"
+    );
+}
+
+// ---- identifier folding ----------------------------------------------------
+
+fn respelled(folding: Folding, ident: Ident) -> (Option<char>, String) {
+    let mut ident = ident;
+    folding.respell(&mut ident);
+    (ident.quote_style, ident.value)
+}
+
+#[test]
+fn a_name_is_respelled_as_the_warehouse_resolves_it() {
+    let bare = |v: &str| Ident::new(v);
+    let quoted = |v: &str| Ident::with_quote('"', v);
+    let same = |v: &str| (None, v.to_string());
+    let exact = |v: &str| (Some('"'), v.to_string());
+
+    // PostgreSQL: an unquoted name means its lower case, a quoted one is exact.
+    let pg = Folding::Lower;
+    assert_eq!(respelled(pg, bare("Order_ID")), same("order_id"));
+    assert_eq!(respelled(pg, quoted("order_id")), same("order_id"));
+    assert_eq!(respelled(pg, quoted("Order_ID")), exact("Order_ID"));
+
+    // Snowflake: an unquoted name means its upper case, and is spelled so: the name it
+    // stores. A quoted lower-case name is another one, and spelled apart.
+    let sf = Folding::Upper;
+    assert_eq!(respelled(sf, bare("Order_ID")), same("ORDER_ID"));
+    assert_eq!(respelled(sf, quoted("ORDER_ID")), same("ORDER_ID"));
+    assert_eq!(respelled(sf, quoted("order_id")), exact("order_id"));
+
+    // A name that unquoted would print as something else keeps its quotes: an
+    // expression's text, a value, a word the parser reads as a call.
+    for f in [pg, sf] {
+        for name in ["a + b", "1st", "null", "True", "current_date", "USER"] {
+            assert_eq!(respelled(f, quoted(name)), exact(name), "{f:?} {name}");
+        }
+    }
+    assert_eq!(respelled(pg, quoted("_a$1")), same("_a$1"));
+    assert_eq!(respelled(sf, quoted("_A$1")), same("_A$1"));
+
+    // Any quote is a quote; a name outside ASCII, and every name as written, stay.
+    assert_eq!(respelled(pg, Ident::with_quote('`', "id")), same("id"));
+    assert_eq!(respelled(pg, bare("Größe")), same("Größe"));
+    assert_eq!(respelled(pg, quoted("Größe")), exact("Größe"));
+    assert_eq!(respelled(Folding::AsWritten, bare("ID")), same("ID"));
+
+    // Respelling twice is respelling once.
+    for f in [pg, sf] {
+        for i in [
+            bare("Id"),
+            quoted("id"),
+            quoted("ID"),
+            quoted("Id"),
+            quoted("a + b"),
+            quoted("null"),
+        ] {
+            let once = respelled(f, i);
+            assert_eq!(
+                respelled(
+                    f,
+                    Ident {
+                        value: once.1.clone(),
+                        quote_style: once.0
+                    }
+                ),
+                once
+            );
+        }
+    }
+
+    // A catalog's bare name is read as unquoted.
+    assert_eq!(pg.column("Amount"), "amount");
+    assert_eq!(sf.column("amount"), "AMOUNT");
+    assert_eq!(sf.column("a b"), "a b");
+    assert_eq!(Folding::AsWritten.column("Amount"), "Amount");
+
+    assert_eq!(Folding::of_warehouse("postgres"), Some(Folding::Lower));
+    assert_eq!(Folding::of_warehouse("Redshift"), Some(Folding::Lower));
+    assert_eq!(Folding::of_warehouse("snowflake"), Some(Folding::Upper));
+    assert_eq!(Folding::of_warehouse("bigquery"), Some(Folding::AsWritten));
+    assert_eq!(
+        Folding::of_warehouse("databricks"),
+        Some(Folding::AsWritten)
+    );
+    assert_eq!(Folding::of_warehouse("postgress"), None);
+    assert!(Folding::WAREHOUSES
+        .iter()
+        .all(|w| Folding::of_warehouse(w).is_some()));
+}
+
+fn folded(folding: Folding, sql: &str) -> String {
+    let mut q = parse_single_query(sql).unwrap();
+    folding.fold(&mut q);
+    q.to_string()
+}
+
+#[test]
+fn a_query_is_folded_wherever_it_names_something() {
+    let sql = r#"WITH "Base" (A, "B") AS (SELECT ID, Amount AS "Total" FROM Raw.Orders AS O)
+        SELECT b.A, COUNT(*) OVER W AS N, Base.* FROM "base" AS b JOIN Other USING (ID)
+        WHERE EXISTS (SELECT 1 FROM Third T WHERE T.Id = b.A) WINDOW W AS (ORDER BY b.A)"#;
+    assert_eq!(
+        folded(Folding::Lower, sql),
+        r#"WITH "Base" (a, "B") AS (SELECT id, amount AS "Total" FROM raw.orders AS o) SELECT b.a, count(*) OVER w AS n, base.* FROM base AS b JOIN other USING(id) WHERE EXISTS (SELECT 1 FROM third AS t WHERE t.id = b.a) WINDOW w AS (ORDER BY b.a)"#
+    );
+    // Strings, and the case of a keyword, are not names.
+    assert_eq!(
+        folded(Folding::Lower, "select 'ABC' as X from T"),
+        "SELECT 'ABC' AS x FROM t"
+    );
+    // Folded, a name never prints as an expression it is not: `"a + b"` is a column.
+    assert_eq!(
+        folded(
+            Folding::Lower,
+            r#"select "a + b" as x, a + b as y, "null" as z, null as w, "current_date" as v, current_date as u from t"#
+        ),
+        r#"SELECT "a + b" AS x, a + b AS y, "null" AS z, NULL AS w, "current_date" AS v, CURRENT_DATE AS u FROM t"#
+    );
+    // The columns `*`'s options name are names too.
+    assert_eq!(
+        folded(
+            Folding::Lower,
+            "select * exclude (ID) rename (A as B), T.* replace (X as Y) from T"
+        ),
+        "SELECT * EXCLUDE (id) RENAME (a AS b), t.* REPLACE (x AS y) FROM t"
+    );
+    assert_eq!(
+        folded(Folding::AsWritten, sql),
+        parse_single_query(sql).unwrap().to_string()
+    );
+}
+
+fn folded_build(folding: Folding, sources: &[(&str, &[&str])], models: &[(&str, &str)]) -> Built {
+    build_project_taking(
+        &pairs(models),
+        &cat(sources),
+        Some(Undeclared::External),
+        folding,
+        |_, _| {},
+    )
+    .unwrap()
+}
+
+fn names(project: &Project, model: &str) -> Vec<String> {
+    project
+        .get(model)
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+#[test]
+fn a_folded_build_names_columns_as_the_warehouse_does() {
+    let raw: &[(&str, &[&str])] = &[("raw_orders", &["id", "amount"])];
+    let models = [
+        (
+            "stg",
+            r#"select ID, "amount", amount as "Amount" from RAW_ORDERS"#,
+        ),
+        ("mart", r#"select Id, "Amount" from STG"#),
+    ];
+    let pg = folded_build(Folding::Lower, raw, &models);
+    assert_eq!(names(&pg.project, "stg"), ["id", "amount", "Amount"]);
+    assert_eq!(pg.project.get("mart").unwrap().depends_on, ["stg"]);
+    assert_eq!(
+        refs(col(&pg.project.get("mart").unwrap().columns, "Amount")),
+        [("stg".into(), "Amount".into())]
+    );
+    assert!(pg.undeclared.is_empty());
+
+    // As written, the build keeps the spelling it was given.
+    let written = folded_build(Folding::AsWritten, raw, &models);
+    assert_eq!(names(&written.project, "stg"), ["ID", "amount", "Amount"]);
+}
+
+#[test]
+fn a_quoted_name_reads_a_model_only_where_the_warehouse_folds_to_it() {
+    // `"STG"` is the model `stg` on Snowflake, which folds `stg` to `STG`, and an
+    // undeclared table on PostgreSQL, which folds it to `stg`.
+    let models = [("stg", "select 1 as a"), ("mart", r#"select a from "STG""#)];
+    let sf = folded_build(Folding::Upper, &[], &models);
+    assert_eq!(sf.project.get("mart").unwrap().depends_on, ["stg"]);
+    assert!(sf.undeclared.is_empty());
+    let pg = folded_build(Folding::Lower, &[], &models);
+    assert!(pg.project.get("mart").unwrap().depends_on.is_empty());
+    assert_eq!(
+        pg.undeclared
+            .iter()
+            .map(|u| u.table.as_str())
+            .collect::<Vec<_>>(),
+        [r#""STG""#]
+    );
+    assert_eq!(
+        undeclared_in(
+            &[("mart", r#"select a from "STG""#)],
+            &known(&["stg", "mart"]),
+            &cat(&[]),
+            Folding::Upper
+        )
+        .unwrap(),
+        []
+    );
+
+    // A catalog's names are read as given, so a source's are folded first.
+    let mut catalog = cat(&[("stg", &["a"])]);
+    Folding::Upper.fold_catalog(&mut catalog);
+    let l = analyze_with(
+        r#"select a from "STG""#,
+        &known(&["stg"]),
+        &catalog,
+        Folding::Upper,
+    )
+    .unwrap();
+    assert_eq!(l.depends_on, ["stg"]);
+    assert_eq!(refs(col(&l.columns, "A")), [("stg".into(), "A".into())]);
+}
+
+#[test]
+fn names_snowflake_keeps_apart_stay_apart() {
+    // `FOO` is Snowflake's `FOO`, `"foo"` its `foo`: two columns, which a folding
+    // that spelled both `foo` would read as one, and the filter as reading `id`.
+    let t: &[(&str, &[&str])] = &[("t", &["id", "flag"])];
+    let sql = r#"with c as (select id as FOO, flag as "foo" from t)
+        select FOO as result from c where "foo" > 0"#;
+    let sf = folded_build(Folding::Upper, t, &[("m", sql)]);
+    let mut read = refs(col(&sf.project.get("m").unwrap().columns, "RESULT"));
+    read.sort();
+    assert_eq!(
+        read,
+        [("t".into(), "FLAG".into()), ("t".into(), "ID".into())]
+    );
+
+    // A CTE named `FOO` does not hide the model `"foo"` reads.
+    let models = [
+        ("foo", "select 1 as a"),
+        ("m", r#"with FOO as (select 2 as a) select a from "foo""#),
+    ];
+    let sf = folded_build(Folding::Upper, &[], &models);
+    assert_eq!(sf.project.get("m").unwrap().depends_on, ["foo"]);
+}
+
+#[test]
+fn a_folded_name_reads_every_model_spelled_like_it() {
+    // Which of `STG` and `stg` the warehouse stores as `stg` is the runner's choice,
+    // so a folded `STG` may read either; as written, the exact one.
+    let models = [
+        ("STG", "select 1 as a"),
+        ("stg", "select 1 as a"),
+        ("mart", "select 1 as a from STG"),
+    ];
+    let pg = folded_build(Folding::Lower, &[], &models);
+    assert_eq!(pg.project.get("mart").unwrap().depends_on, ["STG", "stg"]);
+    let written = folded_build(Folding::AsWritten, &[], &models);
+    assert_eq!(written.project.get("mart").unwrap().depends_on, ["STG"]);
+}
+
+#[test]
+fn star_options_read_names_as_the_warehouse_does() {
+    let models = [
+        ("stg", "select 1 as id, 2 as value, 3 as other"),
+        ("dropped", "select * exclude (ID) from stg"),
+        ("replaced", "select * replace (OTHER as VALUE) from stg"),
+        ("renamed", "select * rename (VALUE as V) from stg"),
+    ];
+    let pg = folded_build(Folding::Lower, &[], &models);
+    assert_eq!(names(&pg.project, "dropped"), ["value", "other"]);
+    assert_eq!(
+        refs(col(&pg.project.get("replaced").unwrap().columns, "value")),
+        [("stg".into(), "other".into())]
+    );
+    assert_eq!(names(&pg.project, "renamed"), ["id", "v", "other"]);
 }

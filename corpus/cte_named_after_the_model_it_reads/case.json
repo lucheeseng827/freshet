@@ -1,0 +1,8 @@
+{
+  "edit": "stg_orders upper-cases status; report's CTE is named stg_orders and reads the model of that name",
+  "must": {
+    "stg_orders": "status is upper-cased",
+    "order_status": "it outputs status",
+    "report": "inside the CTE, stg_orders is the model, and no status is 'paid' any more"
+  }
+}

@@ -148,3 +148,20 @@ def test_a_plans_sql_runs_on_one_connection_in_order_and_untemplated(airflow_hom
             (LOGICAL_DATE, 42, "{# kept #} {{ ds }}")
         ]
     assert "FRESHET WARNING: `mart_revenue` is a non-atomic write" in output, "said loudly, in the run's log"
+
+
+def test_each_task_that_succeeds_records_its_run_in_costs_json(airflow_home):
+    home, env = airflow_home
+    costs = home / "costs.json"
+    plan = json.loads((FIXTURES / "captured_v3_with_a_widening.json").read_text())
+    write_dag(home, "freshet_costs_e2e", plan, f'command_template="true", record_costs="{costs}"')
+
+    airflow(env, "dags", "test", "freshet_costs_e2e", LOGICAL_DATE)
+
+    record = json.loads(costs.read_text())
+    assert record["unit"] == "seconds"
+    models = record["models"]
+    # The plan's two partition-scoped models are kept per partition, the whole one whole.
+    assert sorted(models) == ["daily_rollup", "events", "user_dim"]
+    assert len(models["events"]["partition"]) == 1 and len(models["daily_rollup"]["partition"]) == 1
+    assert len(models["user_dim"]["full"]) == 1

@@ -1,0 +1,13 @@
+{
+  "raw_orders": [
+    "id",
+    "customer_id",
+    "amount_cents",
+    "status"
+  ],
+  "raw_customers": [
+    "id",
+    "name",
+    "region"
+  ]
+}

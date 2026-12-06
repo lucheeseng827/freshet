@@ -28,14 +28,36 @@ Requests are tagged with `"op"`, responses with `"status"` (both `snake_case`).
 
 | `op` | Request fields | Success response |
 |---|---|---|
-| `reload` | `models: [[name, sql], …]`, `sources?: {table: [cols]}`, `materializations?: {model: "table"\|"view"\|"incremental"}`, `incremental?: {models: {model: {replace: {…}}}}` | `{"status":"reloaded","revision":<n>,"models":<count>,"reparsed":<k>,"full_rebuild":<bool>,"full_rebuild_reason"?:"…"}` — reparses only the edited models and their downstream closure (a full rebuild when that could differ from one, with the reason). The revision moves only when something that affects plans changed, so an identical reload keeps outstanding tokens committable. |
-| `plan` | — | `{"status":"plan","revision":<n>,"token":<t>,"plan":{…}}` — plan vs the committed state; stages the post-run snapshot under `token`. |
-| `restate` | `model`, `partitions: [keys]` | `{"status":"plan","revision":<n>,"token":null,"plan":{…}}` — **no token**: restatement never advances fingerprint state. |
+| `reload` | `models: [[name, sql], …]`, `sources?: {table: [cols]}`, `materializations?: {model: "table"\|"view"\|"incremental"}`, `incremental?: {models: {model: {replace: {…}}}}`, `strict_refs?: bool`, `costs?: {unit, models}`, `warehouse?: "postgres"\|…` | `{"status":"reloaded","revision":<n>,"models":<count>,"reparsed":<k>,"full_rebuild":<bool>,"full_rebuild_reason"?:"…","warnings"?:["…"],"strict_refs":<bool>,"warehouse"?:"…"}` — reparses only the edited models and their downstream closure (a full rebuild when that could differ from one, with the reason). The revision moves only when something that affects plans changed, so an identical reload keeps outstanding tokens committable. `strict_refs` refuses a project that reads a table which is neither a model nor a declared source, as `freshet --strict-refs` does; without it such a table is planned as external, and `warnings` names each one a single edit from a model or source. `warehouse` is the plan request's: names are compared as that warehouse reads them, a change of it is a full rebuild (`full_rebuild_reason` says so), and an unknown one is an `error` that keeps the last good project serving; the answer names the warehouse it read, in lower case, and leaves the field out when the reload named none. `--project` and `--watch` read it from `project.json`. |
+| `plan` | `include_cost?`, `include_queue?` | `{"status":"plan","revision":<n>,"token":<t>,"plan":{…}}` — plan vs the committed state; stages the post-run snapshot under `token`. With `include_cost` and the project's `costs`, the effort map carries `cost.measured` (contract v7). |
+| `restate` | `model`, `partitions: [keys]`, `include_cost?`, `include_queue?` | `{"status":"plan","revision":<n>,"token":null,"plan":{…}}` — **no token**: restatement never advances fingerprint state. With `include_cost` and the project's `costs`, the effort map carries `cost.measured` (contract v7). |
 | `graph` | — | `{"status":"graph","revision":<n>,"order":[models…]}` (topological). |
 | `commit` | `token` | `{"status":"committed","revision":<n>}` — the staged snapshot becomes the committed state. |
 
 Errors are `{"status":"error","message":"…"}` (bad JSON/op, unknown
-materialization, dependency cycle, or the token failures below).
+materialization, dependency cycle, a table refused by `strict_refs`, or the token
+failures below). A `reload` that fails leaves the previous project serving, at the
+same revision.
+
+Under `strict_refs` (on the request, or for every reload when the daemon was started
+with `--strict-refs`, which no request relaxes), the refusal names every such table at
+once, with the names one edit from each, worded as the CLI's:
+
+```text
+build_project: model `mart` reads `stgg`, which is neither a model nor a declared source: did you mean `stg`?
+(a table read on purpose is declared as a source; an empty column list declares it without its columns)
+```
+
+The check runs on the incremental path too: a reload that keeps every model name and
+the sources checks only the models it reparses, and keeps the others' answers, which
+cannot have moved. A strict reload after a lenient one reparses nothing to refuse.
+
+Every `reloaded` answer says whether it was strict (`"strict_refs":true|false`). A
+daemon older than the field accepts `strict_refs` and ignores it, so a client that asks
+should check the answer says `true`; the Python SDK refuses one that does not.
+A daemon older than `warehouse` ignores it too, and compares names as written: a
+client that names one should check the answer's `warehouse` is that name in lower
+case; the Python SDK refuses one that is not.
 
 `incremental` is held with the project rather than resent on every `plan`:
 replace declarations describe the models, so they belong to whatever `reload`
@@ -99,12 +121,39 @@ edge windows, replace declarations), `render?: {dialect, schema?, recreate?}`
 (attach SQL — contract v4), `include_cost?` / `include_queue?` (the effort map and
 the executable queue), `budget_millicu?` (a processing cap), `strict_refs?` (refuse a
 table that is neither a model nor one of `sources`, instead of planning it as an
-external table; `[]` in `sources` declares a table without its columns).
+external table; `[]` in `sources` declares a table without its columns), `costs?`
+(`costs.json`: what the team's runs cost, which prices the effort map in its unit;
+contract v7), `warehouse?` (`project.json`'s: `postgres`, `redshift`, `snowflake`,
+`bigquery` or `databricks`, case-insensitive; names are then compared as that
+warehouse reads them, so on PostgreSQL `select ID from Orders` is the same model as
+`select id from orders` and re-casing a model rebuilds nothing, while a quoted name
+stays exact. Without it names are compared as written, as before. It is independent of
+`render.dialect`, and an unknown name is a `plan_error` listing the known ones; a
+planner older than the field ignores it and compares names as written).
 
 **Response** (`PlanResponse`): `models: [{name, reason, unit, depends_on}]` in
 topological order; `next_state` (the snapshot to persist **after** a successful run —
 stateless callers store it and pass it back as `prior_state` next time; absent
-for restatements); `error?: {code, message}` with codes `bad_request`
+for restatements. Its fingerprints are the ones `freshet plan` and `freshet-serve`
+write, taken from each model's syntax tree, so a comment, a re-indent, a keyword's case
+or a redundant parenthesis rebuilds nothing, and a state any of them committed plans
+the same through any other. A `prior_state` fingerprinted by an older scheme, as this
+funnel's were before 2026-12-02 and as `freshet-api`'s still are, is re-keyed for each
+model it still matches rather than rebuilt. It also carries `shapes`, a digest of each
+model's query as built, opaque: 16 hex digits for the query's frame and 16 for a
+count, that many for the output columns where a `*` decides them, and 32 per
+projection item (in every CTE too). The next plan proves an edit to a model against
+its shape, matching columns by name: when the edit changes, adds or reorders
+projection items, or a `*` gains a column, and no changed column feeds a filter, join
+or grouping, it counts as changed only the columns the edit reaches (none for a
+reorder), so a model reading the others is not rebuilt. Any other edit (a column
+removed or renamed among them), a model with no shape (a set operation, or a
+`prior_state` written before 2026-12-03) and a shape from another scheme or that does
+not fit count every column, as before. A model renamed since `prior_state` and
+otherwise as it was is planned alone, under its new name, and a model that reads it
+there and is otherwise as it was is re-keyed in `next_state` rather than planned; a
+view is planned, since the warehouse keeps its SQL. Carry `shapes` with the rest: a `next_state`
+that loses them plans the next edit to each model in full); `error?: {code, message}` with codes `bad_request`
 (unparseable request), `plan_error` (planning failed, e.g. unknown
 materialization or model), `render_error` (`render` asked for SQL the renderer
 refused, or an unknown dialect), `undeclared_table` (`strict_refs` refused a table,
@@ -129,7 +178,7 @@ pass.
 
 ```text
 in : {"sources":{"raw":["a"]},"models":[{"name":"stg","sql":"select a from raw","materialization":"incremental"}]}
-out: {"models":[{"name":"stg","reason":"directly_changed","unit":"full_model","depends_on":[]}],"next_state":{"fingerprints":{"stg":16985606331583368279},"watermarks":{}}}
+out: {"models":[{"name":"stg","reason":"directly_changed","unit":"full_model","depends_on":[]}],"next_state":{"fingerprints":{"stg":7775248026630997488},"watermarks":{},"shapes":{"stg":"cc4cf4bfff5fec170000000000000000e81f9d049d551f2d719b50b9a4f0e9f3"}},"cold":true}
 ```
 
 The wire DTOs live *here* (not in the planner core) because `freshet-core`'s types are
@@ -158,6 +207,11 @@ left out.
 `plan --commit` writes once the plan has run (never for a plan over its `--budget`).
 It is for a consumer that reviews plans before they run and holds the commit it later
 receives to the plan it approved: the same snapshot, against the same version.
+
+The consumer's reply is its own too. `submit` reads `run_id`, and, where the consumer
+says where it shows the plan, `url` and `model_url` (`{model}` standing for a model's
+name): it prints the first and writes both for the orchestrator with `--links`
+([CONFIG.md](CONFIG.md#where-the-plan-is-shown)). Neither is part of this contract.
 
 ### Contract v3 — `replace`
 
@@ -256,7 +310,88 @@ rebuilding them. `freshet plan`, `freshet submit`, `freshet-serve` and every bin
 over `freshet_embed::plan` set it; `freshet plan` without `--json` prints a line
 saying the plan is cold and why.
 
-`freshet_embed::WIRE_CONTRACT_VERSION` names the revision (`"planner-embed/6"`); the
+### Contract v7 — `costs` and `cost.measured`
+
+The request takes `costs`: the `costs.json` that `freshet cost record` keeps, what the
+team's runs of each model cost in whatever unit it records them in:
+
+```json
+{"unit": "seconds", "models": {"stg_orders": {"full": [12.4, 11.8], "partition": [0.8]}}}
+```
+
+With `include_cost`, the effort map then carries `measured`, the same plan priced in
+that unit beside the rate card:
+
+```json
+"cost": {
+  "total_millicu": 2000, "per_model": [ … ], "unpruned_millicu": 2000,
+  "measured": {
+    "unit": "seconds", "total": 80.0, "measured": 40.0, "per_cu": 40.0,
+    "unpruned": 80.0, "avoided": 0.0,
+    "per_model": [
+      {"model": "events", "value": 40.0, "source": "measured"},
+      {"model": "daily", "value": 40.0, "source": "extrapolated"}
+    ]
+  }
+}
+```
+
+A model with runs of its own is priced at their median (`source: "measured"`): a whole
+rebuild, or the per-partition median times the partitions planned. One without is
+priced at `per_cu`, the project's measured rate per CU (the median over every measured
+model), times the CU the rate card gives it (`"extrapolated"`). `measured` is how much
+of `total` came from models' own runs, so a figure that is mostly extrapolated says
+so. `unpruned` prices the v5 baseline the same way, and `avoided` is `unpruned -
+total` floored at zero: the rebuild work the plan avoids, in the team's unit. The
+values are floats in that unit, as `costs.json` holds them; nothing converts between
+units. They are always finite: JSON has no infinity, so an estimate that overflows (runs
+recorded near the largest float) is left out rather than written as `null`.
+
+Opt-in twice over, so a caller that sends neither gets the bytes it got under v6:
+`costs` without `include_cost` adds nothing (there is no effort map to price), and
+neither does a record with no run of a model in the project. A record with no unit or
+a negative run is a `plan_error`. `freshet submit` prices the plan it sends from the
+project's `costs.json`; `freshet-serve` holds `costs` from a `reload` (or
+`--costs`, a file that may not exist yet) with the project and prices every `plan`
+and `restate` that asks for cost. Costs never move the daemon's revision: no plan depends on them. `freshet plan
+--json` carries no effort map, so it carries no measured estimate either; `freshet
+plan` without it prints the measured line it always has.
+
+### Contract v8 — `warnings`
+
+A plan carries `warnings`: what the planner wants read before it runs. Today one kind,
+`undeclared_table`:
+
+```json
+"warnings": [{
+  "code": "undeclared_table",
+  "message": "model `daily` reads `eventz`, which is neither a model nor a declared source: did you mean `events`? It is planned as an external table; strict_refs (--strict-refs) refuses it.",
+  "model": "daily", "table": "eventz", "candidates": ["events"]
+}]
+```
+
+A table a model reads that is neither a model nor a declared source, but one edit from
+one (`candidates`, closest first), is most likely a typo. Without `strict_refs` it is
+planned as an external table, as it always was, so the model that misspelled it lost
+its edge and runs beside the model it meant. The plan now says so. A table close to
+nothing is read on purpose, and says nothing. `message` is the sentence the CLI prints;
+`model`, `table` and `candidates` are for a reader that acts on it. The key is written
+only when there is a warning, so a plan without one is byte for byte what v7 wrote, and
+an `error` response carries none. With `strict_refs` such a table is refused instead
+(`undeclared_table`, §2), so a strict plan never warns of one.
+
+Every producer sets it: `freshet_embed::plan` and every binding over it, `freshet plan
+--json`, `freshet submit` and `freshet restate --json`, and `freshet-serve`, whose plans
+and restatements carry the warnings of the reload that installed the project (the
+reload's own `warnings` are the same sentences). A warning is about the project, not
+only the models a plan rebuilds. `freshet-plan` reads it as `Plan.warnings` and hands
+each `Task` its own model's, which `freshet-dagster` and `freshet-airflow` say as loudly
+as their own warnings, and `warnings_elsewhere` the rest, which the job's description
+and the DAG's doc say; the Python SDK reads it as `Plan.warnings`; the browser page
+shows it above the plan. dagron-state holds a plan with one for a person whatever the
+target's `auto_approve`, and its explanation says each before the table.
+
+`freshet_embed::WIRE_CONTRACT_VERSION` names the revision (`"planner-embed/8"`); the
 C ABI (`planner_contract_version()`), the wheel (`freshet_planner.WIRE_CONTRACT_VERSION`),
 dagron-state and freshet-airflow all stamp the same string.
 
@@ -275,12 +410,15 @@ works. `<url>` is what `--state` names, in full, and every call carries
 | `GET <url>/history?limit=N[&before=V]` | — | `200 {"commits": [{"version", "committed_at", "summary"}], "limit": N, "next_before": V\|null}` | any non-`200`: an error carrying the server's `error` text |
 
 `StateSnapshot` is the exact document a state file holds —
-`{"fingerprints": {model: u64}, "watermarks": {model: string}}` — so nothing is
-converted on the way: `version` is the server's commit counter (`null` until the
-first commit), and `expected_version` is the version the plan being committed was
-computed against. A reply whose snapshot carries a field this freshet cannot keep is
-refused rather than planned against, and `freshet-state-server` refuses a commit
-whose snapshot it could not store whole (422).
+`{"fingerprints": {model: u64}, "watermarks": {model: string}, "shapes": {model:
+string}}`, `shapes` left out when empty — so nothing is converted on the way:
+`version` is the server's commit counter (`null` until the first commit), and
+`expected_version` is the version the plan being committed was computed against. A
+reply whose snapshot carries a field this freshet cannot keep is refused rather than
+planned against, and `freshet-state-server` refuses a commit whose snapshot it could
+not store whole (422). Both were true of `shapes` before the release that writes them
+(2026-12-03): an older server refuses a commit carrying them, and an older freshet a
+state that carries them. Upgrade the server, then every freshet that plans against it.
 
 History is newest first. Each commit's `summary` is the server's own diff against
 the commit before (`changed`: models whose fingerprint is new or different,
@@ -336,6 +474,28 @@ const resp = JSON.parse(plan(JSON.stringify({
 Stateless: pass `prior_state` in, store `next_state` yourself. With the feature
 off the crate is a plain Rust re-export of the same `plan` function (used for
 native tests).
+
+Refusals come back in the response, as everywhere. A panic cannot: WebAssembly does
+not unwind, so it would end in a bare `RuntimeError: unreachable`. The module installs
+a panic hook when it starts, which writes the panic's location and message to
+`console.error` and throws them as a JS `Error` in its place:
+
+```text
+the planner panicked at crates/freshet-wasm/src/lib.rs:<line>:<col>:
+<the panic's message>
+```
+
+The instance that threw is done for, since it stopped mid-call and a second panic in
+it is a bare trap again. Make a fresh one from the same compiled module before
+calling it again. Since the planner keeps no state between calls, this loses nothing.
+Glue generated with wasm-bindgen's `--experimental-reset-state-function` (as
+`apps/effortmap-web/scripts/build.sh` does) exports `__wbg_reset_state()`, which
+replaces the instance in place, synchronously, and drops the old one with its memory.
+The effort-map page's `planner.js` calls it for every throw out of the module.
+
+`panic_for_test()` panics on purpose, so a test can show the above end to end. It is
+for tests only: nothing should call it otherwise. It ships in the module rather than
+in a test build, so the page's tests exercise the artifact that is served.
 
 `JSON.parse` is fine for reading a plan, but not for `next_state`. Its fingerprints
 are u64s past 2^53, which `JSON.parse` rounds without an error, and a rounded state

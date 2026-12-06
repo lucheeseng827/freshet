@@ -14,6 +14,8 @@ import {
   basisName,
   breakdownRows,
   effortRows,
+  costsProblem,
+  settingsProblem,
   heaviest,
   partitionCount,
   queueNdjson,
@@ -180,6 +182,48 @@ test("avoided work is the unpruned baseline minus the plan, never negative", () 
   assert.equal(summary(plan(3000, 1000)).avoidedMillicu, 0);
   // A pre-v5 producer sends no baseline: unknown, not "saved nothing".
   assert.equal(summary({ models: [], cost: { total_millicu: 2000, per_model: [] } }).avoidedCu, null);
+});
+
+test("a measured estimate is summarised in its own unit, and is null without one", () => {
+  const measured = {
+    unit: "seconds",
+    total: 24,
+    measured: 6,
+    per_cu: 12,
+    unpruned: 30,
+    avoided: 6,
+    per_model: [],
+  };
+  const m = summary({ models: [], cost: { total_millicu: 2000, per_model: [], measured } }).measured;
+  assert.deepEqual(m, { unit: "seconds", total: 24, share: 0.25, perCu: 12, avoided: 6 });
+  // A plan priced at nothing was all measured: there is nothing to have extrapolated.
+  assert.equal(summary({ models: [], cost: { total_millicu: 0, per_model: [], measured: { ...measured, total: 0, measured: 0 } } }).measured.share, 1);
+  // No costs.json, no run in it, or a producer older than v7.
+  assert.equal(summary(COLD).measured, null);
+  assert.equal(summary(NO_COST).measured, null);
+});
+
+test("a costs.json the planner would refuse is refused when it loads", () => {
+  assert.equal(costsProblem({ unit: "seconds", models: { stg: { full: [12, 0], partition: [0.5] } } }), null);
+  assert.equal(costsProblem({ unit: "s" }), null, "a record with no runs yet is a record");
+  assert.match(costsProblem({ models: {} }), /`unit` is missing or empty/);
+  assert.match(costsProblem({ unit: "  ", models: {} }), /`unit` is missing or empty/);
+  assert.equal(
+    costsProblem({ unit: "s", models: { stg: { partition: [1, -2] } } }),
+    "`stg` has a partition run that cost -2; a run's cost is a number >= 0"
+  );
+  assert.match(costsProblem({ unit: "s", models: { stg: { full: ["9"] } } }), /`stg` has a full run that cost 9/);
+  assert.equal(costsProblem([]), "not a JSON object");
+  assert.equal(costsProblem({ unit: "bytes", models: { stg: { full: [123456789012345678901n] } } }), null, "past 2^53");
+});
+
+test("a project.json the CLI would refuse is refused when it loads", () => {
+  assert.equal(settingsProblem({ warehouse: "postgres" }), null);
+  assert.equal(settingsProblem({}), null, "a project that names no warehouse");
+  assert.equal(settingsProblem({ warehouse: null }), null);
+  assert.equal(settingsProblem({ warehose: "postgres" }), "unknown field `warehose`; it names only `warehouse`");
+  assert.match(settingsProblem({ warehouse: 5 }), /`warehouse` is a name/);
+  assert.equal(settingsProblem(["postgres"]), "not a JSON object");
 });
 
 test("heaviest is stable under ties", () => {

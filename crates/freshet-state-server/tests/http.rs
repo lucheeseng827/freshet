@@ -150,6 +150,18 @@ fn a_state_commits_by_compare_and_swap_and_keeps_u64s_exact() {
     assert!(commits[0]["committed_at"].as_str().unwrap().ends_with('Z'));
 }
 
+/// Shapes are the planner's, opaque here, and kept exactly as committed: a state that
+/// dropped them would cost its next plan every column of what it redefined.
+#[test]
+fn a_state_s_shapes_are_kept_and_read_back_whole() {
+    let base = format!("{}/v1/analytics", server("shapes", Tokens::default(), 10));
+    let snapshot = json!({"fingerprints": {"m": 1}, "watermarks": {}, "shapes": {"m": "0123456789abcdef"}});
+    let body = json!({"expected_version": null, "snapshot": snapshot, "summary": null});
+    assert_eq!(post(&format!("{base}/commit"), None, &body.to_string()).0, 200);
+    assert_eq!(get(&format!("{base}/current"), None).1["snapshot"], snapshot);
+    assert_eq!(get(&format!("{base}/versions/1"), None).1["snapshot"], snapshot);
+}
+
 #[test]
 fn states_are_separate_and_history_pages_with_before() {
     let root = server("pages", Tokens::default(), 10);

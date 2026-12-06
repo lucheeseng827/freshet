@@ -10,7 +10,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "freshet-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "freshet-core",
@@ -19,14 +19,14 @@ dependencies = [
 
 [[package]]
 name = "freshet-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "freshet-sql"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "freshet-core",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-state"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "freshet-core",

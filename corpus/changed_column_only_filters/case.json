@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders divides by 10 instead of 100; big_orders never outputs amount but filters on it",
+  "must": {
+    "stg_orders": "amount is ten times larger",
+    "big_orders": "every order is over 20 now, where none was: its rows change"
+  }
+}

@@ -28,7 +28,6 @@ mod diff;
 mod jinja;
 mod project;
 mod report;
-mod sqlscan;
 
 use std::path::{Path, PathBuf};
 

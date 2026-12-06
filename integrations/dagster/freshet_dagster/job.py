@@ -13,11 +13,23 @@ produces is in the warehouse, not in Dagster's IO managers.
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+import os
+import time
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Tuple, Union
 
 from freshet_plan import PlanInput, Task
 
-from .ops import CommandFailed, OpSpec, plan_ops, run_command
+from freshet_plan.costs import check_costs, record_run
+from freshet_plan.links import LinksInput
+from .ops import (
+    CommandFailed,
+    OpSpec,
+    asset_key_parts,
+    materialization_metadata,
+    materializations,
+    plan_ops,
+    run_command,
+)
 
 __all__ = ["build_job"]
 
@@ -32,6 +44,9 @@ def build_job(
     graph: Optional[Mapping[str, Sequence[str]]] = None,
     ordering: str = "derived",
     job_kwargs: Optional[Mapping[str, Any]] = None,
+    asset_key_prefix: Optional[Sequence[str]] = None,
+    record_costs: Optional[Union[str, "os.PathLike[str]"]] = None,
+    links: LinksInput = None,
 ) -> Any:
     """A Dagster ``JobDefinition`` that rebuilds what ``plan`` says, in the order it says.
 
@@ -45,8 +60,30 @@ def build_job(
     ``job_kwargs`` goes to ``GraphDefinition.to_job`` and overrides the description and
     tags given here; put ``resource_defs``, ``executor_def``, ``op_retry_policy`` or
     ``config`` in it.
+
+    ``asset_key_prefix`` turns on asset materializations: each op that succeeds reports
+    an ``AssetMaterialization`` keyed by the prefix and the model's name (``[]`` for the
+    name alone), one per partition for a partition-scoped rebuild, saying why Freshet
+    rebuilt it, what the write did and how long the op took. Off by default, so a job
+    beside assets of your own never names theirs.
+
+    ``record_costs`` is a ``costs.json`` to record each successful op's wall-clock run
+    into, in seconds, as ``freshet cost record`` would: the record ``freshet plan`` then
+    prices plans from (a measured estimate beside the rate card). A file in another
+    unit is refused here; one that does not exist yet is created by the first run.
+    A run whose record fails (the file changed unit, a full disk) is still a success,
+    with a warning: the model was rebuilt, and the record is not the rebuild.
+
+    ``links`` is where the plan is shown (:class:`freshet_plan.links.PlanLinks`, or the
+    file ``freshet submit --links`` wrote): each op's description opens with a link to
+    its model's place in the plan, the job's with one to the plan, and each
+    materialization carries the model's as ``freshet/plan``.
     """
     import dagster as dg
+
+    prefix = asset_key_parts(asset_key_prefix)
+    if record_costs is not None:
+        check_costs(record_costs)
 
     spec = plan_ops(
         plan,
@@ -55,9 +92,10 @@ def build_job(
         graph=graph,
         ordering=ordering,
         valid_name=_valid_name(),
+        links=links,
     )
     keys = frozenset(required_resource_keys)
-    ops = [_op(dg, op, run, keys) for op in spec.ops]
+    ops = [_op(dg, op, run, keys, prefix, record_costs) for op in spec.ops]
     dependencies = {
         op.name: {upstream: dg.DependencyDefinition(upstream) for upstream in op.upstream} for op in spec.ops
     }
@@ -65,7 +103,14 @@ def build_job(
     return graph_def.to_job(**{"description": spec.description, "tags": dict(spec.tags), **dict(job_kwargs or {})})
 
 
-def _op(dg: Any, spec: OpSpec, run: Optional[Callable[[Any, Task], Any]], keys: frozenset) -> Any:
+def _op(
+    dg: Any,
+    spec: OpSpec,
+    run: Optional[Callable[[Any, Task], Any]],
+    keys: frozenset,
+    prefix: Optional[Tuple[str, ...]],
+    record_costs: Optional[Union[str, "os.PathLike[str]"]],
+) -> Any:
     facts = json.dumps(spec.facts, indent=2, sort_keys=True)
 
     # Unannotated: Dagster refuses any annotation on `context` but its own classes.
@@ -74,17 +119,35 @@ def _op(dg: Any, spec: OpSpec, run: Optional[Callable[[Any, Task], Any]], keys: 
         context.log.info(f"Freshet plan facts for `{model}`:\n{facts}")
         for warning in spec.warnings:
             context.log.warning(warning)
+        started = time.monotonic()
         if spec.command is None:
             assert run is not None
             run(context, spec.task)
-            return
-        try:
-            run_command(spec.command, model, context.log.info)
-        except CommandFailed as failed:
-            raise dg.Failure(
-                description=str(failed),
-                metadata={"exit code": failed.code, "last output": "\n".join(failed.tail)},
-            ) from None
+        else:
+            try:
+                run_command(spec.command, model, context.log.info)
+            except CommandFailed as failed:
+                raise dg.Failure(
+                    description=str(failed),
+                    metadata={"exit code": failed.code, "last output": "\n".join(failed.tail)},
+                ) from None
+        # Only a rebuild that succeeded is a cost, and only it materialized anything.
+        seconds = time.monotonic() - started
+        if record_costs is not None:
+            try:
+                if record_run(record_costs, model, seconds, spec.task.model.partitions):
+                    context.log.info(f"recorded `{model}`'s run, {seconds:.3f} seconds, in {os.fspath(record_costs)}")
+            except Exception as e:  # noqa: BLE001 - the rebuild succeeded; the record is extra
+                context.log.warning(
+                    f"`{model}` was rebuilt, but its run was not recorded in {os.fspath(record_costs)}: "
+                    f"{type(e).__name__}: {e}"
+                )
+        if prefix is not None:
+            metadata = materialization_metadata(spec.task, seconds)
+            if spec.link is not None:
+                metadata["freshet/plan"] = dg.MetadataValue.url(spec.link)
+            for key, partition in materializations(spec.task, prefix):
+                context.log_event(dg.AssetMaterialization(asset_key=list(key), partition=partition, metadata=metadata))
 
     return dg.op(
         name=spec.name,

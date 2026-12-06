@@ -1,0 +1,4 @@
+{
+  "edit": "stg_orders spells its unquoted identifiers in another case, which the warehouse folds back",
+  "must": {}
+}

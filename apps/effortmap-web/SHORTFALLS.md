@@ -83,6 +83,32 @@ panicking, which is why this has not bitten, but the day something does panic th
 will simply stop with nothing in the console worth reading. The native daemon prints a
 backtrace and keeps serving.
 
+*Now reported, and the planner restarted (2026-11-29).* The module installs a panic
+hook when it starts, which writes the panic's location and message to the console and
+throws them as an `Error`, in place of the bare `RuntimeError: unreachable` the abort
+ends in. Throwing out of the hook does not make the instance whole again. A second
+panic in it is that bare trap after all, its first still counting, and its shadow
+stack and heap are as the panic left them. So `planner.js` treats every throw out of
+the module (a panic, a trap, the stack running out) as the end of that instance. It
+replaces the instance in place before the throw reaches the page, with the
+`__wbg_reset_state()` that wasm-bindgen generates under
+`--experimental-reset-state-function` (`scripts/build.sh` passes it): a fresh instance
+of the module the glue already holds, its start function run again, the old instance
+and its memory dropped. Nothing is fetched or compiled again, and nothing piles up
+however many crashes there are. Then it throws `PlannerCrashed`, whose message is the
+panic's. Nothing is lost: the planner keeps no state between calls, and the page's
+state is its own text. The page shows the panic where the plan would have been, and
+the next plan goes to the fresh instance. If the replacement itself fails, the crash
+says so ("reload the page"), the status dot goes red, and each later call tries the
+replacement again before anything reaches the stopped instance, refusing with
+`PlannerUnavailable` until one works. Checked in Chromium (plan, panic, plan again;
+a replacement made to fail, then working again; the glue and the `.wasm` each fetched
+once), and in `test/restart.test.mjs`: three panics in a row each reported in full,
+the golden answered exactly after them, a failed replacement retried. With the restart
+taken out, the second panic fails that test as `RuntimeError: unreachable`. What is
+still not there is a backtrace: a release build carries no symbols, so the location is
+the panic's own `file:line:col`.
+
 **5. Toolchain friction for whoever builds it.** `wasm-bindgen`'s CLI and crate
 versions must match exactly, and the mismatch fails at generation with a version
 banner. `scripts/build.sh` reads the version out of `Cargo.lock` so this cannot drift
@@ -117,9 +143,11 @@ checkbox under *Sources and materializations* here) refuses every table that is 
 a model nor a declared source, with the closest names, as `undeclared_table`:
 ``model `mart` reads `stgg`, which is neither a model nor a declared source: did you
 mean `stg`?``. `"raw": []` declares a table without listing its columns. Off, the CLI
-still warns on stderr about a table one edit from a model or source. The page cannot:
-the wire has no channel for a warning, and adding one is a contract change, so here the
-checkbox is the only way to hear about it.
+still warns on stderr about a table one edit from a model or source.
+
+*And so does this page (2026-12-01).* The wire has a channel for it now (contract v8's
+`warnings`), and the page shows each near miss above the plan, in the planner's words,
+whether or not the checkbox is on. The checkbox is still the way to refuse one.
 
 **7. Cost is a rate card, not a measurement.** One CU is *defined* as one full rebuild
 of one `table` model. Two `table` models therefore always cost exactly 2.00 CU whether
@@ -130,8 +158,16 @@ into `CostModel`, which needs a runner reporting outcomes.
 
 *The CLI now takes that feedback.* `freshet cost record` keeps what a team's runs cost
 in `costs.json`, in its own unit, and `plan` then prices the plan from it, saying how
-much of the figure was measured. This page does not read `costs.json` yet, and the wire
-response does not carry the measured estimate, so here cost is still the rate card.
+much of the figure was measured.
+
+*And so does this page (2026-11-29).* A `costs.json` in the chosen folder goes out on
+the request (contract v7's `costs`), and the plan comes back priced in the team's unit
+as `cost.measured`. The page shows the measured cost and the work avoided in that unit
+beside the CU figures, never in their place, with how much of it came from recorded
+runs. Each model with runs of its own is priced at their median, the rest at the
+project's measured rate per CU. Without a `costs.json`, or with no run in it, cost is
+still the rate card alone. What is still missing is a runner that records its runs:
+the record is what someone writes with `freshet cost record`.
 
 **8. The planner has no data.** It reads SQL text and computes lineage. It never
 connects to a warehouse, never sees a row, and cannot show anyone their data. Anything

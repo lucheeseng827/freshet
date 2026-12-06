@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders doubles amount_cents; report has a CTE named stg_orders that never reads the model",
+  "must": {
+    "stg_orders": "amount_cents doubles",
+    "revenue": "it sums amount_cents"
+  }
+}

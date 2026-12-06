@@ -30,10 +30,21 @@ from freshet_plan import (
     parse_plan,
 )
 
+from freshet_plan.costs import CostsRefused, record_run
 from .job import build_job
-from .ops import DEFAULT_TAGS, SHELL, CommandFailed, JobSpec, OpSpec, op_names, plan_ops, run_command
+from .ops import (
+    DEFAULT_TAGS,
+    SHELL,
+    CommandFailed,
+    JobSpec,
+    OpSpec,
+    materializations,
+    op_names,
+    plan_ops,
+    run_command,
+)
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
@@ -54,4 +65,7 @@ __all__ = [
     "op_names",
     "run_command",
     "build_job",
+    "materializations",
+    "record_run",
+    "CostsRefused",
 ]

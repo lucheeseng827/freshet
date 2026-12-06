@@ -44,27 +44,42 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 __all__ = [
     "Client",
     "PlannerError",
+    "UndeclaredTableWarning",
     "Plan",
     "PlanModel",
     "CostEstimate",
     "ModelCost",
+    "MeasuredCost",
+    "MeasuredModel",
+    "PlanWarning",
     "Queue",
     "WorkItem",
     "load_project",
+    "load_costs",
+    "load_warehouse",
     "MILLICU_PER_CU",
     "__version__",
 ]
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 #: The planner stores cost as an integer in thousandths of a compute unit, so that
 #: sums and comparisons stay exact and a `view` (50 mCU) is not rounded to zero.
 MILLICU_PER_CU = 1000
+
+
+class UndeclaredTableWarning(UserWarning):
+    """A model reads a table one edit from a model or source that is neither.
+
+    Most likely a typo, planned as an external table, so the model loses its edge to
+    the model it meant. ``reload(..., strict_refs=True)`` refuses it instead.
+    """
 
 
 class PlannerError(Exception):
@@ -162,6 +177,55 @@ class ModelCost:
 
 
 @dataclass(frozen=True)
+class MeasuredModel:
+    """One planned model's measured figure, and where it came from."""
+
+    model: str
+    value: float
+    #: ``measured`` (the median of its own recorded runs) or ``extrapolated`` (the
+    #: project's measured rate per CU, times its CU on the rate card).
+    source: str
+
+    @classmethod
+    def from_wire(cls, d: Mapping[str, Any]) -> "MeasuredModel":
+        return cls(model=d["model"], value=float(d["value"]), source=d["source"])
+
+
+@dataclass(frozen=True)
+class MeasuredCost:
+    """The effort map priced in the team's own unit, from the runs ``freshet cost
+    record`` keeps in ``costs.json`` (contract v7). A measurement beside the rate
+    card, never instead of it: ``measured`` says how much of ``total`` came from the
+    models' own runs, and the rest is extrapolated at ``per_cu``."""
+
+    unit: str
+    total: float
+    measured: float
+    per_cu: float
+    unpruned: float
+    #: ``unpruned - total``, never below zero, as the daemon computed it.
+    avoided: float
+    per_model: List[MeasuredModel] = field(default_factory=list)
+
+    @property
+    def measured_share(self) -> float:
+        """How much of ``total`` was measured rather than extrapolated, 0 to 1."""
+        return self.measured / self.total if self.total > 0 else 1.0
+
+    @classmethod
+    def from_wire(cls, d: Mapping[str, Any]) -> "MeasuredCost":
+        return cls(
+            unit=d["unit"],
+            total=float(d["total"]),
+            measured=float(d["measured"]),
+            per_cu=float(d["per_cu"]),
+            unpruned=float(d["unpruned"]),
+            avoided=float(d["avoided"]),
+            per_model=[MeasuredModel.from_wire(m) for m in d.get("per_model", [])],
+        )
+
+
+@dataclass(frozen=True)
 class CostEstimate:
     """The effort map: a predicted total, and the per-model breakdown behind it."""
 
@@ -170,6 +234,10 @@ class CostEstimate:
     #: What the same change would cost without pruning — every model downstream of
     #: the changed ones, rebuilt whole (contract v5; 0 from an older daemon).
     unpruned_millicu: int = 0
+    #: The same plan in the team's own unit, when the daemon was given its recorded
+    #: run costs (``freshet-serve --costs``, or ``reload(..., costs=...)``) and at
+    #: least one run is recorded. ``None`` otherwise, and from a daemon older than v7.
+    measured: Optional[MeasuredCost] = None
 
     @property
     def total_cu(self) -> float:
@@ -191,6 +259,7 @@ class CostEstimate:
             total_millicu=int(d["total_millicu"]),
             per_model=[ModelCost.from_wire(m) for m in d.get("per_model", [])],
             unpruned_millicu=int(d.get("unpruned_millicu", 0)),
+            measured=MeasuredCost.from_wire(d["measured"]) if d.get("measured") is not None else None,
         )
 
 
@@ -269,6 +338,29 @@ class Queue:
 
 
 @dataclass(frozen=True)
+class PlanWarning:
+    """What the planner wants read before a plan runs (contract v8): today a table
+    ``model`` reads that is one edit from one of ``candidates``, planned as external,
+    so ``model`` lost its edge. ``message`` is the sentence to show."""
+
+    code: str
+    message: str
+    model: str
+    table: str
+    candidates: List[str] = field(default_factory=list)
+
+    @classmethod
+    def from_wire(cls, d: Mapping[str, Any]) -> "PlanWarning":
+        return cls(
+            code=d["code"],
+            message=d["message"],
+            model=d["model"],
+            table=d["table"],
+            candidates=list(d.get("candidates", [])),
+        )
+
+
+@dataclass(frozen=True)
 class Plan:
     """A planner answer: what to rebuild, optionally what it costs and how to run it."""
 
@@ -287,6 +379,10 @@ class Plan:
     #: rebuilt because nothing says it was built before. Worth a person's look before
     #: it runs; commit after it has, and later plans rebuild only what changed.
     cold: bool = False
+    #: What the planner wants read before this plan runs (contract v8): each table one
+    #: edit from a model or source, planned as external. Empty from a daemon older than
+    #: v8, and when there is none.
+    warnings: List[PlanWarning] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         """A plan is truthy when it has work in it, so ``if not plan:`` reads right."""
@@ -312,6 +408,7 @@ class Plan:
             queue=Queue.from_wire(queue) if queue is not None else None,
             next_state=plan.get("next_state"),
             cold=bool(plan.get("cold", False)),
+            warnings=[PlanWarning.from_wire(w) for w in plan.get("warnings", [])],
         )
 
 
@@ -340,6 +437,9 @@ class Client:
         models: Mapping[str, str],
         sources: Optional[Mapping[str, Sequence[str]]] = None,
         materializations: Optional[Mapping[str, str]] = None,
+        strict_refs: bool = False,
+        costs: Optional[Mapping[str, Any]] = None,
+        warehouse: Optional[str] = None,
     ) -> int:
         """Replace the daemon's project. Returns the new revision.
 
@@ -355,17 +455,67 @@ class Client:
         — the models' SQL, lineage, materializations or incremental config. Then any
         outstanding commit token becomes stale; an identical reload keeps the
         revision, so a token staged before it can still be committed.
+
+        ``strict_refs`` refuses a project that reads a table which is neither a model
+        nor in ``sources``: :class:`PlannerError` names each one and the models and
+        sources one edit from it, and the daemon keeps serving its previous project.
+        Without it such a table is planned as external, and one a single edit from a
+        model or source is raised as an :class:`UndeclaredTableWarning`. A daemon
+        started with ``--strict-refs`` refuses either way. A daemon older than the
+        field would accept it and plan leniently, so its answer is checked: one that
+        does not confirm ``strict_refs`` raises :class:`PlannerError` rather than pass
+        a CI run that was never strict. The field is sent only when set, so a lenient
+        reload works against any daemon.
+
+        ``costs`` is the team's record of what its runs cost, ``costs.json`` as
+        ``freshet cost record`` keeps it (:func:`load_costs` reads it). The daemon holds
+        it with the project, and each plan or restatement that asks for cost then
+        carries :attr:`CostEstimate.measured`. Every reload replaces it, so a reload
+        without it drops it. A record with no unit or a negative run is refused with a
+        :class:`PlannerError`. Sent only when given.
+
+        ``warehouse`` is the warehouse the project runs on (``postgres``, ``redshift``,
+        ``snowflake``, ``bigquery``, ``databricks``), as ``project.json`` names it
+        (:func:`load_warehouse` reads it). Names are then compared as it reads them, so
+        re-casing a model on PostgreSQL rebuilds nothing. Every reload replaces it, and
+        an unknown name is refused with a :class:`PlannerError`. Sent only when given.
+        A daemon older than the field would ignore it and compare names as written,
+        which can miss a table read under another spelling (``"STG"`` for the model
+        ``stg`` on Snowflake), so its answer is checked: one that does not name the
+        warehouse back raises :class:`PlannerError`. That daemon has replaced its
+        project all the same, reading names as written.
         """
-        body = self._rpc(
-            {
-                "op": "reload",
-                # The daemon takes ordered pairs, not a map: a project's model order
-                # reaches the plan's output, and dict order is not a contract.
-                "models": sorted(models.items()),
-                "sources": _source_columns(sources),
-                "materializations": dict(materializations or {}),
-            }
-        )
+        payload: Dict[str, Any] = {
+            "op": "reload",
+            # The daemon takes ordered pairs, not a map: a project's model order
+            # reaches the plan's output, and dict order is not a contract.
+            "models": sorted(models.items()),
+            "sources": _source_columns(sources),
+            "materializations": dict(materializations or {}),
+        }
+        if strict_refs:
+            payload["strict_refs"] = True
+        if costs is not None:
+            payload["costs"] = dict(costs)
+        if warehouse is not None:
+            payload["warehouse"] = warehouse
+        body = self._rpc(payload)
+        if strict_refs and body.get("strict_refs") is not True:
+            # Fail closed: a daemon that ignored the field reloaded leniently, and a
+            # typo it planned as an external table would pass unseen.
+            raise PlannerError(
+                "the daemon did not confirm strict_refs, so it reloaded without refusing "
+                "undeclared tables: upgrade freshet-serve, or start it with --strict-refs"
+            )
+        if warehouse is not None and body.get("warehouse") != warehouse.lower():
+            # Fail closed, as for strict_refs: names read as written are not the
+            # names the caller asked for, and a plan against them can miss a table.
+            raise PlannerError(
+                f"the daemon did not confirm warehouse {warehouse!r}, so it reads names as "
+                "written: upgrade freshet-serve"
+            )
+        for warning in body.get("warnings") or []:
+            warnings.warn(str(warning), UndeclaredTableWarning, stacklevel=2)
         return int(body["revision"])
 
     def plan(self, include_cost: bool = True, include_queue: bool = False) -> Plan:
@@ -507,6 +657,39 @@ def _source_columns(sources: Optional[Mapping[str, Sequence[str]]]) -> Dict[str,
                 )
         out[table] = names
     return out
+
+
+def load_costs(directory: str) -> Optional[Dict[str, Any]]:
+    """Read ``costs.json`` from ``directory`` for :meth:`Client.reload`, or ``None``
+    when the team keeps no record of what its runs cost."""
+    path = os.path.join(directory, "costs.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def load_warehouse(directory: str) -> Optional[str]:
+    """Read the warehouse ``project.json`` in ``directory`` names, for
+    :meth:`Client.reload`, or ``None`` when it names none or there is no file.
+
+    A field the file should not have is refused, as the CLI and the daemon refuse it:
+    a misspelled ``warehouse`` would otherwise compare names as written, unnoticed.
+    """
+    path = os.path.join(directory, "project.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        settings = json.load(fh)
+    if not isinstance(settings, dict):
+        raise ValueError(f"{path} must hold an object, not {type(settings).__name__}")
+    unknown = sorted(set(settings) - {"warehouse"})
+    if unknown:
+        raise ValueError(f"{path}: unknown field {unknown[0]!r}, expected 'warehouse'")
+    warehouse = settings.get("warehouse")
+    if warehouse is not None and not isinstance(warehouse, str):
+        raise ValueError(f"{path}: warehouse must be a string, not {type(warehouse).__name__}")
+    return warehouse
 
 
 def load_project(directory: str) -> Dict[str, str]:

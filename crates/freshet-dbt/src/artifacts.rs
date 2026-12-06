@@ -52,6 +52,19 @@ pub struct Manifest {
     pub functions: BTreeMap<String, Node>,
 }
 
+impl Manifest {
+    /// How the warehouse this manifest was compiled for reads names: its adapter's
+    /// folding, or as written for an adapter Freshet does not know, which only ever
+    /// keeps apart two spellings that are one.
+    pub fn folding(&self) -> freshet_sql::Folding {
+        self.metadata
+            .adapter_type
+            .as_deref()
+            .and_then(freshet_sql::Folding::of_warehouse)
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ManifestMetadata {
@@ -59,6 +72,10 @@ pub struct ManifestMetadata {
     pub dbt_schema_version: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub dbt_version: Option<String>,
+    /// The adapter the manifest was compiled for (`postgres`, `snowflake`, …): the
+    /// warehouse, which decides how its names are read ([`Manifest::folding`]).
+    #[serde(deserialize_with = "nullable")]
+    pub adapter_type: Option<String>,
 }
 
 /// One entry of `nodes` (or `functions`).

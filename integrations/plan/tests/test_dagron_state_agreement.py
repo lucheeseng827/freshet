@@ -27,6 +27,7 @@ import pytest
 
 from freshet_plan import compile_plan
 from freshet_plan.explain import summary
+from freshet_plan.links import PlanLinks
 
 BIN = os.environ.get("FRESHET_DAGRON_STATE_BIN")
 pytestmark = pytest.mark.skipif(
@@ -161,3 +162,30 @@ def test_both_readers_render_the_same_commands_and_record_the_same_facts(tmp_pat
                 sql_atomic="true" if sql["atomic"] else "false",
             )
         assert theirs["input"] == facts
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"url": "https://plans.example/#/plans/pln_1", "model_url": "https://plans.example/#/plans/pln_1/{model}"},
+        {"url": "https://plans.example/p/1", "model_url": None},
+    ],
+)
+def test_both_readers_link_each_model_to_the_same_place(tmp_path, links):
+    # Names a link has to encode: a dot and a tilde stay, a space, a slash, a percent
+    # sign and a non-ASCII letter do not.
+    names = ["stg_orders", "analytics.events~v2", "a b/c%d", "über"]
+    plan = {"models": [direct(names[0])] + [downstream(n, names[0]) for n in names[1:]]}
+    envelope = {
+        "plan": plan,
+        "options": {"command_template": ["sh", "-c", TEMPLATE], "links": links},
+    }
+    path = tmp_path / "envelope.json"
+    path.write_text(json.dumps(envelope))
+    done = subprocess.run([BIN, "explain", str(path), "--json"], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, f"dagron-state explain failed: {done.stderr}"
+    theirs = json.loads(done.stdout)
+    ours = PlanLinks.read(links)
+
+    assert theirs["plan_url"] == ours.url
+    assert {row["model"]: row["link"] for row in theirs["rows"]} == {n: ours.model(n) for n in names}

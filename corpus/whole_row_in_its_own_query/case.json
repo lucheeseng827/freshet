@@ -1,0 +1,8 @@
+{
+  "edit": "an expression in a CTE changes; the model also outputs the CTE's whole row, which names none of its columns",
+  "must": {
+    "m": "doubled triples, and doc holds it",
+    "read_doc": "it outputs doc",
+    "read_doubled": "it outputs doubled"
+  }
+}

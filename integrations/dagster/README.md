@@ -67,7 +67,10 @@ dependency on `dagster` here would invite pip to move it without them.
   `BashOperator` runs it, after the model's placeholders are expanded. Its stdout and
   stderr are logged line by line as they are printed. A non-zero exit fails the op
   with the exit code and the last 20 lines as metadata, and nothing downstream runs.
-* **Facts and warnings.** Each op logs the planner's facts about its model when it
+* **Facts and warnings.** Since contract v8 the planner's own warnings about a model
+  (a table it reads one edit from a model or source, planned as external) are the
+  op's first warnings; one about a model this plan does not rebuild has no op, so the
+  job's description says it. Each op logs the planner's facts about its model when it
   runs and, at WARNING level, anything the plan made loud: a replace op the planner
   widened to a full refresh, and a non-atomic write when the op runs the SQL. Each
   op's description says why it runs, what it writes and what it waits on. The job's
@@ -80,6 +83,61 @@ dependency on `dagster` here would invite pip to move it without them.
 `job_kwargs` goes to `GraphDefinition.to_job` and overrides the description and tags;
 put `resource_defs`, `executor_def`, `op_retry_policy` or `config` in it. `graph=` and
 `ordering="sequential"` are `freshet_plan.compile_plan`'s.
+
+## Assets, and what each rebuild took
+
+Two opt-in arguments report what a run did:
+
+```python
+job = build_job(
+    plan_json,
+    name="freshet_state_plan",
+    command_template="dbt run --select {{ model }}",
+    asset_key_prefix=["warehouse"],          # [] for the model's name alone
+    record_costs="models/costs.json",        # beside the project's sources.json
+)
+```
+
+* **`asset_key_prefix`**: each op that succeeds reports an `AssetMaterialization`
+  keyed by the prefix and the model's real name, so the asset catalog shows when each
+  table was last rebuilt and why. A whole rebuild is one materialization. A
+  partition-scoped one reports one per partition, with the plan's partition key, and
+  a rebuild of no partitions reports none. Each carries `freshet/reason`,
+  `freshet/unit`, `freshet/writes` (from contract v3) and `freshet/seconds`. Off by
+  default, so a job beside software-defined assets of your own never claims their keys.
+* **`record_costs`**: each op that succeeds records its wall-clock time into
+  `costs.json`, in seconds. This is the record `freshet cost record` keeps, so the next
+  `freshet plan` prints a measured estimate beside the rate card, and `freshet submit`,
+  the daemon and the browser page price from it too (contract v7). It follows Freshet's
+  rules: a whole rebuild under `full`, a scoped one as its time over its partitions
+  under `partition`, and the last 20 runs of each. A file in another unit is refused
+  when the job is built; one that does not exist yet is created by the first run. Ops
+  record under a lock, so ones running at once in separate processes lose none of each
+  other's runs, nor any recorded by hand with `freshet cost record`, which takes the
+  same lock. The lock is a `.costs.json.lock` file beside it, which stays: ignore it
+  in version control. It is `fcntl`'s, so it holds on Linux and macOS but not reliably
+  on every network filesystem; without `fcntl` (Windows), records stay atomic but can
+  overwrite each other. Each record is synced before it replaces the file, so a crash
+  leaves the old record or the new one. A failed op records nothing. An op whose record
+  fails (the file changed unit, a full disk) still succeeds, with a warning, because the
+  model was rebuilt. The record is `freshet_plan.costs`, which `freshet-airflow` records
+  through too.
+
+## Links back to the plan (`links`)
+
+```python
+job = build_job(plan_json, name="freshet_state_plan",
+                command_template="dbt run --select {{ model }}",
+                links="links.json")              # what `freshet submit --links` wrote
+```
+
+Where the plan is shown (the file, a `freshet_plan.links.PlanLinks`, or a mapping):
+each op's description then opens with a link to its model's place in the plan, the
+job's with one to the plan, and, with `asset_key_prefix`, each materialization
+carries it as `freshet/plan`, so the asset catalog links every rebuild back to the
+plan that asked for it. A consumer that named no `model_url` gets each op linked to
+the plan's page; one that named neither, no links. A link that is not an
+`http`/`https` URL is refused when the job is built.
 
 ## Op names
 
@@ -120,9 +178,9 @@ The first three, and their order, are dagron-state's.
 
 * **Commit `next_state`.** It rides along on `parse_plan(...).next_state`. The
   planner's rule is that it is committed only after the plan ran successfully.
-* **Assets.** A state plan is a set of rebuilds to run once, so it becomes a job,
-  not software-defined assets. It does not record materializations in the asset
-  catalog yet.
+* **Software-defined assets.** A state plan is a set of rebuilds to run once, so it
+  becomes a job, not assets. With `asset_key_prefix` it reports materializations for
+  the tables it rebuilt, but it defines no assets and does not read the catalog.
 * **Partitions.** A model's partitions reach its command through
   `{{ partitions }}`. They are not mapped onto a Dagster `PartitionsDefinition`,
   which is the job's, not one model's.
@@ -137,4 +195,8 @@ pytest                    # the decisions need no Dagster; the Dagster tests ski
 With Dagster installed, `tests/test_dagster.py` builds real jobs and runs them in
 process: the graph's edges, a run in dependency order, a failed command stopping
 everything downstream, `run` with a resource, the warnings in the run's log, reserved
-names, and `job_kwargs`. It passes on Dagster 1.13.27, which Freshet's CI pins.
+names, `job_kwargs`, materializations under a prefix, and the runs recorded in
+`costs.json` (a failed op recording nothing). It passes on Dagster 1.13.27, which
+Freshet's CI pins. `tests/test_costs.py` needs no Dagster. It covers the record's
+rules, and processes recording at once losing nothing. With `FRESHET_BIN` naming a
+built `freshet`, it also has the CLI price a plan from what was recorded.

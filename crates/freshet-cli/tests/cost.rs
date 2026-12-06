@@ -2,8 +2,8 @@
 //!
 //! The pricing itself is pinned in `freshet_embed::measured`. What is asserted here is
 //! the CLI's half: the record it writes, what it refuses, and the line a plan prints
-//! once runs are recorded — beside the rate card, never instead of it, and never on
-//! `--json`, whose contract is frozen.
+//! once runs are recorded, beside the rate card and never instead of it, and the
+//! measured estimate on the plan `submit` sends (contract v7).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -67,9 +67,42 @@ fn recorded_runs_price_the_plan_in_their_unit_beside_the_rate_card() {
         "{text}"
     );
 
-    // --json is the frozen wire contract: the record does not reach it.
+    // `plan --json` carries no effort map, so the record has nothing to price there.
     let json = freshet(&["plan", "--project", d, "--state", s, "--json"]);
     assert!(!String::from_utf8_lossy(&json.stdout).contains("seconds"));
+}
+
+/// `submit` sends the effort map, so the plan it sends is priced in the team's unit
+/// too (contract v7), from the same estimate the plan prints.
+#[cfg(feature = "submit")]
+#[test]
+fn a_submitted_plan_carries_the_measured_estimate_beside_the_rate_card() {
+    let dir = project("submit");
+    let (d, state) = (dir.to_str().unwrap(), dir.join("state.json"));
+    let dry = || freshet(&["submit", "--project", d, "--state", state.to_str().unwrap(), "--dry-run"]);
+    let envelope = |out: Output| -> serde_json::Value {
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert!(envelope(dry())["plan"]["cost"].get("measured").is_none(), "no record, no measured estimate");
+
+    for (model, value) in [("stg", "10"), ("stg", "14"), ("a", "40")] {
+        assert!(record(&dir, &["--model", model, "--value", value, "--unit", "seconds"]).status.success());
+    }
+    let sent = envelope(dry());
+    assert_eq!(sent["plan"]["cost"]["total_millicu"], 3000, "the rate card stays");
+    let measured = &sent["plan"]["cost"]["measured"];
+    assert_eq!((measured["unit"].as_str(), measured["total"].as_f64()), (Some("seconds"), Some(78.0)), "{measured}");
+    assert_eq!(measured["per_model"][2], serde_json::json!({"model": "b", "value": 26.0, "source": "extrapolated"}));
+}
+
+#[test]
+fn a_record_edited_into_a_negative_run_fails_the_plan_rather_than_pricing_it() {
+    let dir = project("negative");
+    write(&dir, "costs.json", r#"{"unit": "seconds", "models": {"stg": {"full": [-5.0]}}}"#);
+    let out = freshet(&["plan", "--project", dir.to_str().unwrap(), "--state", dir.join("state.json").to_str().unwrap()]);
+    assert!(!out.status.success(), "a negative run must not price a plan");
+    assert!(stderr(&out).contains("costs.json") && stderr(&out).contains("`stg` has a full run that cost -5"), "{}", stderr(&out));
 }
 
 #[test]

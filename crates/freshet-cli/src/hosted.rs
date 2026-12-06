@@ -17,13 +17,15 @@
 //! ## The snapshot crosses the wire unchanged
 //!
 //! What a local state file holds *is* a `freshet_state::StateSnapshot`:
-//! `{"fingerprints": {model: u64}, "watermarks": {model: string}}`. Fingerprints are
-//! the AST-canonical hashes (whose scheme is not stored — `freshet_fingerprint::
-//! reconcile` recognises every scheme by recomputing, so nothing about it needs to
-//! travel), and each watermark is a model's partition ledger, a JSON document kept
-//! as a string. The hosted store keeps exactly that type, so the mapping is the
-//! identity: serde_json round-trips u64 fingerprints exactly, and ledger strings are
-//! opaque to everything in between.
+//! `{"fingerprints": {model: u64}, "watermarks": {model: string}, "shapes": {model:
+//! string}}`, `shapes` left out when empty. Fingerprints are the AST-canonical hashes
+//! (whose scheme is not stored — `freshet_fingerprint::reconcile` recognises every
+//! scheme by recomputing, so nothing about it needs to travel), each watermark is a
+//! model's partition ledger, a JSON document kept as a string, and each shape a digest
+//! of the model's query that the next plan proves an edit against
+//! (`freshet_fingerprint::columns`). The hosted store keeps exactly that type, so the
+//! mapping is the identity: serde_json round-trips u64 fingerprints exactly, and ledger
+//! strings and shapes are opaque to everything in between.
 //!
 //! Lossless in both directions, or refused. A server that returns fields this
 //! freshet has no slot for is refused rather than planned against: planning without
@@ -304,7 +306,7 @@ fn parse_history(reply: &Value) -> Result<History> {
 }
 
 /// The fields a `StateSnapshot` carries. A reply with any other is refused.
-const SNAPSHOT_FIELDS: [&str; 2] = ["fingerprints", "watermarks"];
+const SNAPSHOT_FIELDS: [&str; 3] = ["fingerprints", "watermarks", "shapes"];
 
 /// Read `{version, snapshot}`, refusing anything this freshet would not keep whole.
 fn parse_current(reply: &Value) -> Result<(Option<i64>, StateSnapshot)> {

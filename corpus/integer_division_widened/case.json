@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders divides by 100.0 instead of 100, so amount keeps its fraction",
+  "must": {
+    "stg_orders": "amount is a numeric and 1250 is 12.5, not 12",
+    "revenue": "it sums amount"
+  }
+}

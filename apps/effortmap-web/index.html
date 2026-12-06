@@ -75,7 +75,8 @@
       </div>
     </div>
     <p class="hint">
-      A <code>sources.json</code> or <code>materializations.json</code> in the folder is
+      A <code>sources.json</code>, <code>materializations.json</code> or
+      <code>costs.json</code> (from <code>freshet cost record</code>) in the folder is
       picked up automatically.
     </p>
     <fieldset>
@@ -110,11 +111,12 @@
   </div>
   <div class="row">
     <button class="primary" id="run" disabled>Plan</button>
-    <span id="plan-status" style="color:var(--ink-muted);font-size:13px"></span>
+    <span id="plan-status" style="color:var(--ink-muted);font-size:13px;white-space:pre-line"></span>
   </div>
 </section>
 
 <div id="result" hidden>
+  <div id="plan-warnings"></div>
   <div class="stats" id="stats"></div>
   <p id="origin-line" style="color:var(--ink-muted);font-size:13.5px;margin:0"></p>
 

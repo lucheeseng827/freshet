@@ -1,0 +1,6 @@
+{
+  "edit": "stg_customers quotes its name column as \"Name\", which PostgreSQL keeps in that case",
+  "must": {
+    "stg_customers": "its column is named Name now, not name: a quoted name is exact"
+  }
+}

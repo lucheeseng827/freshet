@@ -18,7 +18,7 @@ path = "src/lib.rs"
 # ultra-light embedder can `--no-default-features` to drop sqlparser and run the
 # Text scheme only (identical behaviour to freshet-state's normalize_sql).
 default = ["ast"]
-ast = ["dep:sqlparser"]
+ast = ["dep:sqlparser", "dep:freshet-sql"]
 
 [dependencies]
 freshet-core = { workspace = true }
@@ -26,6 +26,10 @@ freshet-state = { workspace = true } # reuse the `Fingerprint` (= u64) alias; ne
 # Pinned EXACTLY to the planner core's freshet-sql (0.52 + "visitor") via workspace dep.
 # Optional + behind `ast` so the Text-only fallback build needs no SQL engine.
 sqlparser = { workspace = true, optional = true }
+# The planner core's own rule for which functions make rows or collapse them, so the
+# column proof (`sqlscan`, `columns`) reads a query exactly as lineage does. Also
+# behind `ast`: the planner core's parse is already in every build that has it.
+freshet-sql = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The planner core's parse, so a test can show that fingerprinting from it is

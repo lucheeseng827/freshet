@@ -189,3 +189,87 @@ def test_a_plan_reaches_the_job_untouched_by_json():
     assert [op.name for op in plan_ops(text, command_template=ECHO).ops] == [
         op.name for op in plan_ops(json.loads(text), command_template=ECHO).ops
     ]
+
+
+# ── what a run reports ─────────────────────────────────────────────────────────
+
+from freshet_dagster.ops import asset_key_parts, materialization_metadata, materializations  # noqa: E402
+
+
+def test_an_asset_key_prefix_is_a_sequence_of_parts_never_a_bare_string():
+    assert asset_key_parts(None) is None
+    assert asset_key_parts([]) == ()
+    assert asset_key_parts(["warehouse", "prod"]) == ("warehouse", "prod")
+    for bad in ("warehouse", ["warehouse", ""], [1]):
+        with pytest.raises(TypeError, match="sequence of key parts"):
+            asset_key_parts(bad)
+
+
+def test_a_scoped_rebuild_materializes_each_partition_and_a_whole_one_the_model():
+    ops = plan_ops(fixture("captured_v3_with_a_widening.json"), command_template=ECHO).ops
+    by_model = {op.task.model.name: op.task for op in ops}
+    assert materializations(by_model["events"], ("wh",)) == [(("wh", "events"), "2026-06-20")]
+    assert materializations(by_model["user_dim"], ()) == [(("user_dim",), None)]
+    meta = materialization_metadata(by_model["events"], 1.23456)
+    assert meta["freshet/seconds"] == 1.235
+    assert meta["freshet/reason"] == why(by_model["events"].model)
+    assert "freshet/writes" in meta, "the plan says what the write does"
+
+
+def test_a_rebuild_of_no_partitions_materializes_nothing():
+    plan = {"models": [{"name": "e", "reason": "directly_changed", "unit": {"partitions": []}, "depends_on": []}]}
+    (op,) = plan_ops(plan, command_template=ECHO).ops
+    assert materializations(op.task, ()) == []
+
+
+def test_the_costs_record_is_freshet_plans_one_module():
+    # One set of rules for every runner: freshet-dagster records through freshet-plan's.
+    import freshet_dagster
+    import freshet_dagster.costs
+    import freshet_plan.costs
+
+    assert freshet_dagster.record_run is freshet_plan.costs.record_run
+    assert freshet_dagster.costs.CostsRefused is freshet_plan.costs.CostsRefused
+
+
+def test_the_planners_own_warning_is_said_first_for_its_model():
+    # Contract v8: a near miss the planner reported is the op's to say, in its
+    # description and at WARNING level when it runs.
+    plan = {
+        "models": [{"name": "mart", "reason": "directly_changed", "unit": "full_model", "depends_on": []}],
+        "warnings": [{"code": "undeclared_table", "message": "model `mart` reads `stgg`: did you mean `stg`?",
+                      "model": "mart", "table": "stgg", "candidates": ["stg"]}],
+    }
+    (op,) = plan_ops(plan, command_template=ECHO).ops
+    assert op.warnings[0] == "model `mart` reads `stgg`: did you mean `stg`?"
+    assert "> **WARNING:** model `mart` reads `stgg`" in op.description
+
+
+def test_a_warning_about_a_model_no_op_rebuilds_is_the_jobs_to_say():
+    # `mart` reads a misspelled table but is not rebuilt this time: it has no op,
+    # so the job says it rather than nobody.
+    plan = {
+        "models": [{"name": "stg", "reason": "directly_changed", "unit": "full_model", "depends_on": []}],
+        "warnings": [{"code": "undeclared_table", "message": "model `mart` reads `stgg`: did you mean `stg`?",
+                      "model": "mart", "table": "stgg", "candidates": ["stg"]}],
+    }
+    spec = plan_ops(plan, command_template=ECHO)
+    (op,) = spec.ops
+    assert op.task.model.name == "stg" and not op.warnings
+    assert "> **WARNING: read before launching.**\n> - model `mart` reads `stgg`" in spec.description
+
+
+def test_with_links_each_op_description_opens_with_its_models_place_in_the_plan(tmp_path):
+    links = tmp_path / "links.json"
+    links.write_text(json.dumps({"url": "https://review.example.com/#/plans/p7",
+                                 "model_url": "https://review.example.com/#/plans/p7/{model}"}))
+    spec = plan_ops(fixture("captured_v3_with_a_widening.json"), command_template="true", links=links)
+    ops = {op.task.model.name: op for op in spec.ops}
+    line = "[This model in the plan](<https://review.example.com/#/plans/p7/user_dim>)"
+    assert ops["user_dim"].description.splitlines()[2] == line, "first after the heading"
+    assert ops["user_dim"].link == "https://review.example.com/#/plans/p7/user_dim"
+    assert "[The plan](<https://review.example.com/#/plans/p7>)" in spec.description
+
+    plain = plan_ops(fixture("captured_v3_with_a_widening.json"), command_template="true")
+    assert all(op.link is None and "plan](<" not in op.description for op in plain.ops)
+    assert "plan](<" not in plain.description

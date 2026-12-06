@@ -158,6 +158,70 @@ impl Reply {
             .as_str()
             .map(str::to_string)
     }
+
+    /// Where the consumer shows the plan it took, if it names a place: `url`, the
+    /// plan's own page, and `model_url`, one model's place in it, with `{model}`
+    /// standing for the model's name. Best-effort as [`Reply::run_id`] is, and each
+    /// is taken only if it is a link a runner can put in front of a person
+    /// ([`is_link`]), with `{model}` in it for `model_url`; what is not is said in
+    /// [`Links::ignored`], and not linked.
+    pub fn links(&self) -> Links {
+        let mut links = Links::default();
+        let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(&self.body) else {
+            return links;
+        };
+        for (key, slot) in [("url", &mut links.url), ("model_url", &mut links.model_url)] {
+            match reply.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(v)) if is_link(v) && (key == "url" || v.contains("{model}")) => {
+                    *slot = Some(v.clone());
+                }
+                Some(Value::String(v)) if key == "model_url" && is_link(v) => {
+                    links.ignored.push(format!("`model_url` has no `{{model}}` in it: {v}"));
+                }
+                Some(v) => links.ignored.push(format!("`{key}` is not an http(s) link: {v}")),
+            }
+        }
+        links
+    }
+}
+
+/// Where the consumer shows a plan: what `--links` writes, for a runner that links
+/// each task back to the plan and to its own model in it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Links {
+    /// The plan's page.
+    pub url: Option<String>,
+    /// One model's place in it: `{model}` stands for the model's name, which a
+    /// runner puts in percent-encoded.
+    pub model_url: Option<String>,
+    /// What the reply named that is not a link, and why: said, never linked.
+    pub ignored: Vec<String>,
+}
+
+impl Links {
+    /// The file `--links` writes: both keys, `null` where the consumer named none,
+    /// so a file left from an earlier submit is never read as this one's.
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({ "url": self.url, "model_url": self.model_url })
+    }
+}
+
+/// An absolute `http`/`https` URL with nothing in it that would end it early where
+/// a runner shows it: no whitespace or control character, and none of `<`, `>`,
+/// `"` or `` ` ``. The runners (freshet-plan's `PlanLinks`, dagron-state) take a link
+/// by the same rule.
+pub fn is_link(value: &str) -> bool {
+    let lower = value.get(..8).unwrap_or(value).to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &value[8..]
+    } else if lower.starts_with("http://") {
+        &value[7..]
+    } else {
+        return false;
+    };
+    !rest.is_empty()
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`'))
 }
 
 /// POST `body` to `url` with the caller's extra headers.
@@ -244,6 +308,53 @@ mod tests {
         for body in ["{}", "not json at all", r#"{"run_id":7}"#] {
             let without = Reply { status: 201, body: body.into() };
             assert_eq!(without.run_id(), None, "body {body:?} should not yield an id");
+        }
+    }
+
+    #[test]
+    fn the_links_a_consumer_names_are_read_and_what_is_no_link_is_said() {
+        let reply = |body: &str| Reply { status: 200, body: body.into() };
+        let named = reply(
+            r#"{"id":"p1","url":"https://review.example.com/#/plans/p1",
+                "model_url":"https://review.example.com/#/plans/p1/{model}"}"#,
+        )
+        .links();
+        assert_eq!(named.url.as_deref(), Some("https://review.example.com/#/plans/p1"));
+        assert_eq!(named.model_url.as_deref(), Some("https://review.example.com/#/plans/p1/{model}"));
+        assert!(named.ignored.is_empty());
+        assert_eq!(
+            named.to_json(),
+            serde_json::json!({"url": "https://review.example.com/#/plans/p1",
+                               "model_url": "https://review.example.com/#/plans/p1/{model}"})
+        );
+
+        // None named, or no reply a link could be read from: both keys, null.
+        for body in ["{}", "not json", "[1]", r#"{"url":null}"#] {
+            let none = reply(body).links();
+            assert_eq!(none, Links::default(), "{body}");
+            assert_eq!(none.to_json(), serde_json::json!({"url": null, "model_url": null}));
+        }
+
+        let bad = reply(
+            r#"{"url":"javascript:alert(1)","model_url":"https://review.example.com/#/plans/p1"}"#,
+        )
+        .links();
+        assert_eq!((bad.url, bad.model_url), (None, None));
+        assert_eq!(bad.ignored.len(), 2, "{:?}", bad.ignored);
+        assert!(bad.ignored[0].contains("not an http(s) link"), "{:?}", bad.ignored);
+        assert!(bad.ignored[1].contains("no `{model}`"), "{:?}", bad.ignored);
+    }
+
+    #[test]
+    fn a_link_is_an_http_url_with_nothing_that_ends_it_early() {
+        for good in ["https://a.example/x", "HTTP://a.example", "https://a.example/#/plans/1/{model}"] {
+            assert!(is_link(good), "{good}");
+        }
+        for bad in [
+            "", "https://", "ftp://a.example", "//a.example", "javascript:alert(1)", "https://a.example/ x",
+            "https://a.example/\n", "https://a.example/<b>", "https://a.example/\"", "https://a.example/`",
+        ] {
+            assert!(!is_link(bad), "{bad:?}");
         }
     }
 }

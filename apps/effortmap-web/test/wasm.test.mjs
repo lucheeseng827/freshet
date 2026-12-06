@@ -28,7 +28,16 @@ const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 
 // `--target web` fetches the module by URL in a browser; in node we hand it the bytes
 // directly with initSync, so one build serves both the page and this test.
-initSync({ module: fs.readFileSync(here("../assets/freshet_wasm_bg.wasm")) });
+const WASM = fs.readFileSync(here("../assets/freshet_wasm_bg.wasm"));
+initSync({ module: WASM });
+
+/** `planner.js`, loaded: it refuses a call before its `ready()`. The glue keeps the
+ *  instance `initSync` made above, so `ready()` makes no second one. */
+async function planner() {
+  const mod = await import("../assets/planner.js");
+  await mod.ready(WASM);
+  return mod;
+}
 
 const REQUEST = fs.readFileSync(here("golden/request.json"), "utf8");
 const GOLDEN = fs.readFileSync(here("golden/response.json"), "utf8").trim();
@@ -55,6 +64,39 @@ test("the golden plan is the shape the page renders", () => {
   assert.equal(s.depth, 2, "stg_orders, then the two marts");
   assert.equal(s.width, 2);
   assert.deepEqual(queueRows(p).map((r) => r.target), ["stg_orders", "customer_ltv", "daily_revenue"]);
+});
+
+test("a costs.json prices the plan in its unit beside the rate card (contract v7)", async () => {
+  const { plan: runPlan } = await planner();
+  const request = { ...JSON.parse(REQUEST), costs: { unit: "seconds", models: { stg_orders: { full: [30, 34, 26] } } } };
+  const p = runPlan(request).plan;
+  assert.equal(p.cost.total_millicu, 3000, "the rate card stays");
+  // stg_orders at its median 30 s; the other two at the measured 30 s a CU.
+  assert.deepEqual(summary(p).measured, { unit: "seconds", total: 90, share: 1 / 3, perCu: 30, avoided: 0 });
+  assert.deepEqual(
+    p.cost.measured.per_model.map((m) => [m.model, m.source]),
+    [["stg_orders", "measured"], ["customer_ltv", "extrapolated"], ["daily_revenue", "extrapolated"]]
+  );
+  // A negative run is refused in band, as every planner refusal is.
+  const refused = runPlan({ ...request, costs: { unit: "seconds", models: { stg_orders: { full: [-1] } } } }).plan;
+  assert.equal(refused.error.code, "plan_error");
+});
+
+test("a near miss comes back as a warning on the plan (contract v8)", async () => {
+  const { plan: runPlan } = await planner();
+  const request = JSON.parse(REQUEST);
+  // `customer_ltv` meant `stg_orders`; one edit away, so the planner says so.
+  request.models = request.models.map((m) =>
+    m.name === "customer_ltv" ? { ...m, sql: "select customer_id, amount from stg_order" } : m
+  );
+  const p = runPlan(request).plan;
+  assert.equal(p.warnings.length, 1);
+  assert.deepEqual(
+    [p.warnings[0].code, p.warnings[0].model, p.warnings[0].table, p.warnings[0].candidates],
+    ["undeclared_table", "customer_ltv", "stg_order", ["stg_orders"]]
+  );
+  // The golden request has none, and its response is byte for byte what it was.
+  assert.equal(runPlan(JSON.parse(REQUEST)).plan.warnings, undefined);
 });
 
 test("a restatement fans out to one item per partition", () => {
@@ -124,12 +166,12 @@ test("the page reads every number in a response exactly", () => {
   }
 
   const exact = parseExact(GOLDEN).next_state.fingerprints.stg_orders;
-  assert.equal(exact, 16899773155021735464n);
+  assert.equal(exact, 7487234784348043854n);
   assert.notEqual(BigInt(JSON.parse(GOLDEN).next_state.fingerprints.stg_orders), exact, "JSON.parse rounds it");
 });
 
 test("a fingerprint survives a round-trip through the page exactly", async () => {
-  const { plan: runPlan, rawField, withRawField } = await import("../assets/planner.js");
+  const { plan: runPlan, rawField, withRawField } = await planner();
   const request = JSON.parse(REQUEST);
 
   const first = runPlan(request);
@@ -155,19 +197,52 @@ test("a fingerprint survives a round-trip through the page exactly", async () =>
 });
 
 test("editing one model after a commit replans only it and its dependents", async () => {
-  const { plan: runPlan } = await import("../assets/planner.js");
+  const { plan: runPlan } = await planner();
   const request = JSON.parse(REQUEST);
   const committed = runPlan(request).nextStateRaw;
 
   const edited = structuredClone(request);
-  edited.models[0].sql = "select order_id, customer_id, amount, order_day, discount from raw_orders";
-  edited.sources.raw_orders.push("discount");
+  // An edit to `amount`, which both dependents read. A column neither reads would
+  // replan stg_orders alone.
+  edited.models[0].sql = "select order_id, customer_id, amount * 100 as amount, order_day from raw_orders";
 
   const after = runPlan(edited, committed);
   const names = after.plan.models.map((m) => m.name);
   assert.deepEqual(names, ["stg_orders", "customer_ltv", "daily_revenue"]);
   assert.equal(after.plan.models[0].reason, "directly_changed");
   assert.equal(after.plan.models[1].reason.downstream.because_of, "stg_orders");
+
+  const grown = structuredClone(request);
+  grown.models[0].sql = "select order_id, customer_id, amount, order_day, discount from raw_orders";
+  grown.sources.raw_orders.push("discount");
+  assert.deepEqual(runPlan(grown, committed).plan.models.map((m) => m.name), ["stg_orders"]);
+});
+
+test("a re-cased project replans to nothing on the warehouse project.json names", async () => {
+  const { plan: runPlan } = await planner();
+  const request = { ...JSON.parse(REQUEST), warehouse: "postgres" };
+  const committed = runPlan(request).nextStateRaw;
+  const shouted = structuredClone(request);
+  for (const m of shouted.models) m.sql = m.sql.toUpperCase();
+  assert.deepEqual(runPlan(shouted, committed).plan.models, []);
+  // Said nowhere, names are compared as written: every output name moved.
+  const { warehouse, ...unsaid } = shouted;
+  assert.equal(warehouse, "postgres");
+  assert.equal(runPlan(unsaid, committed).plan.models.length, request.models.length);
+});
+
+test("a warehouse the planner does not know is an error naming the ones it does", async () => {
+  const { plan: runPlan } = await planner();
+  const { plan: p } = runPlan({ ...JSON.parse(REQUEST), warehouse: "oracle" });
+  assert.equal(p.error.code, "plan_error");
+  assert.match(p.error.message, /unknown warehouse `oracle` \(expected postgres\|redshift\|snowflake/);
+});
+
+test("an empty warehouse name is refused, not read as no warehouse", async () => {
+  const { plan: runPlan } = await planner();
+  const { plan: p } = runPlan({ ...JSON.parse(REQUEST), warehouse: "" });
+  assert.equal(p.error.code, "plan_error");
+  assert.match(p.error.message, /unknown warehouse `` \(expected postgres/);
 });
 
 // ── raw JSON field surgery ────────────────────────────────────────────────────

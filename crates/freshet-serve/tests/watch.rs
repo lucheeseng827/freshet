@@ -1,6 +1,6 @@
 //! `--watch` on a real directory: an edit is a reload, a broken edit keeps the
 //! previous project serving, a file the project does not read reloads nothing, and
-//! dropping the watch stops it.
+//! dropping the watch stops it. `project.json` is the project's too.
 
 #![cfg(feature = "watch")]
 
@@ -32,6 +32,7 @@ fn watched(dir: &Path) -> (Arc<ProjectCache>, mpsc::Receiver<Response>, watch::W
         sources: Some(dir.join("sources.json")),
         materializations: None,
         incremental: None,
+        costs: None,
     };
     let cache = Arc::new(ProjectCache::new());
     assert!(matches!(cache.handle(files.reload_request().unwrap()), Response::Reloaded { .. }));
@@ -96,5 +97,81 @@ fn a_file_the_project_does_not_read_reloads_nothing_and_dropping_the_watch_stops
     drop(watching);
     write(&d, "mart.sql", "select b from stg");
     assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "no watch, no reload");
+    assert_eq!(cache.revision(), before);
+}
+
+/// Whether a plan that asks for cost comes back priced in the team's unit.
+fn priced(cache: &ProjectCache) -> Option<String> {
+    match cache.handle(Request::Plan { include_cost: true, include_queue: false }) {
+        Response::Plan { plan, .. } => plan.cost.and_then(|c| c.measured).map(|m| m.unit),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_costs_file_written_after_startup_prices_the_next_plan_and_its_removal_drops_it() {
+    let d = dir("costs");
+    write(&d, "stg.sql", "select a from raw");
+    let files = ProjectFiles {
+        dir: d.clone(),
+        sources: None,
+        materializations: None,
+        incremental: None,
+        // Nobody has run `freshet cost record` yet: not an error, no record.
+        costs: Some(d.join("costs.json")),
+    };
+    let cache = Arc::new(ProjectCache::new());
+    assert!(matches!(cache.handle(files.reload_request().unwrap()), Response::Reloaded { .. }));
+    assert_eq!(priced(&cache), None);
+    let (tx, rx) = mpsc::channel();
+    let _watching = watch::start(cache.clone(), files, Duration::from_millis(50), move |r| {
+        let _ = tx.send(r.clone());
+    })
+    .unwrap();
+
+    write(&d, "costs.json", r#"{"unit": "seconds", "models": {"stg": {"full": [4.0]}}}"#);
+    assert!(matches!(next(&rx), Response::Reloaded { .. }));
+    assert_eq!(priced(&cache).as_deref(), Some("seconds"));
+
+    std::fs::remove_file(d.join("costs.json")).unwrap();
+    assert!(matches!(next(&rx), Response::Reloaded { .. }));
+    assert_eq!(priced(&cache), None, "a record that is gone prices nothing");
+}
+
+/// The models a plan rebuilds, committed so the next plan is against them.
+fn plan_and_commit(cache: &ProjectCache) -> Vec<String> {
+    let Response::Plan { token: Some(token), plan, .. } =
+        cache.handle(Request::Plan { include_cost: false, include_queue: false })
+    else {
+        panic!("a plan stages a token");
+    };
+    assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+    plan.models.iter().map(|m| m.name.clone()).collect()
+}
+
+#[test]
+fn project_json_names_the_warehouse_and_is_watched() {
+    let d = dir("warehouse");
+    let (cache, rx, _watching) = watched(&d);
+    write(&d, "project.json", r#"{"warehouse": "postgres"}"#);
+    match next(&rx) {
+        Response::Reloaded { full_rebuild_reason: Some(why), .. } => assert!(why.contains("warehouse"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    plan_and_commit(&cache);
+
+    // Re-cased: the same model on PostgreSQL, so nothing to rebuild.
+    write(&d, "mart.sql", "SELECT A FROM STG");
+    assert!(matches!(next(&rx), Response::Reloaded { full_rebuild: false, .. }));
+    assert_eq!(plan_and_commit(&cache), Vec::<String>::new());
+
+    // A warehouse the daemon does not know refuses the reload, and the last good
+    // project keeps serving.
+    let before = cache.revision();
+    write(&d, "project.json", r#"{"warehouse": "oracle"}"#);
+    match next(&rx) {
+        Response::Error { message } => assert!(message.contains("unknown warehouse `oracle`"), "{message}"),
+        other => panic!("{other:?}"),
+    }
     assert_eq!(cache.revision(), before);
 }

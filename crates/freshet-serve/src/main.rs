@@ -31,6 +31,10 @@ use freshet_serve::{http, ProjectCache, ProjectFiles, Response};
 )]
 struct Cli {
     /// A directory of `.sql` models. Each file's stem is the model name.
+    ///
+    /// A `project.json` beside them, `{"warehouse": "postgres"}`, names the warehouse
+    /// the project runs on, and names are then compared as it reads them, as
+    /// `freshet plan` does: re-casing a model rebuilds nothing.
     #[arg(long, value_name = "DIR")]
     project: Option<PathBuf>,
 
@@ -61,13 +65,32 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     incremental: Option<PathBuf>,
 
-    /// Reload from disk whenever `--project`'s `.sql` files (or the `--sources`,
-    /// `--materializations`, `--incremental` files) change, once they are quiet. A plan
-    /// staged before an edit a plan would see can then no longer commit: the stale
-    /// guard rejects it, as it would after any reload.
+    /// The `costs.json` that `freshet cost record` keeps: what the team's runs of each
+    /// model cost, in its own unit. With it, a plan or restatement that asks for
+    /// `include_cost` carries `cost.measured`, the effort map priced from those runs
+    /// beside the rate card. A record with no unit or a negative run is refused. A
+    /// file that does not exist yet is no record, as for `freshet plan`; under
+    /// `--watch` it is read once it is written.
+    #[arg(long, value_name = "FILE")]
+    costs: Option<PathBuf>,
+
+    /// Reload from disk whenever `--project`'s `.sql` files and `project.json` (or the
+    /// `--sources`, `--materializations`, `--incremental`, `--costs` files) change,
+    /// once they are quiet, so a run `freshet cost record` writes prices the next
+    /// plan. A plan staged before an edit a plan would see can then no longer commit:
+    /// the stale guard rejects it, as it would after any reload.
     #[cfg(feature = "watch")]
     #[arg(long, requires = "project")]
     watch: bool,
+
+    /// Refuse every reload whose project reads a table that is neither a model nor a
+    /// declared source, `--project`'s and `--watch`'s included and whatever a `reload`
+    /// request says, as `freshet --strict-refs` does: a typo fails with the names one
+    /// edit from it instead of becoming an external table. Without it such a table is
+    /// planned as external, and a reload one edit from a model or source says so in
+    /// its `warnings`.
+    #[arg(long)]
+    strict_refs: bool,
 
     #[arg(long, default_value_t = 8788)]
     port: u16,
@@ -79,6 +102,13 @@ struct Cli {
     host: IpAddr,
 }
 
+/// A reload's near misses, as the CLI prints them without `--strict-refs`.
+fn warn(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let token = match std::env::var(http::TOKEN_ENV) {
@@ -87,13 +117,14 @@ fn main() -> anyhow::Result<()> {
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => anyhow::bail!("{}: {e}", http::TOKEN_ENV),
     };
-    let cache = Arc::new(ProjectCache::new());
+    let cache = Arc::new(ProjectCache::new().with_strict_refs(cli.strict_refs));
 
     let files = cli.project.as_ref().map(|dir| ProjectFiles {
         dir: dir.clone(),
         sources: cli.sources.clone(),
         materializations: cli.materializations.clone(),
         incremental: cli.incremental.clone(),
+        costs: cli.costs.clone(),
     });
     if let Some(files) = &files {
         // Fail at startup rather than on the first request: a daemon that accepts a
@@ -101,7 +132,10 @@ fn main() -> anyhow::Result<()> {
         // operator error worth exiting for.
         let dir = files.dir.display();
         match cache.handle(files.reload_request().map_err(|e| anyhow::anyhow!("loading {dir}: {e:#}"))?) {
-            Response::Reloaded { models, .. } => eprintln!("loaded {models} model(s) from {dir}"),
+            Response::Reloaded { models, warnings, .. } => {
+                eprintln!("loaded {models} model(s) from {dir}");
+                warn(&warnings);
+            }
             Response::Error { message } => anyhow::bail!("loading {dir}: {message}"),
             other => anyhow::bail!("unexpected reload response: {other:?}"),
         }
@@ -110,9 +144,10 @@ fn main() -> anyhow::Result<()> {
         // silently inert, and a silently ignored `--incremental` is the worst of the
         // three: the daemon then plans with no replace ops at all, which looks like a
         // correct plan for a project that declared none.
-        if cli.incremental.is_some() || cli.sources.is_some() || cli.materializations.is_some() {
+        if cli.incremental.is_some() || cli.sources.is_some() || cli.materializations.is_some() || cli.costs.is_some()
+        {
             eprintln!(
-                "warning: --incremental, --sources and --materializations are read only \
+                "warning: --incremental, --sources, --materializations and --costs are read only \
                  alongside --project, so they are being ignored. Send them on the `reload` \
                  request instead."
             );
@@ -131,8 +166,9 @@ fn main() -> anyhow::Result<()> {
                 files.clone(),
                 freshet_serve::watch::QUIET,
                 move |response| match response {
-                    Response::Reloaded { revision, models, reparsed, .. } => {
-                        eprintln!("{dir} changed: reloaded {models} model(s), reparsed {reparsed}, revision {revision}")
+                    Response::Reloaded { revision, models, reparsed, warnings, .. } => {
+                        eprintln!("{dir} changed: reloaded {models} model(s), reparsed {reparsed}, revision {revision}");
+                        warn(warnings);
                     }
                     Response::Error { message } => {
                         eprintln!("{dir} changed, and the reload failed (still serving the previous project): {message}")

@@ -1,0 +1,18 @@
+{
+  "edit": "stg_orders is renamed stg_order_lines and doubles amount_cents in the same edit; its readers follow",
+  "must": {
+    "stg_order_lines": "it is new",
+    "revenue": "it sums amount_cents, which doubled"
+  },
+  "over": {
+    "engine": {
+      "order_status": "stg_order_lines is edited as well as renamed, so it is a new model and no removed one, and every column of a new model counts as changed; order_status reads it"
+    },
+    "funnel": {
+      "order_status": "stg_order_lines is edited as well as renamed, so it is a new model and no removed one, and every column of a new model counts as changed; order_status reads it"
+    },
+    "dbt": {
+      "order_status": "stg_order_lines is edited as well as renamed, so it is a new model and no removed one, and every column of a new model counts as changed; order_status reads it"
+    }
+  }
+}

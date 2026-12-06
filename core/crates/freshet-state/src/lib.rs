@@ -41,6 +41,16 @@ pub struct StateSnapshot {
     /// Reserved for partition-scoped backfill; unused in v0.
     #[serde(default)]
     pub watermarks: BTreeMap<String, String>,
+    /// Optional opaque digest per model of its query's shape, as it was built: what a
+    /// later plan proves an edit against, to count as changed only the columns the edit
+    /// reaches rather than all of them. Written and read by freshet-fingerprint's
+    /// `columns`; a model without one counts every column as changed when it is
+    /// redefined. A writer that changes a model's fingerprint must replace its shape or
+    /// drop it: a shape older than the fingerprint beside it could hide an edit. Left
+    /// out when empty, so a snapshot without any serializes exactly as one did before
+    /// this field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shapes: BTreeMap<String, String>,
 }
 
 /// Fingerprint each model by its **own definition only** — normalized SQL, column
@@ -247,5 +257,24 @@ mod tests {
         be.save(&snap).unwrap();
         assert_eq!(be.load().unwrap(), snap);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `shapes` is optional both ways: a state written before it existed reads, and a
+    /// state without any is written exactly as one was then.
+    #[test]
+    fn shapes_are_optional_and_absent_when_empty() {
+        let old = r#"{"fingerprints":{"a":42},"watermarks":{}}"#;
+        let snap: StateSnapshot = serde_json::from_str(old).unwrap();
+        assert!(snap.shapes.is_empty());
+        assert_eq!(serde_json::to_string(&snap).unwrap(), old);
+
+        let mut with = snap.clone();
+        with.shapes.insert("a".into(), "0123456789abcdef".into());
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(
+            text,
+            r#"{"fingerprints":{"a":42},"watermarks":{},"shapes":{"a":"0123456789abcdef"}}"#
+        );
+        assert_eq!(serde_json::from_str::<StateSnapshot>(&text).unwrap(), with);
     }
 }

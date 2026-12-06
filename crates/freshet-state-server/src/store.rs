@@ -419,6 +419,7 @@ mod tests {
                 .iter()
                 .map(|(m, w)| (m.to_string(), w.to_string()))
                 .collect(),
+            ..Default::default()
         }
     }
 

@@ -80,6 +80,8 @@ __all__ = [
     "Plan",
     "PlanModel",
     "PlanFailure",
+    "PlanWarning",
+    "warnings_elsewhere",
     "Replace",
     "Widening",
     "Sql",
@@ -93,14 +95,16 @@ __all__ = [
     "unknown_placeholders",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 #: The contract revision this package reads — the planner's own
 #: ``freshet_embed::WIRE_CONTRACT_VERSION``, which dagron-state stamps too. Bump it
 #: with the planner's, in the same commit as the fixture that proves it. (v5 added
 #: ``cost.unpruned_millicu``, which this package does not read; v6 added ``cold``,
-#: which :class:`Plan` carries.)
-WIRE_CONTRACT_VERSION = "planner-embed/6"
+#: which :class:`Plan` carries; v7 added ``costs`` on the request and
+#: ``cost.measured``, which this package does not read either; v8 added ``warnings``,
+#: which :class:`Plan` carries and each :class:`Task` its own model's.)
+WIRE_CONTRACT_VERSION = "planner-embed/8"
 
 #: The replace strategies, spelled as the wire (and the project's config) spells them.
 REPLACE_STRATEGIES = ("insert_overwrite", "delete_insert", "merge", "replace_where", "full_refresh")
@@ -300,6 +304,23 @@ class PlanFailure:
 
 
 @dataclass(frozen=True)
+class PlanWarning:
+    """What the planner wants read before a plan runs (contract v8).
+
+    ``code`` says which kind; today only ``undeclared_table``: a table ``model`` reads
+    that is neither a model nor a declared source but is one edit from one of
+    ``candidates``. It was planned as external, so ``model`` lost its edge and runs
+    beside the model it most likely meant. ``message`` is the sentence to show.
+    """
+
+    code: str
+    message: str
+    model: str
+    table: str
+    candidates: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Plan:
     """A planner result: the minimal, topologically ordered set of models to rebuild.
 
@@ -314,6 +335,9 @@ class Plan:
     #: Contract v6: planned with no committed state to diff against, so every model
     #: is rebuilt. Absent on the wire for a warm plan, and ``False`` here.
     cold: bool = False
+    #: Contract v8: what the planner wants read first, about the whole project, not
+    #: only the models in this plan. Absent on the wire when there is none.
+    warnings: Tuple[PlanWarning, ...] = ()
 
 
 # ── parsing ────────────────────────────────────────────────────────────────────
@@ -343,7 +367,41 @@ def parse_plan(payload: PlanInput) -> Plan:
         next_state=obj.get("next_state"),
         error=_parse_error(obj.get("error")),
         cold=_cold(obj.get("cold", False)),
+        warnings=_parse_warnings(obj.get("warnings", [])),
     )
+
+
+def warnings_elsewhere(plan: PlanInput) -> Tuple[str, ...]:
+    """The planner's warnings about models this plan does not rebuild (contract v8).
+
+    A warning is about the project, not only this plan: a model with a misspelled
+    table that is not rebuilt this time has no task to say it, so an adapter says it
+    on the job or DAG instead. The rest ride on their tasks (:attr:`Task.warnings`).
+    """
+    parsed = parse_plan(plan)
+    rebuilt = {m.name for m in parsed.models}
+    return tuple(w.message for w in parsed.warnings if w.model not in rebuilt)
+
+
+def _parse_warnings(raw: Any) -> Tuple[PlanWarning, ...]:
+    """``warnings`` as serde reads it: an array of objects with every field present.
+    An unknown ``code`` is read, not refused: a warning is to be shown, whatever its kind."""
+    if not isinstance(raw, list):
+        raise ContractViolation(f"plan.warnings: expected an array, got {_kind(raw)}")
+    out = []
+    for i, w in enumerate(raw):
+        where = f"warnings[{i}]"
+        obj = _object(w, where)
+        out.append(
+            PlanWarning(
+                code=_string(_required(obj, "code", where), f"{where}.code"),
+                message=_string(_required(obj, "message", where), f"{where}.message"),
+                model=_string(_required(obj, "model", where), f"{where}.model"),
+                table=_string(_required(obj, "table", where), f"{where}.table"),
+                candidates=_strings(_required(obj, "candidates", where), f"{where}.candidates"),
+            )
+        )
+    return tuple(out)
 
 
 def _cold(raw: Any) -> bool:
@@ -519,6 +577,9 @@ class Task:
     model: PlanModel
     #: Task ids this task waits on, sorted and deduplicated.
     upstream: Tuple[str, ...]
+    #: The planner's warnings about this task's model (contract v8), each a sentence
+    #: an adapter says as loudly as its own: in the task's doc and its run's log.
+    warnings: Tuple[str, ...] = ()
 
     @property
     def facts(self) -> Dict[str, Any]:
@@ -583,7 +644,8 @@ def compile_plan(
             upstream: Tuple[str, ...] = (task_ids[parsed.models[i - 1].name],) if i > 0 else ()
         else:
             upstream = _derived_edges(model, i, graph, task_ids, position)
-        tasks.append(Task(task_id=task_ids[model.name], model=model, upstream=upstream))
+        said = tuple(w.message for w in parsed.warnings if w.model == model.name)
+        tasks.append(Task(task_id=task_ids[model.name], model=model, upstream=upstream, warnings=said))
     return tuple(tasks)
 
 

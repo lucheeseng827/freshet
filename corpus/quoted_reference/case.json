@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders doubles amount_cents; revenue reads it as \"stg_orders\", which names the same model",
+  "must": {
+    "stg_orders": "amount_cents doubles",
+    "revenue": "it sums amount_cents, and \"stg_orders\" is stg_orders"
+  }
+}

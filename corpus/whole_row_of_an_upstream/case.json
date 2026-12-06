@@ -1,0 +1,7 @@
+{
+  "edit": "an expression in stg changes; doc reads stg's whole row as stg.*, which names none of its columns",
+  "must": {
+    "stg": "doubled triples",
+    "doc": "its doc holds stg's whole row, doubled with it"
+  }
+}

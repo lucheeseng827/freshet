@@ -39,7 +39,7 @@ fn bench_hot_paths(c: &mut Criterion) {
         });
 
         let fps = fingerprint_project(&project);
-        let prev = StateSnapshot { fingerprints: fps.clone(), watermarks: BTreeMap::new() };
+        let prev = StateSnapshot { fingerprints: fps.clone(), watermarks: BTreeMap::new(), ..Default::default() };
         c.bench_with_input(BenchmarkId::new("changed_models", n), &(&prev, &fps), |b, (prev, fps)| {
             b.iter(|| changed_models(black_box(prev), black_box(fps)));
         });
@@ -87,7 +87,7 @@ fn bench_warm_replan(c: &mut Criterion) {
         // Committed state identical to the project: nothing to rebuild.
         let clean = MemoryStateBackend::default();
         clean
-            .save(&StateSnapshot { fingerprints: fps.clone(), watermarks: BTreeMap::new() })
+            .save(&StateSnapshot { fingerprints: fps.clone(), watermarks: BTreeMap::new(), ..Default::default() })
             .unwrap();
         let planner_clean = BackfillPlanner::new(project.clone(), clean);
         c.bench_with_input(BenchmarkId::new("plan_warm_nochange", n), &planner_clean, |b, p| {
@@ -103,7 +103,7 @@ fn bench_warm_replan(c: &mut Criterion) {
         }
         let dirty = MemoryStateBackend::default();
         dirty
-            .save(&StateSnapshot { fingerprints: edited, watermarks: BTreeMap::new() })
+            .save(&StateSnapshot { fingerprints: edited, watermarks: BTreeMap::new(), ..Default::default() })
             .unwrap();
         let planner_dirty = BackfillPlanner::new(project, dirty);
         c.bench_with_input(BenchmarkId::new("plan_warm_1model", n), &planner_dirty, |b, p| {

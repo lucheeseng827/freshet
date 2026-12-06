@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 try:  # Airflow 3, and Airflow 2 with the standard provider installed.
     from airflow.providers.standard.operators.bash import BashOperator
@@ -27,11 +27,12 @@ class FreshetBashOperator(FreshetTaskMixin, BashOperator):
         *,
         freshet_facts: Optional[Mapping[str, Any]] = None,
         freshet_warnings: Iterable[str] = (),
+        freshet_record_costs: Optional[str] = None,
+        freshet_partitions: Optional[Sequence[str]] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self._init_freshet(freshet_facts, freshet_warnings)
+        self._init_freshet(freshet_facts, freshet_warnings, freshet_record_costs, freshet_partitions)
 
     def execute(self, context: Any) -> Any:
-        self._announce_freshet()
-        return super().execute(context)
+        return self._run_freshet(lambda: super(FreshetBashOperator, self).execute(context))

@@ -324,7 +324,7 @@ mod tests {
             name: name.to_string(),
             sql: format!("select 1 as x from raw_{name}"),
             materialization,
-            columns: vec![Column { name: "x".into(), upstream: Vec::new() }],
+            columns: vec![Column::new("x", Vec::new())],
             depends_on: Vec::new(),
         }
     }

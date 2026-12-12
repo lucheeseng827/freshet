@@ -25,12 +25,28 @@
 //!   that names none of a joined model's columns still gets one of them (its first),
 //!   because a model whose rows changed has all of its columns changed, so any one
 //!   of them is enough to carry that change downstream.
-//! * Anything uncertain — a subquery, an identifier that doesn't resolve, an
-//!   unqualified name while an unknown-schema source is in scope, a table function —
-//!   yields an **empty** `upstream`. The planner treats empty `upstream` as "this
-//!   column may depend on anything this model reads". Uncertainty is never merged
-//!   away: a union branch, a CTE column or a row filter that is uncertain makes
-//!   every column it feeds uncertain too.
+//! * A subquery in an expression (scalar, `IN`, `EXISTS`, `ANY`/`ALL`) is analyzed in
+//!   its own scope: a name it does not have resolves in the SELECT around it, nearest
+//!   first, as a correlated reference does. A value it returns reads what its columns
+//!   read, each carrying its rows; `EXISTS` reads what decides its rows, and what its
+//!   select list reads when that calls a function, which may be set-returning.
+//! * Anything uncertain — an identifier that doesn't resolve, an unqualified name while
+//!   an unknown-schema source is in scope, a name of three parts, a table function, a
+//!   subquery that cannot be analyzed or a query passed to a function — yields an
+//!   **empty** `upstream`. The planner treats empty `upstream` as "this column may
+//!   depend on anything this model reads". Uncertainty is never merged away: a union
+//!   branch, a CTE column or a row filter that is uncertain makes every column it
+//!   feeds uncertain too.
+//! * A column whose value or rows call a volatile function — `random()`,
+//!   `gen_random_uuid()`, `nextval`, `now()`, `current_date` and the rest of
+//!   [`is_volatile_function`]'s list, or a function the project declares volatile
+//!   ([`Reading::volatile_functions`]), since SQL alone cannot tell its own are — is
+//!   [`volatile`](freshet_core::Column::volatile): every rebuild of its model changes
+//!   it, and the planner counts it as changed whenever the model is rebuilt. Analysis
+//!   carries such a call where it carries a column, so a CTE's `random() as r` makes
+//!   the `r` read from it volatile, and a `where random() < 0.5` every column, while a
+//!   sibling column that reads neither stays deterministic. A column whose refs are
+//!   not proven is volatile when the query calls one anywhere.
 //! * A table that is neither a model nor a declared source is **external**: read,
 //!   never a dependency. That is the one place a typo is silent — `from stgg`,
 //!   meaning the model `stg`, loses the edge to `stg` and the plan runs the two side
@@ -43,9 +59,10 @@
 //! refs, expressions over columns, `expr AS alias`, `*` and `table.*` (with
 //! `EXCLUDE` / `EXCEPT` / `RENAME` / `REPLACE`), CTEs (`WITH`, flattened to real
 //! upstreams, with column aliases), derived tables, set operations (merged
-//! positionally), aggregation, `DISTINCT [ON]`, windows (inline and named), and
-//! `ORDER BY … LIMIT`. Anything else that produces rows — table functions,
-//! `UNNEST`, `PIVOT`, `LATERAL VIEW`, recursive CTEs — is analyzed conservatively.
+//! positionally), aggregation, `DISTINCT [ON]`, windows (inline and named),
+//! `ORDER BY … LIMIT`, and subqueries in expressions, correlated or not. Anything
+//! else that produces rows — table functions, `UNNEST`, `PIVOT`, `LATERAL VIEW`,
+//! recursive CTEs — is analyzed conservatively.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -96,15 +113,18 @@ pub fn analyze(
 }
 
 /// [`analyze`], with every identifier read as the project's warehouse reads it
-/// ([`Folding`]), as [`build_project_taking`] reads them. `catalog`'s column names are
-/// read as they are given, so a caller folds a source's once
+/// ([`Folding`]), as [`build_project_taking`] reads them, and the project's own volatile
+/// functions declared ([`Reading`]); a [`Folding`] alone declares none. `catalog`'s
+/// column names are read as they are given, so a caller folds a source's once
 /// ([`Folding::fold_catalog`]); a model's are a folded build's already.
 pub fn analyze_with(
     sql: &str,
     known_models: &BTreeSet<String>,
     catalog: &Catalog,
-    folding: Folding,
+    reading: impl Into<Reading>,
 ) -> Result<ModelLineage> {
+    let reading = reading.into();
+    let folding = reading.folding;
     let mut query = parse_single_query(sql)?;
     folding.fold(&mut query);
     // One model: scan on a miss rather than index every name first — callers that
@@ -116,6 +136,7 @@ pub fn analyze_with(
         &Fold::scan(folding),
         catalog,
         &Fold::scan(folding),
+        &Declared::of(&reading),
     )
 }
 
@@ -127,18 +148,27 @@ fn lineage_of(
     models_folded: &Fold,
     catalog: &Catalog,
     catalog_folded: &Fold,
+    declared: &Declared,
 ) -> Result<ModelLineage> {
     let cx = Cx {
         catalog,
         catalog_folded,
         models: known_models,
         models_folded,
+        declared,
     };
-    let rel = analyze_query(query, &cx, &Locals::new())?;
+    let rel = analyze_query(query, &cx, &Locals::new(), None)?;
     let depends_on = referenced_models_in(query, known_models, models_folded);
+    // Scanned only when a column needs it: one whose refs analysis could not prove.
+    let query_volatile =
+        rel.cols.iter().any(|c| c.refs.is_none()) && calls_volatile(query, declared);
     Ok(ModelLineage {
         depends_on,
-        columns: rel.cols.into_iter().map(LCol::into_column).collect(),
+        columns: rel
+            .cols
+            .into_iter()
+            .map(|c| c.into_column(query_volatile))
+            .collect(),
     })
 }
 
@@ -149,7 +179,7 @@ fn lineage_of(
 /// A table that is neither a model nor a source is planned as external; see
 /// [`build_project_with`] to hear about it or refuse it.
 pub fn build_project(models: &[(String, String)], sources: &Catalog) -> Result<Project> {
-    build(models, sources, None, Folding::AsWritten, &mut |_, _| {}).map(|built| built.project)
+    build(models, sources, None, &Reading::default(), &mut |_, _| {}).map(|built| built.project)
 }
 
 /// What [`build_project_with`] does with a table that is neither a model nor a
@@ -243,7 +273,7 @@ pub fn build_project_with(
         models,
         sources,
         Some(undeclared),
-        Folding::AsWritten,
+        &Reading::default(),
         &mut |_, _| {},
     )
 }
@@ -259,17 +289,19 @@ pub fn build_project_with(
 /// so `take` decides how long it lives: keeping the trees past the build cost more,
 /// in fresh memory for everything allocated after it, than parsing them again did.
 /// The query is what `sqlparser`'s generic dialect makes of the model's SQL, with
-/// each identifier respelled as `folding` reads it ([`Folding::fold`]), which is how
-/// the whole build reads it: what a model depends on, its columns' names and lineage,
-/// and the tables it reads that the project does not declare.
+/// each identifier respelled as `reading`'s folding reads it ([`Folding::fold`]), which
+/// is how the whole build reads it: what a model depends on, its columns' names and
+/// lineage, and the tables it reads that the project does not declare. `reading` also
+/// declares the project's own volatile functions ([`Reading`]); a [`Folding`] alone
+/// declares none.
 pub fn build_project_taking(
     models: &[(String, String)],
     sources: &Catalog,
     undeclared: Option<Undeclared>,
-    folding: Folding,
+    reading: impl Into<Reading>,
     mut take: impl FnMut(&str, Query),
 ) -> Result<Built> {
-    build(models, sources, undeclared, folding, &mut take)
+    build(models, sources, undeclared, &reading.into(), &mut take)
 }
 
 /// What [`build_project_with`] reports for some of a project's models: each table
@@ -332,9 +364,11 @@ fn build(
     models: &[(String, String)],
     sources: &Catalog,
     check: Option<Undeclared>,
-    folding: Folding,
+    reading: &Reading,
     take: &mut dyn FnMut(&str, Query),
 ) -> Result<Built> {
+    let folding = reading.folding;
+    let declared = Declared::of(reading);
     let mut known: BTreeSet<String> = BTreeSet::new();
     for (name, _) in models {
         if !known.insert(name.clone()) {
@@ -383,8 +417,15 @@ fn build(
         // Removed, not borrowed: each tree is freed (or handed over) as soon as its
         // model is analyzed, so what is allocated next reuses its memory.
         let (query, sql) = parsed.remove(name).expect("the order lists known models");
-        let lineage = lineage_of(&query, &known, &models_folded, &catalog, &catalog_folded)
-            .with_context(|| format!("analyzing model `{name}`"))?;
+        let lineage = lineage_of(
+            &query,
+            &known,
+            &models_folded,
+            &catalog,
+            &catalog_folded,
+            &declared,
+        )
+        .with_context(|| format!("analyzing model `{name}`"))?;
         take(name, query);
         catalog.insert(
             name.clone(),
@@ -520,6 +561,139 @@ impl Folding {
             let _ = VisitMut::visit(query, &mut Respell(self));
         }
     }
+}
+
+/// How a build reads a project beyond its SQL: how its warehouse reads names, and which
+/// of its own functions are volatile or return rows. Made from a [`Folding`] alone, so
+/// a caller with no function to declare passes its folding as before.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+    pub folding: Folding,
+    /// Functions the project declares volatile, beside [`is_volatile_function`]'s list:
+    /// its own, which SQL alone cannot tell from a deterministic one. A column that calls
+    /// one is [`volatile`](freshet_core::Column::volatile) as if it called `random()`.
+    ///
+    /// Each is a name as the SQL calls it, qualified or not (`analytics.random_bucket`,
+    /// `"Draw"`). A call matches by its last name, in any case, so a function of that
+    /// name in another schema counts too: a rebuild too many, never one too few. A
+    /// name that is empty matches nothing.
+    pub volatile_functions: BTreeSet<String>,
+    /// Functions the project declares set-returning, beside
+    /// [`is_set_returning_function`]'s list: its own table functions, which SQL alone
+    /// cannot tell from a function of one value. Called in a projection, one makes
+    /// rows, so every other column of that SELECT reads what it reads, and the column
+    /// proof keeps an edit to it from narrowing to its own column. Names match as
+    /// [`Reading::volatile_functions`] do.
+    pub set_returning_functions: BTreeSet<String>,
+}
+
+impl Reading {
+    /// Names read as `folding` reads them, with no function declared volatile.
+    pub fn new(folding: Folding) -> Self {
+        Reading {
+            folding,
+            volatile_functions: BTreeSet::new(),
+            set_returning_functions: BTreeSet::new(),
+        }
+    }
+
+    /// The same reading, with `names` declared volatile too
+    /// ([`Reading::volatile_functions`]).
+    pub fn with_volatile_functions<S: Into<String>>(
+        mut self,
+        names: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.volatile_functions
+            .extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// The same reading, with `names` declared set-returning too
+    /// ([`Reading::set_returning_functions`]).
+    pub fn with_set_returning_functions<S: Into<String>>(
+        mut self,
+        names: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.set_returning_functions
+            .extend(names.into_iter().map(Into::into));
+        self
+    }
+}
+
+impl From<Folding> for Reading {
+    fn from(folding: Folding) -> Self {
+        Reading::new(folding)
+    }
+}
+
+impl From<&Reading> for Reading {
+    fn from(reading: &Reading) -> Self {
+        reading.clone()
+    }
+}
+
+/// What a call is matched against: each name a [`Reading`] declares, by its last part,
+/// lowercased.
+#[derive(Default)]
+struct Declared {
+    volatile: BTreeSet<String>,
+    rows: SetReturning,
+}
+
+impl Declared {
+    fn of(reading: &Reading) -> Self {
+        Declared {
+            volatile: last_names(&reading.volatile_functions),
+            rows: SetReturning::of(reading),
+        }
+    }
+
+    /// Whether a function whose last name is `name` is one the project declared
+    /// volatile.
+    fn volatile(&self, name: &str) -> bool {
+        !self.volatile.is_empty() && self.volatile.contains(&name.to_lowercase())
+    }
+}
+
+/// The functions a [`Reading`] counts as set-returning: [`is_set_returning_function`]'s
+/// and the project's own ([`Reading::set_returning_functions`]). Made once per reading,
+/// since a declared name is read as SQL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetReturning(BTreeSet<String>);
+
+impl SetReturning {
+    pub fn of(reading: &Reading) -> Self {
+        SetReturning(last_names(&reading.set_returning_functions))
+    }
+
+    /// Whether a function whose last name is `name` (any case) returns rows.
+    pub fn contains(&self, name: &str) -> bool {
+        is_set_returning_function(name)
+            || (!self.0.is_empty() && self.0.contains(&name.to_lowercase()))
+    }
+}
+
+/// The last part of each name, lowercased ([`last_name`]); an empty one is left out.
+fn last_names(names: &BTreeSet<String>) -> BTreeSet<String> {
+    names.iter().filter_map(|name| last_name(name)).collect()
+}
+
+/// The last part of a function's name as a declaration writes it, lowercased: read as
+/// SQL reads a name, so a quoted part keeps a dot it holds; as written when it does not
+/// read as one.
+fn last_name(name: &str) -> Option<String> {
+    let parsed = Parser::new(&GenericDialect {})
+        .try_with_sql(name)
+        .and_then(|mut p| {
+            let object = p.parse_object_name(false)?;
+            p.expect_token(&sqlparser::tokenizer::Token::EOF)?;
+            Ok(object)
+        });
+    let last = match parsed {
+        Ok(object) => object.0.last().map(|i| i.value.clone()),
+        Err(_) => Some(name.trim().to_string()),
+    };
+    last.filter(|l| !l.is_empty()).map(|l| l.to_lowercase())
 }
 
 /// The words that, unquoted, the parser reads as a value or a call rather than a
@@ -1165,14 +1339,34 @@ struct LCol {
 }
 
 impl LCol {
-    fn into_column(self) -> Column {
-        Column::new(
-            self.name,
-            self.refs
-                .map(|r| r.into_iter().collect())
-                .unwrap_or_default(),
-        )
+    /// The column the planner sees: the marker of a volatile call taken out of its
+    /// refs and made its [`volatile`](Column::volatile) flag. A column whose refs were
+    /// lost to uncertainty lost that marker with them, so it is volatile when
+    /// `query_volatile`: the query calls a volatile function anywhere.
+    fn into_column(self, query_volatile: bool) -> Column {
+        let volatile = match &self.refs {
+            Some(refs) => refs.iter().any(is_volatile_marker),
+            None => query_volatile,
+        };
+        let upstream = self
+            .refs
+            .map(|r| r.into_iter().filter(|r| !is_volatile_marker(r)).collect())
+            .unwrap_or_default();
+        Column::new(self.name, upstream).with_volatile(volatile)
     }
+}
+
+/// What a call to a volatile function reads, among a column's refs: a reference to no
+/// model, which analysis carries wherever the call's value or its rows go — through
+/// CTEs, derived tables, set operations, subqueries and every row-deciding clause —
+/// exactly as it carries a real column. [`LCol::into_column`] takes it out again. No
+/// table is named with no characters, so it is never mistaken for one.
+fn volatile_marker() -> ColumnRef {
+    ColumnRef::new(String::new(), String::new())
+}
+
+fn is_volatile_marker(r: &ColumnRef) -> bool {
+    r.model.is_empty() && r.column.is_empty()
 }
 
 /// A relation analysis produced: a CTE, a derived table, a whole query.
@@ -1224,6 +1418,8 @@ struct Cx<'a> {
     catalog_folded: &'a Fold,
     models: &'a BTreeSet<String>,
     models_folded: &'a Fold,
+    /// The project's own volatile functions ([`Reading::volatile_functions`]).
+    declared: &'a Declared,
 }
 
 /// A source visible in a FROM clause, under some alias.
@@ -1283,8 +1479,22 @@ struct ProjCol {
     value: Resolved,
 }
 
+/// Where an expression's names resolve: its own SELECT's FROM first, then the SELECTs
+/// it is nested in, nearest first. A subquery in an expression sees the SELECT around
+/// it, so a correlated name (`where b.k = a.k`, `a` outside) resolves there.
+struct Scope<'a> {
+    sources: &'a [Source],
+    /// The SELECT this one is a subquery of, if it is one: what a name this scope does
+    /// not have resolves to.
+    outer: Option<&'a Scope<'a>>,
+    cx: &'a Cx<'a>,
+    locals: &'a Locals,
+}
+
 /// Analyze a query body (handling WITH, set operations and LIMIT) into a relation.
-fn analyze_query(query: &Query, cx: &Cx, outer: &Locals) -> Result<Rel> {
+/// `enclosing` is the scope of the SELECT whose expression holds this query, when
+/// it is a subquery there.
+fn analyze_query(query: &Query, cx: &Cx, outer: &Locals, enclosing: Option<&Scope>) -> Result<Rel> {
     // Build local scopes from this query's CTEs. Each sees the earlier ones only —
     // a CTE's own name inside its body is the real table of that name.
     let mut locals: Locals = outer.clone();
@@ -1292,9 +1502,12 @@ fn analyze_query(query: &Query, cx: &Cx, outer: &Locals) -> Result<Rel> {
         let names: Vec<&Ident> = with.cte_tables.iter().map(|c| &c.alias.name).collect();
         for (i, cte) in with.cte_tables.iter().enumerate() {
             let rel = if with.recursive && reads_any(&cte.query, &names[i..]) {
-                recursive_cte(&cte.query, &cte.alias, cx, &locals)
+                recursive_cte(&cte.query, &cte.alias, cx, &locals, enclosing)
             } else {
-                rename_columns(analyze_query(&cte.query, cx, &locals)?, &cte.alias)?
+                rename_columns(
+                    analyze_query(&cte.query, cx, &locals, enclosing)?,
+                    &cte.alias,
+                )?
             };
             locals.push((cte.alias.name.clone(), rel));
         }
@@ -1312,7 +1525,7 @@ fn analyze_query(query: &Query, cx: &Cx, outer: &Locals) -> Result<Rel> {
         .map(|o| o.exprs.as_slice())
         .unwrap_or(&[]);
 
-    let mut rel = analyze_setexpr(&query.body, cx, &locals, order, limited)?;
+    let mut rel = analyze_setexpr(&query.body, cx, &locals, order, limited, enclosing)?;
     // A row count computed from data (`LIMIT (select …)`, `FETCH FIRST (select …)
     // ROWS ONLY`, `TOP (select …)`) or an OFFSET, or ClickHouse's per-group
     // `LIMIT BY`, decides rows in a way the terms above do not describe.
@@ -1323,7 +1536,7 @@ fn analyze_query(query: &Query, cx: &Cx, outer: &Locals) -> Result<Rel> {
         },
         _ => None,
     };
-    let computed_limit = [
+    let counts: Vec<RefCollector> = [
         query.limit.as_ref(),
         query.offset.as_ref().map(|o| &o.value),
         query.fetch.as_ref().and_then(|f| f.quantity.as_ref()),
@@ -1331,10 +1544,15 @@ fn analyze_query(query: &Query, cx: &Cx, outer: &Locals) -> Result<Rel> {
     ]
     .into_iter()
     .flatten()
-    .any(|e| {
-        let c = collect(e);
-        c.uncertain || !c.idents.is_empty()
-    });
+    .map(|e| collect(e, cx.declared))
+    .collect();
+    let computed_limit = counts
+        .iter()
+        .any(|c| c.uncertain || !c.idents.is_empty() || !c.subqueries.is_empty());
+    // `LIMIT floor(random() * 10)` keeps another number of rows on every rebuild.
+    if counts.iter().any(|c| c.volatile) {
+        rel.add_row_refs(&Some(BTreeSet::from([volatile_marker()])));
+    }
     if !query.limit_by.is_empty() || computed_limit {
         rel = rel.uncertain();
     }
@@ -1344,14 +1562,20 @@ fn analyze_query(query: &Query, cx: &Cx, outer: &Locals) -> Result<Rel> {
 /// A `WITH RECURSIVE` CTE that reads itself (or a later CTE). Its rows are a
 /// fixpoint this analyzer does not compute, so nothing through it is proven; its
 /// column names come from its alias list, else from the anchor branch.
-fn recursive_cte(query: &Query, alias: &TableAlias, cx: &Cx, locals: &Locals) -> Rel {
+fn recursive_cte(
+    query: &Query,
+    alias: &TableAlias,
+    cx: &Cx,
+    locals: &Locals,
+    enclosing: Option<&Scope>,
+) -> Rel {
     let cols = if alias.columns.is_empty() {
         let mut anchor: &SetExpr = &query.body;
         while let SetExpr::SetOperation { left, .. } = anchor {
             anchor = left;
         }
         match anchor {
-            SetExpr::Select(select) => analyze_select(select, cx, locals, &[], false)
+            SetExpr::Select(select) => analyze_select(select, cx, locals, &[], false, enclosing)
                 .map(|r| r.cols)
                 .unwrap_or_default(),
             _ => Vec::new(),
@@ -1406,11 +1630,12 @@ fn analyze_setexpr(
     locals: &Locals,
     order: &[OrderByExpr],
     limited: bool,
+    enclosing: Option<&Scope>,
 ) -> Result<Rel> {
     match body {
-        SetExpr::Select(select) => analyze_select(select, cx, locals, order, limited),
+        SetExpr::Select(select) => analyze_select(select, cx, locals, order, limited, enclosing),
         SetExpr::Query(q) => {
-            let mut rel = analyze_query(q, cx, locals)?;
+            let mut rel = analyze_query(q, cx, locals, enclosing)?;
             if limited {
                 let refs = order_by_outputs(order, &rel.cols);
                 rel.add_row_refs(&refs);
@@ -1423,8 +1648,8 @@ fn analyze_setexpr(
             left,
             right,
         } => {
-            let l = analyze_setexpr(left, cx, locals, &[], false)?;
-            let r = analyze_setexpr(right, cx, locals, &[], false)?;
+            let l = analyze_setexpr(left, cx, locals, &[], false, enclosing)?;
+            let r = analyze_setexpr(right, cx, locals, &[], false, enclosing)?;
             let mut rel = set_operation(*op, *set_quantifier, l, r);
             if limited {
                 let refs = order_by_outputs(order, &rel.cols);
@@ -1503,9 +1728,16 @@ fn analyze_select(
     locals: &Locals,
     order: &[OrderByExpr],
     limited: bool,
+    enclosing: Option<&Scope>,
 ) -> Result<Rel> {
     let mut join_exprs: Vec<RowTerm> = Vec::new();
-    let scope = build_scope(select, cx, locals, &mut join_exprs)?;
+    let sources = build_scope(select, cx, locals, enclosing, &mut join_exprs)?;
+    let scope = Scope {
+        sources: &sources,
+        outer: enclosing,
+        cx,
+        locals,
+    };
 
     // 1. What each projected column's *value* reads.
     let mut proj: Vec<ProjCol> = Vec::new();
@@ -1514,7 +1746,7 @@ fn analyze_select(
     let mut generators: Vec<usize> = Vec::new();
     for (idx, item) in select.projection.iter().enumerate() {
         if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
-            if generates_rows(expr) {
+            if generates_rows(expr, cx.declared) {
                 generators.push(proj.len());
             }
         }
@@ -1529,14 +1761,14 @@ fn analyze_select(
             }),
             SelectItem::Wildcard(opts) => {
                 let mut cols = Vec::new();
-                for (i, src) in scope.iter().enumerate() {
+                for (i, src) in sources.iter().enumerate() {
                     cols.extend(expand_source(i, src)?);
                 }
                 proj.extend(apply_wildcard_options(cols, opts, &scope)?);
             }
             SelectItem::QualifiedWildcard(name, opts) => {
                 let q = last_ident(name);
-                let (i, src) = scope
+                let (i, src) = sources
                     .iter()
                     .enumerate()
                     .find(|(_, s)| s.alias == q)
@@ -1619,7 +1851,7 @@ fn analyze_select(
     // columns they partition and order by never reach those expressions' refs.
     let mut windows = Resolved::certain();
     for w in &select.named_window {
-        let c = collect(w);
+        let c = collect(w, cx.declared);
         windows.add(&resolve_collected(c, &scope, None));
     }
 
@@ -1635,7 +1867,7 @@ fn analyze_select(
             .chain(windows.touched.iter())
             .copied()
             .collect();
-        for (i, src) in scope.iter().enumerate() {
+        for (i, src) in sources.iter().enumerate() {
             if !touched.contains(&i) {
                 merge(&mut refs, &row_set(src, cx));
             }
@@ -1729,7 +1961,7 @@ fn expand_source(idx: usize, src: &Source) -> Result<Vec<ProjCol>> {
 fn apply_wildcard_options(
     mut cols: Vec<ProjCol>,
     opts: &WildcardAdditionalOptions,
-    scope: &[Source],
+    scope: &Scope,
 ) -> Result<Vec<ProjCol>> {
     if opts.opt_ilike.is_some() {
         bail!("`* ILIKE …` is not supported: list the columns explicitly");
@@ -1782,11 +2014,12 @@ fn build_scope<'q>(
     select: &'q Select,
     cx: &Cx,
     locals: &Locals,
+    enclosing: Option<&Scope>,
     rows: &mut Vec<RowTerm<'q>>,
 ) -> Result<Vec<Source>> {
     let mut scope = Vec::new();
     for twj in &select.from {
-        add_table_with_joins(twj, cx, locals, &mut scope, rows)?;
+        add_table_with_joins(twj, cx, locals, enclosing, &mut scope, rows)?;
     }
     Ok(scope)
 }
@@ -1795,12 +2028,13 @@ fn add_table_with_joins<'q>(
     twj: &'q TableWithJoins,
     cx: &Cx,
     locals: &Locals,
+    enclosing: Option<&Scope>,
     scope: &mut Vec<Source>,
     rows: &mut Vec<RowTerm<'q>>,
 ) -> Result<()> {
-    add_table_factor(&twj.relation, cx, locals, scope, rows)?;
+    add_table_factor(&twj.relation, cx, locals, enclosing, scope, rows)?;
     for join in &twj.joins {
-        add_table_factor(&join.relation, cx, locals, scope, rows)?;
+        add_table_factor(&join.relation, cx, locals, enclosing, scope, rows)?;
         let constraint = match &join.join_operator {
             JoinOperator::Inner(c)
             | JoinOperator::LeftOuter(c)
@@ -1833,6 +2067,7 @@ fn add_table_factor<'q>(
     tf: &'q TableFactor,
     cx: &Cx,
     locals: &Locals,
+    enclosing: Option<&Scope>,
     scope: &mut Vec<Source>,
     rows: &mut Vec<RowTerm<'q>>,
 ) -> Result<()> {
@@ -1923,11 +2158,17 @@ fn add_table_factor<'q>(
             });
         }
         TableFactor::Derived {
-            subquery, alias, ..
+            lateral,
+            subquery,
+            alias,
         } => {
             // A LATERAL subquery reads earlier FROM items, which its own scope cannot
-            // resolve — so its refs come back unproven, which is the safe answer.
-            let rel = analyze_query(subquery, cx, locals)?;
+            // resolve — so its refs come back unproven, which is the safe answer. It
+            // is not given the enclosing SELECTs either: a name it takes from an
+            // earlier FROM item could be found there under the same alias, and read as
+            // that one. Any other derived table sees them, as SQL lets it.
+            let enclosing = if *lateral { None } else { enclosing };
+            let rel = analyze_query(subquery, cx, locals, enclosing)?;
             let (alias_name, rel) = match alias {
                 Some(a) => (a.name.value.clone(), rename_columns(rel, a)?),
                 None => (String::new(), rel),
@@ -1942,7 +2183,7 @@ fn add_table_factor<'q>(
             alias,
         } => {
             let start = scope.len();
-            add_table_with_joins(table_with_joins, cx, locals, scope, rows)?;
+            add_table_with_joins(table_with_joins, cx, locals, enclosing, scope, rows)?;
             // `(a JOIN b) AS t` hides a and b behind t, whose columns we do not
             // assemble: nothing through it is proven.
             if alias.is_some() {
@@ -1978,7 +2219,7 @@ fn table_factor_alias(tf: &TableFactor) -> Option<String> {
 /// A GROUP BY / ORDER BY / DISTINCT ON term: a position (`GROUP BY 1`) names an
 /// output column; anything else resolves like any expression, falling back to output
 /// aliases.
-fn resolve_grouping(expr: &Expr, scope: &[Source], proj: &[ProjCol]) -> Resolved {
+fn resolve_grouping(expr: &Expr, scope: &Scope, proj: &[ProjCol]) -> Resolved {
     if let Expr::Value(Value::Number(n, _)) = expr {
         return match n
             .parse::<usize>()
@@ -2000,17 +2241,31 @@ fn resolve_grouping(expr: &Expr, scope: &[Source], proj: &[ProjCol]) -> Resolved
 /// returns the precise set, or `None` refs if anything is uncertain. `outputs` lets
 /// an unqualified name that no source has fall back to a projected alias (clauses
 /// that may name them: GROUP BY, HAVING, QUALIFY, ORDER BY).
-fn resolve_expr(expr: &Expr, scope: &[Source], outputs: Option<&[ProjCol]>) -> Resolved {
-    resolve_collected(collect(expr), scope, outputs)
+fn resolve_expr(expr: &Expr, scope: &Scope, outputs: Option<&[ProjCol]>) -> Resolved {
+    resolve_collected(collect(expr, scope.cx.declared), scope, outputs)
 }
 
-fn resolve_collected(c: RefCollector, scope: &[Source], outputs: Option<&[ProjCol]>) -> Resolved {
+fn resolve_collected(c: RefCollector, scope: &Scope, outputs: Option<&[ProjCol]>) -> Resolved {
     if c.uncertain {
         return Resolved::uncertain();
     }
     let mut out = Resolved::certain();
+    if c.volatile {
+        out.refs = Some(BTreeSet::from([volatile_marker()]));
+    }
     for path in &c.idents {
         out.add(&resolve_path(path, scope, outputs));
+        if out.refs.is_none() {
+            return Resolved::uncertain();
+        }
+    }
+    for sub in &c.subqueries {
+        // What a subquery reads is no source of this scope's: it touches none of them,
+        // so each keeps its row set on the column.
+        out.add(&Resolved {
+            refs: subquery_refs(sub, scope),
+            touched: Touched::new(),
+        });
         if out.refs.is_none() {
             return Resolved::uncertain();
         }
@@ -2018,48 +2273,170 @@ fn resolve_collected(c: RefCollector, scope: &[Source], outputs: Option<&[ProjCo
     out
 }
 
-fn collect<V: Visit>(node: &V) -> RefCollector {
-    let mut collector = RefCollector::default();
+/// What a subquery in an expression of `scope`'s SELECT reads, analyzed in its own
+/// scope with `scope` around it. A value it yields (`(select …)`, `x in (select …)`,
+/// `x = any (select …)`) depends on every column it returns, each of which already
+/// carries its rows; `exists` depends on its rows alone. A subquery that cannot be
+/// analyzed — a `*` over a source of unknown columns, an alias list too long, a body
+/// with no columns to read (`VALUES`) — proves nothing.
+fn subquery_refs(sub: &Sub, scope: &Scope) -> Refs {
+    let (query, rows_only) = match sub {
+        Sub::Values(q) => (q, false),
+        Sub::Rows(q) => (q, true),
+    };
+    let Ok(rel) = analyze_query(query, scope.cx, scope.locals, Some(scope)) else {
+        return None;
+    };
+    // `exists` asks only whether rows come back, unless its select list calls a
+    // function: a set-returning one this analysis does not know by name makes zero
+    // or more rows from what it reads.
+    if rows_only && !select_list_calls_a_function(query) {
+        return rel.rows;
+    }
+    if rows_only {
+        let mut refs = rel.rows;
+        for c in &rel.cols {
+            merge(&mut refs, &c.refs);
+        }
+        return refs;
+    }
+    if rel.cols.is_empty() {
+        return None;
+    }
+    let mut refs = certain();
+    for c in &rel.cols {
+        merge(&mut refs, &c.refs);
+    }
+    refs
+}
+
+/// Whether a query's select list may decide how many rows it makes: it calls a
+/// function anywhere in it, or the body is not one SELECT whose list can be read.
+fn select_list_calls_a_function(query: &Query) -> bool {
+    struct Finder;
+    impl Visitor for Finder {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(_) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return true;
+    };
+    select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            expr.visit(&mut Finder).is_break()
+        }
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => false,
+    })
+}
+
+fn collect<'a, V: Visit>(node: &V, declared: &'a Declared) -> RefCollector<'a> {
+    let mut collector = RefCollector {
+        idents: Vec::new(),
+        subqueries: Vec::new(),
+        uncertain: false,
+        volatile: false,
+        declared,
+        depth: 0,
+        pending: 0,
+    };
     let _ = node.visit(&mut collector);
     collector
 }
 
 /// Resolve one identifier path (`[col]` or `[.., table, col]`) against the scope.
-fn resolve_path(path: &[String], scope: &[Source], outputs: Option<&[ProjCol]>) -> Resolved {
-    match resolve_ref(path, scope) {
+///
+/// A name this SELECT's sources do not have may be a projected alias (where
+/// `outputs` allows one) or a column of an enclosing SELECT (in a subquery). When
+/// it could be both, or the enclosing one cannot tell, nothing is proven.
+fn resolve_path(path: &[String], scope: &Scope, outputs: Option<&[ProjCol]>) -> Resolved {
+    match resolve_in(path, scope.sources) {
         Lookup::Found(r) => r,
         Lookup::Uncertain => Resolved::uncertain(),
-        Lookup::NotFound => match (outputs, path) {
-            (Some(outs), [name]) => match outs.iter().find(|p| &p.name == name) {
-                Some(p) => Resolved {
+        Lookup::NotFound => {
+            let alias = match (outputs, path) {
+                (Some(outs), [name]) => outs.iter().find(|p| &p.name == name),
+                _ => None,
+            };
+            let outer = scope.outer.map(|o| resolve_outer(path, o));
+            match (alias, outer) {
+                (Some(_), Some(Lookup::Found(_) | Lookup::Uncertain)) => Resolved::uncertain(),
+                (Some(p), _) => Resolved {
                     refs: p.value.refs.clone(),
                     touched: p.value.touched.clone(),
                 },
-                None => Resolved::uncertain(),
-            },
-            _ => Resolved::uncertain(),
+                // A source of an enclosing SELECT is none of this scope's: what it
+                // touched there is not an index here.
+                (None, Some(Lookup::Found(r))) => Resolved {
+                    refs: r.refs,
+                    touched: Touched::new(),
+                },
+                _ => Resolved::uncertain(),
+            }
+        }
+    }
+}
+
+/// Resolve a name in the enclosing SELECTs, nearest first, as SQL does for a
+/// correlated reference. Their output aliases are not visible to a subquery.
+fn resolve_outer(path: &[String], scope: &Scope) -> Lookup {
+    match resolve_in(path, scope.sources) {
+        Lookup::NotFound => match scope.outer {
+            Some(up) => resolve_outer(path, up),
+            None => Lookup::NotFound,
         },
+        found => found,
     }
 }
 
 enum Lookup {
     Found(Resolved),
-    /// No source has it — the caller may try an output alias.
+    /// No source has it — the caller may try an output alias, or an enclosing SELECT.
     NotFound,
     /// It may come from somewhere we cannot see into.
     Uncertain,
 }
 
-fn resolve_ref(path: &[String], scope: &[Source]) -> Lookup {
+/// Resolve one identifier path against one SELECT's sources.
+fn resolve_in(path: &[String], scope: &[Source]) -> Lookup {
     let Some(col) = path.last() else {
         return Lookup::Uncertain;
     };
+    // `schema.t.c` names the table `t`, which an alias hides, so it may be a source
+    // of an enclosing SELECT where a source here is called `t`; `t.c.f` reads a field.
+    // Neither is proven by matching `t` against the aliases here.
+    if path.len() > 2 {
+        return Lookup::Uncertain;
+    }
+    // A source of columns this analysis cannot list may hold any name.
+    let any_unknown = scope.iter().any(|s| {
+        matches!(
+            &s.kind,
+            SourceKind::Real { known: None, .. } | SourceKind::Opaque
+        )
+    });
     if path.len() >= 2 {
         let tbl = &path[path.len() - 2];
         let Some((i, src)) = scope.iter().enumerate().find(|(_, s)| &s.alias == tbl) else {
-            // An outer query's alias, a struct field, a schema-qualified column: not
-            // provable here.
-            return Lookup::Uncertain;
+            // No source here is `tbl`. It is an enclosing SELECT's alias, unless it
+            // is a column of this one with a field read from it (`s.field`): then
+            // nothing here proves which.
+            let a_column = scope.iter().any(|s| match &s.kind {
+                SourceKind::Real {
+                    known: Some(cols), ..
+                } => cols.contains(tbl),
+                SourceKind::Local(rel) => rel.cols.iter().any(|c| &c.name == tbl),
+                _ => false,
+            });
+            return if any_unknown || a_column {
+                Lookup::Uncertain
+            } else {
+                Lookup::NotFound
+            };
         };
         return match &src.kind {
             SourceKind::Real {
@@ -2082,12 +2459,7 @@ fn resolve_ref(path: &[String], scope: &[Source]) -> Lookup {
 
     // Unqualified: if any in-scope source's columns are unknown, we cannot be sure
     // the column doesn't come from it → conservative.
-    if scope.iter().any(|s| {
-        matches!(
-            &s.kind,
-            SourceKind::Real { known: None, .. } | SourceKind::Opaque
-        )
-    }) {
+    if any_unknown {
         return Lookup::Uncertain;
     }
     let mut found = Resolved::certain();
@@ -2129,7 +2501,8 @@ fn resolve_ref(path: &[String], scope: &[Source]) -> Lookup {
 /// input row. Names across the warehouses Freshet targets — Postgres/DuckDB/Redshift
 /// (`unnest`, `generate_series`, the JSON expanders), Databricks/Spark and Hive
 /// (`explode`, `inline`, `stack`), ClickHouse (`arrayJoin`). A user-defined table
-/// function called in a projection is not recognized; its rows go unmodelled.
+/// function called in a projection is not recognized unless the project declares it
+/// ([`Reading::set_returning_functions`]); undeclared, its rows go unmodelled.
 const SET_RETURNING: &[&str] = &[
     "unnest",
     "generate_series",
@@ -2228,26 +2601,232 @@ pub fn is_aggregate_function(name: &str) -> bool {
     AGGREGATES.contains(&name.to_ascii_lowercase().as_str())
 }
 
-/// Whether `expr` calls a set-returning function anywhere in it.
-fn generates_rows(expr: &Expr) -> bool {
-    struct Finder(bool);
-    impl Visitor for Finder {
+/// Volatile functions: called again with the same arguments, they can return another
+/// value. Randomness, generated ids and sequences differ on every call; the clock
+/// differs on every rebuild. A column that calls one changes whenever its model is
+/// rebuilt ([`Column::volatile`]). Each warehouse's spellings are listed, since a name
+/// one warehouse lacks is a name it never calls. User-defined functions are not
+/// recognized here; a project declares its own ([`Reading::volatile_functions`]).
+const VOLATILE: &[&str] = &[
+    // Randomness.
+    "random",
+    "rand",
+    "randn",
+    "random_normal",
+    "rand32",
+    "rand64",
+    "randcanonical",
+    "gen_random_bytes",
+    "crypt_gen_random",
+    "array_sample",
+    "array_shuffle",
+    "shuffle",
+    // Generated ids and sequences.
+    "gen_random_uuid",
+    "uuid",
+    "uuidv4",
+    "uuidv7",
+    "uuid_generate_v1",
+    "uuid_generate_v1mc",
+    "uuid_generate_v4",
+    "generate_uuid",
+    "generateuuidv4",
+    "generateuuidv7",
+    "newid",
+    "newsequentialid",
+    "sys_guid",
+    "uuid_short",
+    "nextval",
+    "currval",
+    "lastval",
+    "setval",
+    "monotonically_increasing_id",
+    "seq1",
+    "seq2",
+    "seq4",
+    "seq8",
+    // The clock.
+    "now",
+    "now64",
+    "current_timestamp",
+    "current_date",
+    "current_time",
+    "current_datetime",
+    "localtime",
+    "localtimestamp",
+    "clock_timestamp",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "timeofday",
+    "get_current_timestamp",
+    "sysdate",
+    "systimestamp",
+    "sysdatetime",
+    "sysdatetimeoffset",
+    "sysutcdatetime",
+    "getdate",
+    "getutcdate",
+    "utc_timestamp",
+    "utc_date",
+    "utc_time",
+    "curdate",
+    "curtime",
+    "today",
+    "yesterday",
+];
+
+/// Volatile only when called with so many arguments: `unix_timestamp()` reads the
+/// clock, `unix_timestamp(ts)` converts its argument; `uuid_string()` is random, while
+/// `uuid_string(namespace, name)` is a name-based UUID; `age(ts)` is the time since
+/// `ts` today, while `age(end, start)` is the time between them.
+const VOLATILE_WITH_ARGUMENTS: &[(&str, usize)] =
+    &[("unix_timestamp", 0), ("uuid_string", 0), ("age", 1)];
+
+/// Volatile words a warehouse takes without parentheses that the parser reads as a
+/// name: Oracle's `SYSDATE` and `SYSTIMESTAMP`. (`CURRENT_TIMESTAMP` and its kind parse
+/// as calls.)
+const VOLATILE_WORDS: &[&str] = &["sysdate", "systimestamp"];
+
+/// Whether `name` (a function's last identifier, any case) is a volatile function:
+/// called again with the same arguments, it can return another value. With no
+/// arguments, `unix_timestamp` and `uuid_string` are too.
+pub fn is_volatile_function(name: &str) -> bool {
+    VOLATILE.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// Whether `f` is a call to a volatile function: [`is_volatile_function`], one the
+/// project declared, one of [`VOLATILE_WITH_ARGUMENTS`] with its count, or anything in
+/// Oracle's `DBMS_RANDOM`.
+fn is_volatile_call(f: &Function, declared: &Declared) -> bool {
+    let arguments = match &f.args {
+        FunctionArguments::None => Some(0),
+        FunctionArguments::List(list) => Some(list.args.len()),
+        FunctionArguments::Subquery(_) => None,
+    };
+    is_volatile_named(&f.name, arguments, declared)
+}
+
+/// Whether a call to `name` with `arguments` arguments (`None`: a subquery) is volatile,
+/// wherever it is called: in an expression or read as a table.
+fn is_volatile_named(name: &ObjectName, arguments: Option<usize>, declared: &Declared) -> bool {
+    let Some(last) = name.0.last() else {
+        return false;
+    };
+    is_volatile_function(&last.value)
+        || declared.volatile(&last.value)
+        || VOLATILE_WITH_ARGUMENTS
+            .iter()
+            .any(|(n, count)| arguments == Some(*count) && last.value.eq_ignore_ascii_case(n))
+        || name
+            .0
+            .iter()
+            .any(|part| part.value.eq_ignore_ascii_case("dbms_random"))
+}
+
+/// Whether `expr` itself (not what it holds) calls a volatile function. A bare
+/// [`VOLATILE_WORDS`] name counts even when a source has a column of that name: it is
+/// still read as one, so its refs are kept, and calling it volatile only rebuilds more.
+/// So does a string that reads the clock ([`reads_the_clock`]).
+fn is_volatile_expr(expr: &Expr, declared: &Declared) -> bool {
+    match expr {
+        Expr::Function(f) => is_volatile_call(f, declared),
+        Expr::Identifier(id) => {
+            id.quote_style.is_none()
+                && VOLATILE_WORDS
+                    .iter()
+                    .any(|w| id.value.eq_ignore_ascii_case(w))
+        }
+        Expr::Value(value) => string_value(value).is_some_and(reads_the_clock),
+        Expr::TypedString { value, .. } => reads_the_clock(value),
+        _ => false,
+    }
+}
+
+/// Words PostgreSQL reads the clock for when it reads a string as a date or time:
+/// `'today'::date`, `timestamp 'now'`, `ts >= 'yesterday'`, `'tomorrow 10:00'`. Its
+/// other special inputs (`epoch`, `infinity`, `allballs`) are constants.
+const CLOCK_WORDS: &[&str] = &["now", "today", "tomorrow", "yesterday"];
+
+/// Whether a string literal holds a [`CLOCK_WORDS`] word, in any case, among other
+/// words or alone. SQL alone cannot tell which string a warehouse reads as a date — a
+/// comparison with a date column does so silently — so every such string counts, a
+/// label `'today'` with the rest: a rebuild too many, never one too few.
+fn reads_the_clock(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| CLOCK_WORDS.iter().any(|w| word.eq_ignore_ascii_case(w)))
+}
+
+/// The text of a string literal: quoted any way, but not as bytes.
+fn string_value(value: &Value) -> Option<&str> {
+    match value {
+        Value::SingleQuotedString(s)
+        | Value::TripleSingleQuotedString(s)
+        | Value::TripleDoubleQuotedString(s)
+        | Value::EscapedStringLiteral(s)
+        | Value::UnicodeStringLiteral(s)
+        | Value::NationalStringLiteral(s)
+        | Value::DoubleQuotedString(s)
+        | Value::SingleQuotedRawStringLiteral(s)
+        | Value::DoubleQuotedRawStringLiteral(s)
+        | Value::TripleSingleQuotedRawStringLiteral(s)
+        | Value::TripleDoubleQuotedRawStringLiteral(s) => Some(s),
+        Value::DollarQuotedString(s) => Some(&s.value),
+        _ => None,
+    }
+}
+
+/// Whether anything in `node` — a subquery, a CTE, a table function or its
+/// arguments — calls a volatile function.
+fn calls_volatile<V: Visit>(node: &V, declared: &Declared) -> bool {
+    struct Finder<'a>(&'a Declared);
+    impl Visitor for Finder<'_> {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            if let Expr::Function(f) = expr {
-                if let Some(name) = f.name.0.last() {
-                    if is_set_returning_function(&name.value) {
-                        self.0 = true;
-                        return ControlFlow::Break(());
-                    }
-                }
+            if is_volatile_expr(expr, self.0) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-            ControlFlow::Continue(())
+        }
+
+        // A function read as a table (`from draw_sample(3)`): its rows are what it
+        // returns, so a volatile one returns other rows on every rebuild.
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            let (name, arguments) = match factor {
+                TableFactor::Table {
+                    name,
+                    args: Some(args),
+                    ..
+                } => (name, args.args.len()),
+                TableFactor::Function { name, args, .. } => (name, args.len()),
+                _ => return ControlFlow::Continue(()),
+            };
+            if is_volatile_named(name, Some(arguments), self.0) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         }
     }
-    let mut finder = Finder(false);
-    let _ = expr.visit(&mut finder);
-    finder.0
+    node.visit(&mut Finder(declared)).is_break()
+}
+
+/// Whether `expr` calls a set-returning function anywhere in it, built in or
+/// declared.
+fn generates_rows(expr: &Expr, declared: &Declared) -> bool {
+    struct Finder<'a>(&'a SetReturning);
+    impl Visitor for Finder<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(f) if f.name.0.last().is_some_and(|n| self.0.contains(&n.value)) => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    expr.visit(&mut Finder(&declared.rows)).is_break()
 }
 
 /// Output name for an unaliased projection item, when it's a plain column ref.
@@ -2263,24 +2842,52 @@ fn last_ident(name: &ObjectName) -> String {
     name.0.last().map(|i| i.value.clone()).unwrap_or_default()
 }
 
-/// Visitor collecting identifier paths in an expression and flagging any subquery
-/// (which would reference a different scope → forces the conservative fallback).
-#[derive(Default)]
-struct RefCollector {
-    idents: Vec<Vec<String>>,
-    uncertain: bool,
+/// A subquery an expression holds, analyzed in its own scope ([`subquery_refs`]).
+enum Sub {
+    /// `(select …)`, `x in (select …)`, `x = any (select …)`: the values it returns.
+    Values(Query),
+    /// `exists (select …)`: whether it returns rows.
+    Rows(Query),
 }
 
-impl Visitor for RefCollector {
+/// Visitor collecting identifier paths in an expression, and the subqueries in it,
+/// which have scopes of their own. Names inside a subquery are its own to resolve,
+/// so they are not collected here. A query anywhere else in an expression (a
+/// function's subquery argument) is not analyzed, and forces the conservative
+/// fallback.
+struct RefCollector<'a> {
+    idents: Vec<Vec<String>>,
+    subqueries: Vec<Sub>,
+    uncertain: bool,
+    /// The expression calls a volatile function ([`is_volatile_function`], or one the
+    /// project declared) outside its subqueries, which analysis reads in their own scope.
+    volatile: bool,
+    declared: &'a Declared,
+    /// How many queries the visit is inside: names at depth 0 are this expression's.
+    depth: usize,
+    /// Subqueries recorded whose query the visit has not entered yet.
+    pending: usize,
+}
+
+impl Visitor for RefCollector<'_> {
     type Break = ();
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.depth > 0 {
+            return ControlFlow::Continue(());
+        }
+        self.volatile |= is_volatile_expr(expr, self.declared);
         match expr {
             Expr::Identifier(id) => self.idents.push(vec![id.value.clone()]),
             Expr::CompoundIdentifier(ids) => self
                 .idents
                 .push(ids.iter().map(|i| i.value.clone()).collect()),
-            Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
-                self.uncertain = true
+            Expr::Subquery(q) | Expr::InSubquery { subquery: q, .. } => {
+                self.subqueries.push(Sub::Values((**q).clone()));
+                self.pending += 1;
+            }
+            Expr::Exists { subquery, .. } => {
+                self.subqueries.push(Sub::Rows((**subquery).clone()));
+                self.pending += 1;
             }
             // A whole row read as one value (`row_to_json(t.*)`, `hash(*)`) holds every
             // column of its relation, and names none of them. A bare relation name
@@ -2292,10 +2899,23 @@ impl Visitor for RefCollector {
         ControlFlow::Continue(())
     }
 
-    // A subquery anywhere — including in a FROM or a function argument — is another
-    // scope. Its relations still reach `depends_on`; its columns prove nothing here.
+    // Every query the visit enters at depth 0 is one just recorded, in order; any
+    // other (a function's subquery argument) is a scope this does not analyze. Its
+    // relations still reach `depends_on`; its columns prove nothing here.
     fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.uncertain = true;
+        if self.depth == 0 {
+            if self.pending > 0 {
+                self.pending -= 1;
+            } else {
+                self.uncertain = true;
+            }
+        }
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.depth -= 1;
         ControlFlow::Continue(())
     }
 }

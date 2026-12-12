@@ -508,12 +508,12 @@ fn collect_branch_selects<'a>(body: &'a SetExpr, out: &mut Vec<&'a Select>) {
 // --------------------------------------------------------------------- shape --
 
 /// Whether `expr` calls, outside any window (`OVER`), a function `is` accepts by name.
-fn calls(expr: &Expr, is: fn(&str) -> bool) -> bool {
-    struct Finder {
-        is: fn(&str) -> bool,
+fn calls(expr: &Expr, is: impl Fn(&str) -> bool) -> bool {
+    struct Finder<F> {
+        is: F,
         hit: bool,
     }
-    impl Visitor for Finder {
+    impl<F: Fn(&str) -> bool> Visitor for Finder<F> {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             if let Expr::Function(f) = expr {
@@ -582,6 +582,14 @@ pub struct Shape {
     /// How many value-producing SELECTs the query has: one when it has no CTE and no
     /// derived table, so that its items are its output.
     pub selects: usize,
+    /// Every name an item that makes rows reads (`explode(tags)` reads `tags`),
+    /// [`WHOLE_ROW`] for a whole row. A change to one changes how many rows every
+    /// column has, though the item's own text is as it was.
+    pub makes_rows_from: BTreeSet<String>,
+    /// The query body's SELECT keeps an item in the skeleton beside one it compares.
+    /// Moving the compared one past it moves where the output columns sit, which
+    /// neither the skeleton nor the items show.
+    pub kept_beside: bool,
 }
 
 /// Lay out `query`'s projection, or `None` for a query the column diff does not reason
@@ -594,7 +602,10 @@ pub struct Shape {
 /// deduplicate or group by position, the item does not make or collapse rows, and its
 /// name is not used by that SELECT's own filters or groupings. Every other item stays
 /// in the skeleton, so an edit to it, or moving it, reads as a structural change.
-pub fn shape(query: &Query) -> Option<Shape> {
+///
+/// `rows` says which functions make rows: [`freshet_sql::is_set_returning_function`]'s
+/// and the ones the project declares.
+pub fn shape(query: &Query, rows: &freshet_sql::SetReturning) -> Option<Shape> {
     let relations = relation_names(query);
     let mut reads =
         Reads { relations: &relations, depth: 0, exists: Vec::new(), whole_rows: 0, mentions: BTreeMap::new() };
@@ -602,18 +613,24 @@ pub fn shape(query: &Query) -> Option<Shape> {
     let mut masked = query.clone();
     let mut masker = Masker {
         relations: &relations,
+        rows,
         depth: 0,
         selects: 0,
         items: Vec::new(),
         flows: Vec::new(),
         star: false,
         whole_rows: 0,
+        makes_rows_from: BTreeSet::new(),
         unsupported: false,
     };
     let _ = VisitMut::visit(&mut masked, &mut masker);
     if masker.unsupported {
         return None;
     }
+    let kept_beside = match (body_select(query), body_select(&masked)) {
+        (Some(all), Some(kept)) => !kept.projection.is_empty() && kept.projection.len() < all.projection.len(),
+        _ => false,
+    };
     Some(Shape {
         skeleton: masked.to_string(),
         items: masker.items,
@@ -622,7 +639,18 @@ pub fn shape(query: &Query) -> Option<Shape> {
         mentions: reads.mentions,
         whole_rows_elsewhere: reads.whole_rows > masker.whole_rows,
         selects: masker.selects,
+        makes_rows_from: masker.makes_rows_from,
+        kept_beside,
     })
+}
+
+/// The SELECT whose items are `query`'s output columns, through any parentheses.
+fn body_select(query: &Query) -> Option<&Select> {
+    match query.body.as_ref() {
+        SetExpr::Select(select) => Some(select),
+        SetExpr::Query(inner) => body_select(inner),
+        _ => None,
+    }
 }
 
 /// Every name a relation goes by in `query`: CTEs, tables (by their last identifier),
@@ -740,6 +768,8 @@ fn reads_of(expr: &Expr, relations: &BTreeSet<String>) -> (usize, Vec<String>) {
 
 struct Masker<'a> {
     relations: &'a BTreeSet<String>,
+    /// The functions that make rows, built in or declared.
+    rows: &'a freshet_sql::SetReturning,
     /// How many expressions enclose the current node: a query at depth 0 produces
     /// values (body, CTE, derived table); any deeper one sits inside an expression.
     depth: usize,
@@ -750,6 +780,7 @@ struct Masker<'a> {
     star: bool,
     /// Whole rows read by value-producing items.
     whole_rows: usize,
+    makes_rows_from: BTreeSet<String>,
     unsupported: bool,
 }
 
@@ -836,12 +867,16 @@ impl Masker<'_> {
             if whole_rows > 0 {
                 names.insert(WHOLE_ROW.to_string());
             }
-            self.flows.push((name.clone(), names));
             // An item that makes rows (`explode(tags)`), or an aggregate in a SELECT with
             // no GROUP BY (it collapses the query to one row), stays in the skeleton:
-            // gaining or losing one changes the rows, which no column diff may hide.
-            let decides_rows = calls(expr, freshet_sql::is_set_returning_function)
-                || (!grouped && calls(expr, freshet_sql::is_aggregate_function));
+            // gaining or losing one changes the rows, which no column diff may hide. What
+            // one that makes rows reads decides the rows too.
+            let makes_rows = calls(expr, |name| self.rows.contains(name));
+            if makes_rows {
+                self.makes_rows_from.extend(names.iter().cloned());
+            }
+            self.flows.push((name.clone(), names));
+            let decides_rows = makes_rows || (!grouped && calls(expr, freshet_sql::is_aggregate_function));
             if frozen || decides_rows || row_names.contains(&name) {
                 continue;
             }
@@ -958,7 +993,7 @@ mod tests {
     }
 
     fn shaped(sql: &str) -> Shape {
-        shape(&parse_query(sql).expect("parses")).expect("a shape")
+        shape(&parse_query(sql).expect("parses"), &freshet_sql::SetReturning::default()).expect("a shape")
     }
 
     #[test]
@@ -1029,6 +1064,7 @@ mod tests {
 
     #[test]
     fn set_operations_are_outside_what_the_shape_reasons_about() {
-        assert!(shape(&parse_query("select a from t union all select b from u").unwrap()).is_none());
+        let union = parse_query("select a from t union all select b from u").unwrap();
+        assert!(shape(&union, &freshet_sql::SetReturning::default()).is_none());
     }
 }

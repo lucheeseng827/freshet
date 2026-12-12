@@ -26,11 +26,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use freshet_core::{Column, ColumnRef, Materialization, Model, Project};
-use freshet_sql::{Catalog, Folding};
+use freshet_sql::{Catalog, Folding, Reading};
 use serde::Serialize;
 
 use crate::artifacts::{ColumnInfo, Manifest, Node};
 use crate::jinja::{self, Call};
+use crate::Declarations;
 use freshet_fingerprint::sqlscan;
 
 /// The one column given to a model whose columns cannot be listed. Never zero columns:
@@ -75,8 +76,9 @@ pub struct DbtModel {
     pub upstream_models: usize,
     /// alias / configured schema / configured database: where dbt builds it.
     pub(crate) relation: String,
-    /// The model's source file (`raw_code`), whitespace-normalized — to tell a change
-    /// someone made from compiled SQL that merely rendered differently.
+    /// The model's source file (`raw_code`), with the whitespace between its tokens
+    /// collapsed — to tell a change someone made from compiled SQL that merely rendered
+    /// differently.
     pub(crate) source: String,
     pub(crate) macros: BTreeSet<String>,
     /// Every non-model node it reads (source, seed, snapshot, function) and a digest of
@@ -97,22 +99,30 @@ pub struct DbtProject {
     pub project: Project,
     pub models: BTreeMap<String, DbtModel>,
     by_uid: BTreeMap<String, String>,
-    /// How names were read when the models were: what a fingerprint or a column
+    /// How the models were read: their names as the warehouse folds them, and the
+    /// functions declared volatile or set-returning. What a fingerprint or a column
     /// proof of them must read them as too.
-    pub(crate) folding: Folding,
+    pub(crate) reading: Reading,
 }
 
 impl DbtProject {
     /// Read every model from its compiled SQL when the manifest has it, else its raw SQL,
     /// with names as the manifest's adapter reads them.
     pub fn build(manifest: &Manifest) -> Self {
-        Self::build_with(manifest, &default_basis, manifest.folding())
+        Self::build_declaring(manifest, &Declarations::default())
     }
 
-    /// Build with the basis decided per model and names read as `folding` reads them —
-    /// the diff reads both manifests the same way.
-    pub(crate) fn build_with(manifest: &Manifest, basis: &dyn Fn(&Node) -> SqlBasis, folding: Folding) -> Self {
-        Builder::new(manifest, folding).build(basis)
+    /// [`DbtProject::build`], with the functions `declared` names declared too, beside
+    /// the manifest's own.
+    pub fn build_declaring(manifest: &Manifest, declared: &Declarations) -> Self {
+        Self::build_with(manifest, &default_basis, &declared.reading(manifest.folding()))
+    }
+
+    /// Build with the basis decided per model and as `reading` reads it, the
+    /// manifest's own functions declared besides — the diff reads both manifests'
+    /// names the same way.
+    pub(crate) fn build_with(manifest: &Manifest, basis: &dyn Fn(&Node) -> SqlBasis, reading: &Reading) -> Self {
+        Builder::new(manifest, reading).build(basis)
     }
 
     /// The planner name of the model with this `unique_id`.
@@ -378,6 +388,10 @@ struct Builder<'m> {
     /// planner name → its final column names (what a downstream can reference).
     columns_of: BTreeMap<String, Vec<String>>,
     folding: Folding,
+    /// `folding`, with the functions a `freshet.json` declares and the manifest's own
+    /// ([`Manifest::volatile_functions`], [`Manifest::set_returning_functions`]): how
+    /// each model's SQL is analyzed.
+    reading: Reading,
 }
 
 /// What reading one model's SQL produced.
@@ -400,7 +414,8 @@ impl Read {
 }
 
 impl<'m> Builder<'m> {
-    fn new(manifest: &'m Manifest, folding: Folding) -> Self {
+    fn new(manifest: &'m Manifest, reading: &Reading) -> Self {
+        let folding = reading.folding;
         let names = planner_names(manifest);
         let registry = Registry::new(manifest, &names);
         let known_keys = names.keys().filter_map(|uid| registry.key_of.get(uid).cloned()).collect();
@@ -428,7 +443,21 @@ impl<'m> Builder<'m> {
         folding.fold_catalog(&mut catalog);
         let ephemeral =
             names.iter().filter(|(uid, _)| is_ephemeral_node(&manifest.nodes[*uid])).map(|(_, n)| n.clone()).collect();
-        Builder { manifest, names, ephemeral, registry, known_keys, catalog, columns_of: BTreeMap::new(), folding }
+        let reading = reading
+            .clone()
+            .with_volatile_functions(manifest.volatile_functions())
+            .with_set_returning_functions(manifest.set_returning_functions());
+        Builder {
+            manifest,
+            names,
+            ephemeral,
+            registry,
+            known_keys,
+            catalog,
+            columns_of: BTreeMap::new(),
+            folding,
+            reading,
+        }
     }
 
     fn build(mut self, basis_for: &dyn Fn(&Node) -> SqlBasis) -> DbtProject {
@@ -499,14 +528,14 @@ impl<'m> Builder<'m> {
                     has_compiled_sql: has_compiled_sql(node),
                     upstream_models: deps.len(),
                     relation,
-                    source: freshet_fingerprint::normalize_sql_fallback(node.raw_code.as_deref().unwrap_or_default()),
+                    source: freshet_fingerprint::normalize_sql(node.raw_code.as_deref().unwrap_or_default()),
                     macros: node.depends_on.macros.iter().cloned().collect(),
                     inputs,
                 },
             );
         }
         let by_uid = self.names.iter().map(|(uid, name)| (uid.clone(), name.clone())).collect();
-        DbtProject { project: Project::from_models(planner_models), models, by_uid, folding: self.folding }
+        DbtProject { project: Project::from_models(planner_models), models, by_uid, reading: self.reading }
     }
 
     /// The SQL fingerprints are taken over: environment-independent, and the same
@@ -561,7 +590,7 @@ impl<'m> Builder<'m> {
             Ok(sql) => sql,
             Err(reason) => return fallback(reason),
         };
-        let lineage = match freshet_sql::analyze_with(&sql, &self.known_keys, &self.catalog, self.folding) {
+        let lineage = match freshet_sql::analyze_with(&sql, &self.known_keys, &self.catalog, &self.reading) {
             Ok(l) => l,
             Err(e) => {
                 let msg = e.to_string();
@@ -573,14 +602,27 @@ impl<'m> Builder<'m> {
             return fallback("its SQL has no output columns Freshet can name".to_string());
         }
         let names: Vec<String> = lineage.columns.iter().map(|c| c.name.clone()).collect();
-        let dropped = |reason: String| Read::model_level(names.clone(), reason, Some(names.clone()));
+        // Which columns a rebuild redraws is read off the SQL, so it holds when lineage
+        // drops to the model level.
+        let volatile: BTreeSet<&str> =
+            lineage.columns.iter().filter(|c| c.volatile).map(|c| c.name.as_str()).collect();
+        let dropped = |reason: String| {
+            let mut read = Read::model_level(names.clone(), reason, Some(names.clone()));
+            for c in &mut read.columns {
+                c.volatile = volatile.contains(c.name.as_str());
+            }
+            read
+        };
 
         // A model that reads no other model has nothing lineage could prune.
         if model_deps.is_empty() {
             let columns = lineage
                 .columns
-                .into_iter()
-                .map(|c| Column::new(c.name, c.upstream.iter().filter_map(|r| self.map_ref(r)).collect()))
+                .iter()
+                .map(|c| {
+                    let upstream = c.upstream.iter().filter_map(|r| self.map_ref(r)).collect();
+                    Column::new(c.name.clone(), upstream).with_volatile(c.volatile)
+                })
                 .collect();
             return Read { columns, lineage: Lineage::Columns, catalog_names: Some(names) };
         }
@@ -605,12 +647,12 @@ impl<'m> Builder<'m> {
 
         let mut columns: Vec<Column> = lineage
             .columns
-            .into_iter()
+            .iter()
             .map(|c| {
                 // A reference that does not map to exactly one relation is uncertain,
                 // which makes the whole column's lineage unknown.
                 let mapped: Option<Vec<ColumnRef>> = c.upstream.iter().map(|r| self.map_ref(r)).collect();
-                Column::new(c.name, mapped.unwrap_or_default())
+                Column::new(c.name.clone(), mapped.unwrap_or_default()).with_volatile(c.volatile)
             })
             .collect();
 

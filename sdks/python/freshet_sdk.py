@@ -46,7 +46,7 @@ import urllib.parse
 import urllib.request
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 __all__ = [
     "Client",
@@ -64,10 +64,12 @@ __all__ = [
     "load_project",
     "load_costs",
     "load_warehouse",
+    "load_volatile_functions",
+    "load_set_returning_functions",
     "MILLICU_PER_CU",
     "__version__",
 ]
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 #: The planner stores cost as an integer in thousandths of a compute unit, so that
 #: sums and comparisons stay exact and a `view` (50 mCU) is not rounded to zero.
@@ -440,6 +442,8 @@ class Client:
         strict_refs: bool = False,
         costs: Optional[Mapping[str, Any]] = None,
         warehouse: Optional[str] = None,
+        volatile_functions: Optional[Sequence[str]] = None,
+        set_returning_functions: Optional[Sequence[str]] = None,
     ) -> int:
         """Replace the daemon's project. Returns the new revision.
 
@@ -484,6 +488,21 @@ class Client:
         ``stg`` on Snowflake), so its answer is checked: one that does not name the
         warehouse back raises :class:`PlannerError`. That daemon has replaced its
         project all the same, reading names as written.
+
+        ``volatile_functions`` names the project's own functions that can return another
+        value when called again, as ``project.json`` declares them
+        (:func:`load_volatile_functions` reads it): a column that calls one is redrawn
+        whenever its model rebuilds, so what reads it rebuilds too. A name matches a call
+        by its last part, in any case. Every reload replaces them, and an empty name is
+        refused with a :class:`PlannerError`. Sent only when there is one. A daemon older
+        than the field would ignore them and leave such readers stale, so its answer is
+        checked: one that does not name them back raises :class:`PlannerError`.
+
+        ``set_returning_functions`` names the project's own functions that return rows,
+        as ``project.json`` declares them (:func:`load_set_returning_functions` reads
+        it): called in a select list, one decides how many rows its model has, so the
+        columns beside it read what it reads. Matched, replaced, refused, sent and
+        checked as ``volatile_functions`` are.
         """
         payload: Dict[str, Any] = {
             "op": "reload",
@@ -499,6 +518,12 @@ class Client:
             payload["costs"] = dict(costs)
         if warehouse is not None:
             payload["warehouse"] = warehouse
+        declared = _function_names(volatile_functions, "volatile_functions")
+        if declared:
+            payload["volatile_functions"] = declared
+        returning_rows = _function_names(set_returning_functions, "set_returning_functions")
+        if returning_rows:
+            payload["set_returning_functions"] = returning_rows
         body = self._rpc(payload)
         if strict_refs and body.get("strict_refs") is not True:
             # Fail closed: a daemon that ignored the field reloaded leniently, and a
@@ -513,6 +538,20 @@ class Client:
             raise PlannerError(
                 f"the daemon did not confirm warehouse {warehouse!r}, so it reads names as "
                 "written: upgrade freshet-serve"
+            )
+        if declared and body.get("volatile_functions") != declared:
+            # Fail closed: a column calling one would read as deterministic, and what
+            # reads it would keep the old draws.
+            raise PlannerError(
+                f"the daemon did not confirm volatile_functions {declared!r}, so it reads "
+                "every column calling them as deterministic: upgrade freshet-serve"
+            )
+        if returning_rows and body.get("set_returning_functions") != returning_rows:
+            # Fail closed: the columns beside a call would not read what it reads, and
+            # an edit to that would leave them stale.
+            raise PlannerError(
+                f"the daemon did not confirm set_returning_functions {returning_rows!r}, so "
+                "it reads a call to them as one value: upgrade freshet-serve"
             )
         for warning in body.get("warnings") or []:
             warnings.warn(str(warning), UndeclaredTableWarning, stacklevel=2)
@@ -631,6 +670,25 @@ class Client:
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 
+def _function_names(names: Optional[Sequence[str]], field: str) -> List[str]:
+    """Normalise a list of declared functions (``field``) to names, refusing a bare
+    string.
+
+    ``list("draw")`` is ``["d", "r", "a", "w"]``: the daemon would name that list back,
+    the check would pass, and ``draw`` would stay undeclared, leaving what reads it
+    stale. So a string is refused, as :func:`_source_columns` refuses one.
+    """
+    if names is None:
+        return []
+    if isinstance(names, str) or not isinstance(names, collections.abc.Sequence):
+        raise ValueError(f"{field} must be a list of function names, not {type(names).__name__}")
+    out = list(names)
+    for name in out:
+        if not isinstance(name, str):
+            raise ValueError(f"{field} must hold function-name strings, found {type(name).__name__}")
+    return out
+
+
 def _source_columns(sources: Optional[Mapping[str, Sequence[str]]]) -> Dict[str, List[str]]:
     """Normalise ``sources`` to ``{table: [column, ...]}``, refusing a bare string.
 
@@ -669,6 +727,26 @@ def load_costs(directory: str) -> Optional[Dict[str, Any]]:
         return json.load(fh)
 
 
+#: The fields ``project.json`` has; the CLI and the daemon refuse any other.
+_PROJECT_FIELDS = ("warehouse", "volatile_functions", "set_returning_functions")
+
+
+def _load_project_settings(directory: str) -> Tuple[str, Dict[str, Any]]:
+    """``project.json`` in ``directory`` and its path, ``{}`` when there is no file."""
+    path = os.path.join(directory, "project.json")
+    if not os.path.isfile(path):
+        return path, {}
+    with open(path, "r", encoding="utf-8") as fh:
+        settings = json.load(fh)
+    if not isinstance(settings, dict):
+        raise ValueError(f"{path} must hold an object, not {type(settings).__name__}")
+    unknown = sorted(set(settings) - set(_PROJECT_FIELDS))
+    if unknown:
+        expected = ", ".join(repr(f) for f in _PROJECT_FIELDS)
+        raise ValueError(f"{path}: unknown field {unknown[0]!r}, expected one of {expected}")
+    return path, settings
+
+
 def load_warehouse(directory: str) -> Optional[str]:
     """Read the warehouse ``project.json`` in ``directory`` names, for
     :meth:`Client.reload`, or ``None`` when it names none or there is no file.
@@ -676,20 +754,39 @@ def load_warehouse(directory: str) -> Optional[str]:
     A field the file should not have is refused, as the CLI and the daemon refuse it:
     a misspelled ``warehouse`` would otherwise compare names as written, unnoticed.
     """
-    path = os.path.join(directory, "project.json")
-    if not os.path.isfile(path):
-        return None
-    with open(path, "r", encoding="utf-8") as fh:
-        settings = json.load(fh)
-    if not isinstance(settings, dict):
-        raise ValueError(f"{path} must hold an object, not {type(settings).__name__}")
-    unknown = sorted(set(settings) - {"warehouse"})
-    if unknown:
-        raise ValueError(f"{path}: unknown field {unknown[0]!r}, expected 'warehouse'")
+    path, settings = _load_project_settings(directory)
     warehouse = settings.get("warehouse")
     if warehouse is not None and not isinstance(warehouse, str):
         raise ValueError(f"{path}: warehouse must be a string, not {type(warehouse).__name__}")
     return warehouse
+
+
+def _load_function_names(directory: str, field: str) -> List[str]:
+    """The functions ``project.json`` in ``directory`` lists under ``field``."""
+    path, settings = _load_project_settings(directory)
+    declared = settings.get(field, [])
+    if not isinstance(declared, list) or not all(isinstance(f, str) for f in declared):
+        raise ValueError(f"{path}: {field} must be a list of function names")
+    if any(not f.strip() for f in declared):
+        raise ValueError(f"{path}: an empty name in {field}")
+    return list(declared)
+
+
+def load_volatile_functions(directory: str) -> List[str]:
+    """Read the functions ``project.json`` in ``directory`` declares volatile, for
+    :meth:`Client.reload`: ``[]`` when it declares none or there is no file.
+
+    Refused as :func:`load_warehouse` refuses: a field the file should not have, a list
+    that is not of strings, or an empty name.
+    """
+    return _load_function_names(directory, "volatile_functions")
+
+
+def load_set_returning_functions(directory: str) -> List[str]:
+    """Read the functions ``project.json`` in ``directory`` declares set-returning, for
+    :meth:`Client.reload`: ``[]`` when it declares none or there is no file. Refused as
+    :func:`load_volatile_functions` refuses."""
+    return _load_function_names(directory, "set_returning_functions")
 
 
 def load_project(directory: str) -> Dict[str, str]:

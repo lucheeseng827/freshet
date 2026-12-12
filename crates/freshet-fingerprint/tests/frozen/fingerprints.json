@@ -1,0 +1,365 @@
+{
+  "about": "Frozen: each value is what Freshet wrote before the fingerprint formats were frozen, and a committed state.json may hold it. A value never changes; a new scheme adds values of its own, as text_v2 did, and may add vectors. See tests/frozen.rs.",
+  "vectors": [
+    {
+      "name": "plain",
+      "sql": "select id, amount from raw_orders",
+      "columns": [
+        "id",
+        "amount"
+      ],
+      "depends_on": [],
+      "fingerprints": {
+        "ast_v1": 2479839710128237764,
+        "ast_v2": 4154801633178912565,
+        "ast_v2_lower": 4154801633178912565,
+        "ast_v2_upper": 9148474231969620513,
+        "core": 9069664278112353321,
+        "text": 2407549428212676656,
+        "text_v2": 9145475256288889840
+      },
+      "shapes": {
+        "as_written": "9fed629fc9b57ac50000000000000000d018b4fae5a461cd5fbb623dbb0d1dfa8cf721af4c3b21dca456dbc6cc8cc8cb",
+        "lower": "9fed629fc9b57ac50000000000000000d018b4fae5a461cd5fbb623dbb0d1dfa8cf721af4c3b21dca456dbc6cc8cc8cb"
+      }
+    },
+    {
+      "name": "layout_and_comments",
+      "sql": "SELECT  id ,\n    amount -- the total, in cents\nFROM raw_orders;\n",
+      "columns": [
+        "id",
+        "amount"
+      ],
+      "depends_on": [],
+      "fingerprints": {
+        "ast_v1": 2479839710128237764,
+        "ast_v2": 4154801633178912565,
+        "ast_v2_lower": 4154801633178912565,
+        "ast_v2_upper": 9148474231969620513,
+        "core": 9177335642481767593,
+        "text": 2042174723350826315,
+        "text_v2": 13020590675858645787
+      },
+      "shapes": {
+        "as_written": "9fed629fc9b57ac50000000000000000d018b4fae5a461cd5fbb623dbb0d1dfa8cf721af4c3b21dca456dbc6cc8cc8cb",
+        "lower": "9fed629fc9b57ac50000000000000000d018b4fae5a461cd5fbb623dbb0d1dfa8cf721af4c3b21dca456dbc6cc8cc8cb"
+      }
+    },
+    {
+      "name": "redundant_parentheses",
+      "sql": "select ((a)) + (b * c) as x, (a + b) * c as y from t",
+      "columns": [
+        "x",
+        "y"
+      ],
+      "depends_on": [
+        "t"
+      ],
+      "fingerprints": {
+        "ast_v1": 11190610177998847653,
+        "ast_v2": 8144635307534699373,
+        "ast_v2_lower": 8144635307534699373,
+        "ast_v2_upper": 1260332760609873014,
+        "core": 11339037196234473740,
+        "text": 1625279835138510064,
+        "text_v2": 16369524478647061259
+      },
+      "shapes": {
+        "as_written": "982c4ae24b3cb822000000000000000018d45924811337b97d4623f9928fac92981b96aa7ea4aba3130aa3149914c630",
+        "lower": "982c4ae24b3cb822000000000000000018d45924811337b97d4623f9928fac92981b96aa7ea4aba3130aa3149914c630"
+      }
+    },
+    {
+      "name": "join_cte_window",
+      "sql": "with recent as (\n  select customer_id, amount, ordered_at\n  from stg_orders\n  where ordered_at >= date '2026-01-01'\n)\nselect c.customer_id, c.name, sum(r.amount) as total,\n       row_number() over (partition by c.region order by sum(r.amount) desc) as rank_in_region,\n       case when count(*) > 10 then 'loyal' else 'new' end as segment\nfrom stg_customers as c\nleft join recent as r on r.customer_id = c.customer_id\ngroup by c.customer_id, c.name, c.region",
+      "columns": [
+        "customer_id",
+        "name",
+        "total",
+        "rank_in_region",
+        "segment"
+      ],
+      "depends_on": [
+        "stg_orders",
+        "stg_customers"
+      ],
+      "fingerprints": {
+        "ast_v1": 15573192775113944340,
+        "ast_v2": 11400050193472808603,
+        "ast_v2_lower": 11400050193472808603,
+        "ast_v2_upper": 10897306623416898368,
+        "core": 17556725359786300026,
+        "text": 2651496553619234815,
+        "text_v2": 53769899595562207
+      },
+      "shapes": {
+        "as_written": "87ef88d2f28cd94100000000000000005ad5b699780d43beac1250d392b63801d25a51b1c35bf79dad4c4ea0fe57b2cbffbca76f17eeef391a0570e4e81da499c6842b98e023e5f45fb901c821bdbf7fedc865dd92cc8559a456dbc6cc8cc8cb",
+        "lower": "87ef88d2f28cd94100000000000000005ad5b699780d43beac1250d392b63801d25a51b1c35bf79dad4c4ea0fe57b2cbffbca76f17eeef391a0570e4e81da499c6842b98e023e5f45fb901c821bdbf7fedc865dd92cc8559a456dbc6cc8cc8cb"
+      }
+    },
+    {
+      "name": "casts_and_literals",
+      "sql": "select cast(amount as decimal(12, 2)) as amount, 1.5e3 as f, -7 as n, true as b, null as z,\n       interval '1 day' as d, x'ff' as raw, coalesce(note, '') as note\nfrom stg_payments",
+      "columns": [
+        "amount",
+        "f",
+        "n",
+        "b",
+        "z",
+        "d",
+        "raw",
+        "note"
+      ],
+      "depends_on": [
+        "stg_payments"
+      ],
+      "fingerprints": {
+        "ast_v1": 11044811349471331845,
+        "ast_v2": 10332976007770716215,
+        "ast_v2_lower": 10332976007770716215,
+        "ast_v2_upper": 11560625000799325853,
+        "core": 13768922711403651699,
+        "text": 18091305447839411795,
+        "text_v2": 7715793364076243092
+      },
+      "shapes": {
+        "as_written": "a3c0347eebadbe5400000000000000008cf721af4c3b21dcadf60fcf19fb761a9e06dfe87a390453070cf6510e68b4e611a824bb5252c19a21ecd8b7ef8bb170dc831454fbd6022b204879162dc9215abcf731b453d22000fe66feca080fb7436ded969df479fbb661ede70869a72909a144925b36151fccab295c1a93636d5f7256565ce7ed820a3b4e4d616c5c7977",
+        "lower": "a3c0347eebadbe5400000000000000008cf721af4c3b21dcadf60fcf19fb761a9e06dfe87a390453070cf6510e68b4e611a824bb5252c19a21ecd8b7ef8bb170dc831454fbd6022b204879162dc9215abcf731b453d22000fe66feca080fb7436ded969df479fbb661ede70869a72909a144925b36151fccab295c1a93636d5f7256565ce7ed820a3b4e4d616c5c7977"
+      }
+    },
+    {
+      "name": "unicode_and_escapes",
+      "sql": "select 'café — ☃ 🌊' as label, '́e' as accent, 'tab\tand\nnewline' as spaced,\n       'it''s' as quoted, \"Ünïcode\" as name, 'a‍b' as joined\nfrom \"Täble\"",
+      "columns": [
+        "label",
+        "accent",
+        "spaced",
+        "quoted",
+        "Ünïcode",
+        "joined"
+      ],
+      "depends_on": [
+        "Täble"
+      ],
+      "fingerprints": {
+        "ast_v1": 16784241234304851443,
+        "ast_v2": 6459386459398172809,
+        "ast_v2_lower": 6459386459398172809,
+        "ast_v2_upper": 4855791975316376473,
+        "core": 10999013109095843090,
+        "text": 5007873695384449955,
+        "text_v2": 10523492619936771497
+      },
+      "shapes": {
+        "as_written": "a5ef33933468b6100000000000000000cd8a5a1b24142098c46e077f962fd5dd57d8908301b473b305ab834370a440094d1a470dc92e3af33c8ccf937929060ae507340bf2366897320b833b615bb29ac71b2427a30548acd3f2030206cabed6aae5ae8b90444cdd9a73e1e9ca797f24",
+        "lower": "a5ef33933468b6100000000000000000cd8a5a1b24142098c46e077f962fd5dd57d8908301b473b305ab834370a440094d1a470dc92e3af33c8ccf937929060ae507340bf2366897320b833b615bb29ac71b2427a30548acd3f2030206cabed6aae5ae8b90444cdd9a73e1e9ca797f24"
+      }
+    },
+    {
+      "name": "quoted_and_case",
+      "sql": "select \"Order ID\", Amount, AMOUNT * 2 as Doubled from \"Raw\".\"Orders\"",
+      "columns": [
+        "Order ID",
+        "Amount",
+        "Doubled"
+      ],
+      "depends_on": [
+        "Raw.Orders"
+      ],
+      "fingerprints": {
+        "ast_v1": 3119804552655510598,
+        "ast_v2": 17565583801543751318,
+        "ast_v2_lower": 4207147595606913677,
+        "ast_v2_upper": 8344399710372443240,
+        "core": 4742920179928253251,
+        "text": 15681014743131097450,
+        "text_v2": 6190818163153404863
+      },
+      "shapes": {
+        "as_written": "a9c5562f0f4958c70000000000000000b09646459b725ebd4a64563f70014c9c98b95dbc94b316420cd640eadd5d205db68ed71e51f5fcb0da2da3ef08620a03",
+        "lower": "a9c5562f0f4958c70000000000000000b09646459b725ebd4a64563f70014c9c8cf721af4c3b21dca456dbc6cc8cc8cb2418fc444c59f27fff5aff66d5b9dd2f"
+      }
+    },
+    {
+      "name": "star",
+      "sql": "select * from stg_orders",
+      "columns": [
+        "order_id",
+        "amount"
+      ],
+      "depends_on": [
+        "stg_orders"
+      ],
+      "fingerprints": {
+        "ast_v1": 12359927327456751002,
+        "ast_v2": 14905623371663430935,
+        "ast_v2_lower": 14905623371663430935,
+        "ast_v2_upper": 5955582943972221142,
+        "core": 13289192642027938421,
+        "text": 15033898927373045845,
+        "text_v2": 4979293472489583304
+      },
+      "shapes": {
+        "as_written": "b59e2e7c64f9444b0000000000000002619224e95216d831a456dbc6cc8cc8cb",
+        "lower": "b59e2e7c64f9444b0000000000000002619224e95216d831a456dbc6cc8cc8cb"
+      }
+    },
+    {
+      "name": "set_operation",
+      "sql": "select id from a union all select id from b",
+      "columns": [
+        "id"
+      ],
+      "depends_on": [
+        "b",
+        "a"
+      ],
+      "fingerprints": {
+        "ast_v1": 17946046222784452785,
+        "ast_v2": 9261003917996262911,
+        "ast_v2_lower": 9261003917996262911,
+        "ast_v2_upper": 12988890957311368555,
+        "core": 7633146778752368969,
+        "text": 2020671420119505976,
+        "text_v2": 6926963739429922823
+      },
+      "shapes": {
+        "as_written": "unshaped: the query uses a set operation, which Freshet compares as a whole",
+        "lower": "unshaped: the query uses a set operation, which Freshet compares as a whole"
+      }
+    },
+    {
+      "name": "subquery_and_exists",
+      "sql": "select o.id, (select max(p.paid_at) from payments p where p.order_id = o.id) as last_paid\nfrom orders o where exists (select 1 from refunds r where r.order_id = o.id) and o.id in (1, 2, 3)",
+      "columns": [
+        "id",
+        "last_paid"
+      ],
+      "depends_on": [
+        "orders",
+        "payments",
+        "refunds"
+      ],
+      "fingerprints": {
+        "ast_v1": 15913189601756838886,
+        "ast_v2": 5923351564564844254,
+        "ast_v2_lower": 5923351564564844254,
+        "ast_v2_upper": 15143857109500750642,
+        "core": 17963500068302909385,
+        "text": 4563665758511614365,
+        "text_v2": 13708346809822924315
+      },
+      "shapes": {
+        "as_written": "e534f0a8b0af81440000000000000000",
+        "lower": "e534f0a8b0af81440000000000000000"
+      }
+    },
+    {
+      "name": "unparseable",
+      "sql": "select from where (",
+      "columns": [
+        "id"
+      ],
+      "depends_on": [],
+      "fingerprints": {
+        "ast_v1": 6987626965580617863,
+        "ast_v2": 6987626965580617863,
+        "ast_v2_lower": 6987626965580617863,
+        "ast_v2_upper": 6987626965580617863,
+        "core": 14888906441736886524,
+        "text": 6987626965580617863,
+        "text_v2": 14820126887791711187
+      },
+      "shapes": {
+        "as_written": "unshaped: its SQL could not be parsed",
+        "lower": "unshaped: its SQL could not be parsed"
+      }
+    },
+    {
+      "name": "two_statements",
+      "sql": "select 1 as one; select 2 as two",
+      "columns": [
+        "one"
+      ],
+      "depends_on": [],
+      "fingerprints": {
+        "ast_v1": 16429913663821498914,
+        "ast_v2": 16429913663821498914,
+        "ast_v2_lower": 16429913663821498914,
+        "ast_v2_upper": 16429913663821498914,
+        "core": 6020657445464849329,
+        "text": 16429913663821498914,
+        "text_v2": 13851916292103112500
+      },
+      "shapes": {
+        "as_written": "unshaped: its SQL could not be parsed",
+        "lower": "unshaped: its SQL could not be parsed"
+      }
+    },
+    {
+      "name": "empty",
+      "sql": "",
+      "columns": [],
+      "depends_on": [],
+      "fingerprints": {
+        "ast_v1": 15733103089836330399,
+        "ast_v2": 15733103089836330399,
+        "ast_v2_lower": 15733103089836330399,
+        "ast_v2_upper": 15733103089836330399,
+        "core": 3476900567878811119,
+        "text": 15733103089836330399,
+        "text_v2": 2975166958583244172
+      },
+      "shapes": {
+        "as_written": "unshaped: its SQL could not be parsed",
+        "lower": "unshaped: its SQL could not be parsed"
+      }
+    },
+    {
+      "name": "unparseable_with_strings",
+      "sql": "select 'a  b' as x,\n  'c'\n  'd' -- a note\n from where (",
+      "columns": [
+        "x"
+      ],
+      "depends_on": [],
+      "fingerprints": {
+        "ast_v1": 17671997395133242833,
+        "ast_v2": 17671997395133242833,
+        "ast_v2_lower": 17671997395133242833,
+        "ast_v2_upper": 17671997395133242833,
+        "core": 12992229871510963722,
+        "text": 17671997395133242833,
+        "text_v2": 15494350172670316098
+      },
+      "shapes": {
+        "as_written": "unshaped: its SQL could not be parsed",
+        "lower": "unshaped: its SQL could not be parsed"
+      }
+    },
+    {
+      "name": "kept_as_written",
+      "sql": "select  $$a  b$$ as x,  'it''s  ok' as y,\t[c  d] as z  from t",
+      "columns": [
+        "x",
+        "y",
+        "z"
+      ],
+      "depends_on": [
+        "t"
+      ],
+      "fingerprints": {
+        "ast_v1": 2688694875338083493,
+        "ast_v2": 2688694875338083493,
+        "ast_v2_lower": 2688694875338083493,
+        "ast_v2_upper": 2688694875338083493,
+        "core": 12478747124375245900,
+        "text": 2688694875338083493,
+        "text_v2": 16465347041429854798
+      },
+      "shapes": {
+        "as_written": "unshaped: its SQL could not be parsed",
+        "lower": "unshaped: its SQL could not be parsed"
+      }
+    }
+  ]
+}

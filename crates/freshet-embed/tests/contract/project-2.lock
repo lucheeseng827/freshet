@@ -1,0 +1,6 @@
+# project.json: what a project says about itself, beside its models.
+# Frozen: one line per JSON path, its type or the value an enum or a constant gives it.
+# Written by tests/contract.rs and never edited after its version ships: a new version
+# adds its own lock, holding every line of this one. See docs/API.md, "Frozen formats".
+project.warehouse string
+project.volatile_functions[] string

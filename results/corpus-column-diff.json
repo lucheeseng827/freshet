@@ -1,0 +1,267 @@
+{
+  "planner": "funnel",
+  "median": {
+    "must": 2.0,
+    "without": 3.0,
+    "with": 2.0
+  },
+  "total": {
+    "must": 62,
+    "without": 98,
+    "with": 70
+  },
+  "cases": [
+    {
+      "case": "changed_column_filters_its_own_rows",
+      "models": 4,
+      "must": 3,
+      "without": 4,
+      "with": 4
+    },
+    {
+      "case": "changed_column_only_filters",
+      "models": 4,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    },
+    {
+      "case": "column_alias_list",
+      "models": 3,
+      "must": 2,
+      "without": 3,
+      "with": 3
+    },
+    {
+      "case": "column_inserted_read_by_position",
+      "models": 5,
+      "must": 2,
+      "without": 4,
+      "with": 2
+    },
+    {
+      "case": "column_moved_past_a_grouping_key",
+      "models": 6,
+      "must": 2,
+      "without": 2,
+      "with": 2
+    },
+    {
+      "case": "column_renamed",
+      "models": 4,
+      "must": 1,
+      "without": 3,
+      "with": 1
+    },
+    {
+      "case": "comment_only",
+      "models": 4,
+      "must": 0,
+      "without": 0,
+      "with": 0
+    },
+    {
+      "case": "computed_column_renamed",
+      "models": 4,
+      "must": 1,
+      "without": 3,
+      "with": 3
+    },
+    {
+      "case": "cte_named_after_the_model_it_reads",
+      "models": 5,
+      "must": 3,
+      "without": 4,
+      "with": 3
+    },
+    {
+      "case": "cte_shadows_a_model",
+      "models": 5,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    },
+    {
+      "case": "integer_division_widened",
+      "models": 4,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    },
+    {
+      "case": "model_renamed",
+      "models": 4,
+      "must": 1,
+      "without": 1,
+      "with": 1
+    },
+    {
+      "case": "model_renamed_and_edited",
+      "models": 4,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    },
+    {
+      "case": "model_renamed_in_a_chain",
+      "models": 4,
+      "must": 2,
+      "without": 2,
+      "with": 2
+    },
+    {
+      "case": "qualified_name_in_another_schema",
+      "models": 5,
+      "must": 2,
+      "without": 4,
+      "with": 3
+    },
+    {
+      "case": "quoted_identifiers",
+      "models": 4,
+      "must": 0,
+      "without": 0,
+      "with": 0
+    },
+    {
+      "case": "quoted_name_keeps_its_case",
+      "models": 4,
+      "must": 1,
+      "without": 1,
+      "with": 1
+    },
+    {
+      "case": "quoted_reference",
+      "models": 4,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    },
+    {
+      "case": "read_only_in_a_subquery",
+      "models": 5,
+      "must": 3,
+      "without": 4,
+      "with": 3
+    },
+    {
+      "case": "read_through_subqueries",
+      "models": 5,
+      "must": 2,
+      "without": 4,
+      "with": 2
+    },
+    {
+      "case": "reference_in_upper_case",
+      "models": 4,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    },
+    {
+      "case": "reordered_columns",
+      "models": 5,
+      "must": 2,
+      "without": 4,
+      "with": 2
+    },
+    {
+      "case": "reordered_columns_read_by_position",
+      "models": 5,
+      "must": 2,
+      "without": 4,
+      "with": 2
+    },
+    {
+      "case": "rows_made_from_a_changed_column",
+      "models": 5,
+      "must": 4,
+      "without": 4,
+      "with": 4
+    },
+    {
+      "case": "star_grows_with_its_source",
+      "models": 4,
+      "must": 1,
+      "without": 3,
+      "with": 1
+    },
+    {
+      "case": "star_grows_with_its_upstream",
+      "models": 6,
+      "must": 2,
+      "without": 5,
+      "with": 2
+    },
+    {
+      "case": "typo_fixed",
+      "models": 5,
+      "must": 1,
+      "without": 1,
+      "with": 1
+    },
+    {
+      "case": "typo_introduced",
+      "models": 5,
+      "must": 1,
+      "without": 1,
+      "with": 1
+    },
+    {
+      "case": "typo_left_in_place",
+      "models": 5,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    },
+    {
+      "case": "unquoted_identifier_case",
+      "models": 4,
+      "must": 0,
+      "without": 0,
+      "with": 0
+    },
+    {
+      "case": "warehouse_not_declared",
+      "models": 4,
+      "must": 0,
+      "without": 3,
+      "with": 3
+    },
+    {
+      "case": "whitespace_and_keyword_case",
+      "models": 4,
+      "must": 0,
+      "without": 0,
+      "with": 0
+    },
+    {
+      "case": "whitespace_inside_a_string",
+      "models": 4,
+      "must": 3,
+      "without": 3,
+      "with": 3
+    },
+    {
+      "case": "whole_row_in_its_own_query",
+      "models": 4,
+      "must": 3,
+      "without": 4,
+      "with": 3
+    },
+    {
+      "case": "whole_row_of_an_upstream",
+      "models": 3,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    },
+    {
+      "case": "widened_cast",
+      "models": 4,
+      "must": 2,
+      "without": 3,
+      "with": 2
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "edit": "stg_orders makes two rows of each order where it made one: generate_series reads copies, which its CTE now sets to 2, though the item that calls it is as it was",
+  "must": {
+    "stg_orders": "each order is two rows now",
+    "order_cents": "it reads stg_orders, which has twice the rows",
+    "order_status": "it reads stg_orders, which has twice the rows",
+    "revenue": "it sums stg_orders, which has twice the rows"
+  }
+}

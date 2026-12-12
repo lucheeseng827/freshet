@@ -10,10 +10,10 @@ and prices the plan. It never runs a query: your orchestrator does that.
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/lucheeseng827/freshet?sort=semver)](https://github.com/lucheeseng827/freshet/releases)
 
-**Status: released.** The current release is **0.3.1**, with its notes on the
+**Status: released.** The current release is **0.4.0**, with its notes on the
 [release page](https://github.com/lucheeseng827/freshet/releases) and in
-[`CHANGELOG.md`](CHANGELOG.md). It is the first published to crates.io, PyPI and Docker Hub
-([Install](#install)); 0.3.0 and earlier build from their tagged source.
+[`CHANGELOG.md`](CHANGELOG.md). Every release from 0.3.1 on is on crates.io, PyPI and
+Docker Hub ([Install](#install)); 0.3.0 and earlier build from their tagged source.
 
 Get started at **[freshet.mancube.net/docs](https://freshet.mancube.net/docs/)**.
 
@@ -27,6 +27,32 @@ Get started at **[freshet.mancube.net/docs](https://freshet.mancube.net/docs/)**
   1.039 s, against 80.322 s for `dbt ls` (dbt-core), 12.865 s for dbt v2 and 486.657 s
   for SQLMesh, with every tool selecting the same 80 models. One machine's medians,
   commit and host recorded: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## New in 0.4.0
+
+Fewer rebuilds after a code edit, and none missed. The full list, and what to know
+before upgrading, is in [`CHANGELOG.md`](CHANGELOG.md).
+
+- **An edit rebuilds what it reaches, in every planner.** The column proof counts only
+  the columns an edit changes, in the core's `freshet-api` facade as in the CLI. On
+  the [adversarial corpus](corpus/README.md), 36 edits whose right plans PostgreSQL
+  confirms, the facade plans 70 models with the proof and 113 without, for 62 that
+  must rebuild.
+- **A subquery is read in its own scope.** `where id in (select customer_id from
+  stg_orders where status = 'paid')` no longer rebuilds when `stg_orders` changes only
+  its `amount`.
+- **A volatile column rebuilds what reads it.** A rebuild redraws `random()`, `now()`,
+  `gen_random_uuid()` and strings such as `'today'`, so what reads such a column
+  rebuilds with it.
+- **A project declares its own functions.** `project.json` names the functions only it
+  knows, `{"volatile_functions": [...], "set_returning_functions": [...]}`, and a dbt
+  project reads them from its manifest, or from a `freshet.json` beside it
+  ([CONFIG.md](docs/CONFIG.md#project-directory-inputs)).
+- **The formats are frozen.** The plan contract (`planner-embed/10`), `state.json`,
+  `costs.json` and `project.json` change only by adding, and a fingerprint is
+  Freshet's own hash, not the standard library's, pinned by a test.
+- **Whitespace inside a string counts.** Fixing `'partly  refunded'` to `'partly
+  refunded'` rebuilds where the text fingerprint used to miss it.
 
 ## Install
 
@@ -74,6 +100,7 @@ freshet plan --project models --state state.json --commit
 ```
 
 ```text
+cold plan: state.json holds no committed state, so every model rebuilds — commit after it has run, and later plans rebuild only what changed
 backfill plan (3 model(s), topological order):
   stg                      full                         (directly changed)
   mart_a                   full                         (directly changed)
@@ -163,7 +190,8 @@ cargo build --release --locked -p freshet-cli    # target/release/freshet
 ## Docs
 
 - [docs/CONFIG.md](docs/CONFIG.md): every flag, input file and exit code
-- [docs/API.md](docs/API.md): the wire contract, the daemon API, hosted state, bindings
+- [docs/API.md](docs/API.md): the wire contract, the daemon API, hosted state, bindings,
+  and the frozen formats
 - [docs/OPERATIONS.md](docs/OPERATIONS.md): state and commit discipline, troubleshooting
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): the measurements and how to reproduce them
 

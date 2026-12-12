@@ -7,27 +7,40 @@
 //! Two pieces:
 //!
 //! 1. **Fingerprints.** A content hash per model over its **own definition only**
-//!    (normalized SQL, column names, dependency names) — deliberately *not* a
-//!    Merkle roll-up of upstream hashes; see [`fingerprint_project`]. Comparing
-//!    the current fingerprints to the last persisted ones tells you exactly which
-//!    models were directly edited — without diffing the whole project.
+//!    (SQL with the whitespace between its tokens collapsed, column names,
+//!    dependency names) — deliberately *not* a Merkle roll-up of upstream hashes;
+//!    see [`fingerprint_project`]. Comparing the current fingerprints to the last
+//!    persisted ones tells you exactly which models were directly edited — without
+//!    diffing the whole project.
 //!
 //! 2. **[`StateBackend`].** Where fingerprints (and, later, materialized-partition
 //!    watermarks) are persisted between runs. The OSS [`FileStateBackend`] writes
 //!    JSON to local disk. A hosted backend (such as `freshet-state-server`)
 //!    implements this same trait.
+//!
+//! A fingerprint is a frozen format: [`hash`] spells out the hash and every byte a
+//! value contributes, so neither moves with the compiler that built Freshet or the
+//! target it runs on. [`fingerprint_project`] hashes only a model's text, so its
+//! fingerprints are the same from every build; a caller that hashes more answers for
+//! what it feeds in. What it hashes changes only as a new scheme: releases before
+//! 0.4.0 wrote [`fingerprint_project_v1`]'s, which [`rekeyed_from_v1`] recognises.
+
+pub mod hash;
+pub mod text;
+
+pub use hash::FingerprintHasher;
+pub use text::normalize_sql;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use freshet_core::Project;
+use freshet_core::{Model, Project};
 use serde::{Deserialize, Serialize};
 
 /// A content fingerprint of a single model's own definition (see
-/// [`fingerprint_project`] for exactly what participates). Stable for a given
-/// binary; not guaranteed stable across Rust std versions (`DefaultHasher`).
+/// [`fingerprint_project`] for exactly what participates): a [`FingerprintHasher`]
+/// hash, whose algorithm and encoding no toolchain or target changes.
 pub type Fingerprint = u64;
 
 /// The persisted snapshot of a project's state as of the last successful run.
@@ -53,32 +66,92 @@ pub struct StateSnapshot {
     pub shapes: BTreeMap<String, String>,
 }
 
-/// Fingerprint each model by its **own definition only** — normalized SQL, column
-/// shape, and the names of its declared dependencies. Deliberately *not* a
+/// The text scheme's tag, hashed first, so that no text fingerprint is ever one
+/// [`fingerprint_project_v1`] wrote, untagged, for another definition.
+/// freshet-fingerprint's `FingerprintScheme::TextV2` is this scheme, under this tag.
+pub const TEXT_SCHEME: u8 = 3;
+
+/// Fingerprint each model by its **own definition only** — its SQL as
+/// [`normalize_sql`] writes it (whitespace between tokens collapsed, quoted text and
+/// comments as written), column shape, and the names of its declared dependencies,
+/// after the [`TEXT_SCHEME`] tag. Deliberately *not* a
 /// Merkle roll-up of upstream fingerprints: state's job is to detect which models
 /// were *directly* edited; computing the downstream blast radius (column-aware) is
 /// [`freshet_core::plan_backfill`]'s job. Rolling upstream hashes in here would
 /// mark every transitive downstream as "changed" and defeat column-level pruning.
 pub fn fingerprint_project(project: &Project) -> BTreeMap<String, Fingerprint> {
+    fingerprint_each(project, fingerprint_model)
+}
+
+/// One model's [`fingerprint_project`] fingerprint.
+pub fn fingerprint_model(model: &Model) -> Fingerprint {
+    let mut hasher = FingerprintHasher::new();
+    hasher.write_u8(TEXT_SCHEME);
+    hasher.write_str(&normalize_sql(&model.sql));
+    finish(hasher, model)
+}
+
+/// The fingerprints releases before 0.4.0 wrote: no tag, and every run of whitespace
+/// collapsed, inside quoted text too, so `'a  b'` and `'a b'` were one definition.
+/// Kept only to recognise what those releases committed ([`rekeyed_from_v1`]).
+pub fn fingerprint_project_v1(project: &Project) -> BTreeMap<String, Fingerprint> {
+    fingerprint_each(project, fingerprint_model_v1)
+}
+
+fn fingerprint_model_v1(model: &Model) -> Fingerprint {
+    let mut hasher = FingerprintHasher::new();
+    hasher.write_str(&model.sql.split_whitespace().collect::<Vec<_>>().join(" "));
+    finish(hasher, model)
+}
+
+fn fingerprint_each(
+    project: &Project,
+    fingerprint: impl Fn(&Model) -> Fingerprint,
+) -> BTreeMap<String, Fingerprint> {
     let mut out: BTreeMap<String, Fingerprint> = BTreeMap::new();
     for name in project.names() {
         let model = project.get(name).expect("names() only yields known models");
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        normalize_sql(&model.sql).hash(&mut hasher);
-        // Column shape participates: adding/removing/renaming a column is a change
-        // even if the SQL text barely moved.
-        for c in &model.columns {
-            c.name.hash(&mut hasher);
-        }
-        // The set of upstreams (names only) — re-pointing a dependency is a change.
-        let mut deps: Vec<&String> = model.depends_on.iter().collect();
-        deps.sort();
-        for up in deps {
-            up.hash(&mut hasher);
-        }
-        out.insert(name.clone(), hasher.finish());
+        out.insert(name.clone(), fingerprint(model));
     }
     out
+}
+
+/// The half of a fingerprint after the SQL.
+fn finish(mut hasher: FingerprintHasher, model: &Model) -> Fingerprint {
+    // Column shape participates: adding/removing/renaming a column is a change
+    // even if the SQL text barely moved.
+    for c in &model.columns {
+        hasher.write_str(&c.name);
+    }
+    // The set of upstreams (names only) — re-pointing a dependency is a change.
+    let mut deps: Vec<&String> = model.depends_on.iter().collect();
+    deps.sort();
+    for up in deps {
+        hasher.write_str(up);
+    }
+    hasher.finish()
+}
+
+/// Of `changed`, the models whose fingerprint in `previous` is the one
+/// [`fingerprint_project_v1`] gives the model as it is now: committed by a release
+/// before 0.4.0, and not redefined since, so re-keyed by the next commit rather than
+/// rebuilt. That scheme read whitespace inside quoted text as cosmetic, so an edit
+/// made before the upgrade that changed only such whitespace is missed by this one
+/// plan, as that release would have missed it; once a commit writes the current
+/// scheme, it is not.
+pub fn rekeyed_from_v1(
+    previous: &StateSnapshot,
+    project: &Project,
+    changed: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    changed
+        .iter()
+        .filter(|name| {
+            let stored = previous.fingerprints.get(*name);
+            stored.is_some() && project.get(name).map(fingerprint_model_v1).as_ref() == stored
+        })
+        .cloned()
+        .collect()
 }
 
 /// Models whose own-definition fingerprint differs from (or is absent in)
@@ -97,14 +170,6 @@ pub fn changed_models(
         }
     }
     changed
-}
-
-/// Cheap, deterministic SQL normalization for fingerprinting: collapse runs of
-/// whitespace and trim. Intentionally not a parser — a real column-lineage pass
-/// (idea #9) can replace this with AST-canonical hashing later without changing
-/// the state format.
-fn normalize_sql(sql: &str) -> String {
-    sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Where planner state is persisted between runs. Object-safe so callers can hold
@@ -244,6 +309,53 @@ mod tests {
         let fp1 = fingerprint_project(&v1);
         let fp2 = fingerprint_project(&v2);
         assert_eq!(fp1.get("a"), fp2.get("a"));
+    }
+
+    /// Whitespace inside a string is part of its value: `'a  b'` is not `'a b'`.
+    #[test]
+    fn whitespace_inside_a_string_is_a_change() {
+        let two = Project::from_models([model("a", "select 'a  b' as x", &[])]);
+        let one = Project::from_models([model("a", "select 'a b' as x", &[])]);
+        assert_ne!(
+            fingerprint_project(&two)["a"],
+            fingerprint_project(&one)["a"]
+        );
+        // The scheme releases before 0.4.0 wrote read them as one definition.
+        assert_eq!(
+            fingerprint_project_v1(&two)["a"],
+            fingerprint_project_v1(&one)["a"]
+        );
+    }
+
+    /// A snapshot committed before the text scheme: a model not redefined since is
+    /// re-keyed, and an edited or new one is still changed.
+    #[test]
+    fn a_snapshot_from_before_the_text_scheme_is_rekeyed_not_rebuilt() {
+        let then = Project::from_models([
+            model("a", "select 1 as x", &[]),
+            model("b", "select x  from a", &["a"]),
+        ]);
+        let snap = StateSnapshot {
+            fingerprints: fingerprint_project_v1(&then),
+            ..Default::default()
+        };
+        let now = Project::from_models([
+            model("a", "select 2 as x", &[]),
+            model("b", "select x from a", &["a"]),
+            model("c", "select x from b", &["b"]),
+        ]);
+        let changed = changed_models(&snap, &fingerprint_project(&now));
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(changed, names(&["a", "b", "c"]), "every fingerprint moved");
+        assert_eq!(rekeyed_from_v1(&snap, &now, &changed), names(&["b"]));
+        // A snapshot already under the text scheme re-keys nothing.
+        let current = StateSnapshot {
+            fingerprints: fingerprint_project(&then),
+            ..Default::default()
+        };
+        let changed = changed_models(&current, &fingerprint_project(&now));
+        assert_eq!(changed, names(&["a", "c"]));
+        assert!(rekeyed_from_v1(&current, &now, &changed).is_empty());
     }
 
     #[test]

@@ -56,8 +56,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use freshet_core::Model;
-use freshet_sql::Folding;
-use freshet_fingerprint::{columns, normalize_sql_fallback, sqlscan, try_canonical_sql, AstFingerprinter};
+use freshet_sql::Reading;
+use freshet_fingerprint::{columns, normalize_sql, sqlscan, try_canonical_sql, AstFingerprinter};
 
 use crate::artifacts::Manifest;
 use crate::project::{DbtProject, Lineage, SqlBasis};
@@ -86,8 +86,15 @@ pub struct Diff {
 
 pub(crate) fn diff(cur: &DbtProject, prev: &DbtProject, cur_m: &Manifest, prev_m: &Manifest) -> Diff {
     let macros = changed_macros(cur_m, prev_m);
-    // Both sides were built reading names alike (`explain`), so either says how.
-    let fingerprinter = AstFingerprinter::new().folding(cur.folding);
+    // Both sides were built reading names alike (`explain`), so either says how. A
+    // function either side declares counts for both, which only widens: the proof
+    // reads an edit to a call that one side says makes rows as one to every column.
+    let reading = cur
+        .reading
+        .clone()
+        .with_volatile_functions(prev.reading.volatile_functions.iter().cloned())
+        .with_set_returning_functions(prev.reading.set_returning_functions.iter().cloned());
+    let fingerprinter = AstFingerprinter::new().reading(&reading);
     let fingerprint = |m: &Model| fingerprinter.fingerprint_model(m).fingerprint;
     let mut out = Diff::default();
     // Models with a column renamed, until what reads them is known to follow it.
@@ -157,7 +164,7 @@ pub(crate) fn diff(cur: &DbtProject, prev: &DbtProject, cur_m: &Manifest, prev_m
             && model.lineage == Lineage::Columns
             && before.lineage == Lineage::Columns
         {
-            match narrow(cur, name, then, &mut by_position) {
+            match narrow(cur, &reading, name, then, &mut by_position) {
                 Ok(r) if r.renamed.is_empty() => (Some(r.columns), None),
                 Ok(r) => {
                     renamed_columns.insert(name.clone(), r);
@@ -176,7 +183,7 @@ pub(crate) fn diff(cur: &DbtProject, prev: &DbtProject, cur_m: &Manifest, prev_m
             out.removed.push(name.clone());
         }
     }
-    follow_renames(cur, prev, &macros, &fingerprinter, &mut by_position, &mut out);
+    follow_renames(cur, prev, &macros, &fingerprinter, &reading, &mut by_position, &mut out);
     follow_renamed_columns(cur, prev, &fingerprinter, renamed_columns, &mut out);
     // Columns that moved change what a model reading them by position reads: all of it.
     for (reader, model) in by_position {
@@ -200,14 +207,15 @@ pub(crate) fn diff(cur: &DbtProject, prev: &DbtProject, cur_m: &Manifest, prev_m
 /// reads `name` by position into `by_position` when its columns moved.
 fn narrow(
     cur: &DbtProject,
+    reading: &Reading,
     name: &str,
     then: &Model,
     by_position: &mut BTreeMap<String, String>,
 ) -> Result<columns::Reach, &'static str> {
     let now = cur.model(name);
-    let r = reach(&then.sql, then, &now.sql, now, cur.folding)?;
+    let r = reach(&then.sql, then, &now.sql, now, reading)?;
     if r.reordered {
-        for reader in columns::read_by_position(&cur.project, name, cur.folding) {
+        for reader in columns::read_by_position(&cur.project, name, reading) {
             by_position.entry(reader).or_insert_with(|| name.to_string());
         }
     }
@@ -272,6 +280,7 @@ fn follow_renames(
     prev: &DbtProject,
     macros: &BTreeSet<String>,
     fp: &AstFingerprinter,
+    reading: &Reading,
     by_position: &mut BTreeMap<String, String>,
     diff: &mut Diff,
 ) {
@@ -420,7 +429,7 @@ fn follow_renames(
             (c.columns, c.all_columns_because) = if !lineage {
                 (None, None)
             } else {
-                match narrow(cur, &c.model, prev.model(old), by_position) {
+                match narrow(cur, reading, &c.model, prev.model(old), by_position) {
                     Ok(r) if r.renamed.is_empty() => (Some(r.columns), None),
                     Ok(_) => (None, Some(RENAMED_COLUMN.to_string())),
                     Err(why) => (None, Some(why.to_string())),
@@ -446,10 +455,10 @@ fn holds_no_sql(materialized: &str) -> bool {
     matches!(materialized, "table" | "incremental" | "ephemeral")
 }
 
-/// The form fingerprints compare SQL in: AST-canonical when it parses, else
-/// whitespace-normalized — [`AstFingerprinter`]'s own rule.
+/// The form fingerprints compare SQL in: AST-canonical when it parses, else with the
+/// whitespace between its tokens collapsed — [`AstFingerprinter`]'s own rule.
 fn canonical(sql: &str) -> String {
-    try_canonical_sql(sql).unwrap_or_else(|| normalize_sql_fallback(sql))
+    try_canonical_sql(sql).unwrap_or_else(|| normalize_sql(sql))
 }
 
 fn sorted(names: &[String]) -> Vec<&String> {
@@ -497,17 +506,17 @@ fn changed_macros(cur: &Manifest, prev: &Manifest) -> BTreeSet<String> {
 /// `freshet plan` narrows a redefined model with
 /// ([`freshet_fingerprint::columns::changed_columns`]), here against the previous
 /// manifest's version instead of a digest of it. `prev` and `cur` give each version's
-/// output columns and dependencies; `folding` is how both were built reading names.
+/// output columns and dependencies; `reading` is how both were built reading them.
 #[cfg(test)]
 pub(crate) fn changed_columns(
     prev_sql: &str,
     prev: &Model,
     cur_sql: &str,
     cur: &Model,
-    folding: Folding,
+    reading: &Reading,
 ) -> Result<BTreeSet<String>, &'static str> {
-    let before = digest(prev_sql, prev, cur_sql, folding)?;
-    columns::changed_columns(&before, cur_sql, cur, folding)
+    let before = digest(prev_sql, prev, cur_sql, reading)?;
+    columns::changed_columns(&before, cur_sql, cur, reading)
 }
 
 /// [`changed_columns`], reading a renamed column as one: its old name is read back from
@@ -517,19 +526,19 @@ fn reach(
     prev: &Model,
     cur_sql: &str,
     cur: &Model,
-    folding: Folding,
+    reading: &Reading,
 ) -> Result<columns::Reach, &'static str> {
-    let before = digest(prev_sql, prev, cur_sql, folding)?;
+    let before = digest(prev_sql, prev, cur_sql, reading)?;
     let names: Vec<&str> = prev.columns.iter().map(|c| c.name.as_str()).collect();
-    columns::reach(&before, cur_sql, cur, folding, &names)
+    columns::reach(&before, cur_sql, cur, reading, &names)
 }
 
-fn digest(prev_sql: &str, prev: &Model, cur_sql: &str, folding: Folding) -> Result<String, &'static str> {
+fn digest(prev_sql: &str, prev: &Model, cur_sql: &str, reading: &Reading) -> Result<String, &'static str> {
     const UNREADABLE: &str = "one version of its SQL could not be parsed";
     if sqlscan::parse_query(prev_sql).is_none() || sqlscan::parse_query(cur_sql).is_none() {
         return Err(UNREADABLE);
     }
-    columns::digest(prev_sql, prev, folding)
+    columns::digest(prev_sql, prev, reading)
 }
 
 #[cfg(test)]
@@ -549,7 +558,7 @@ mod tests {
 
     /// One model on both sides, as most of these edits keep its columns.
     fn changed_columns(prev: &str, cur: &str, m: &Model) -> Result<BTreeSet<String>, &'static str> {
-        super::changed_columns(prev, m, cur, m, Folding::AsWritten)
+        super::changed_columns(prev, m, cur, m, &Reading::default())
     }
 
     const STG: &str = "with source as (select * from raw), \
@@ -623,10 +632,10 @@ mod tests {
     fn a_star_over_a_grown_source_changes_only_the_new_column() {
         let sql = "select * from raw";
         let then = model(&["id", "a"]);
-        let cols = super::changed_columns(sql, &then, sql, &model(&["id", "a", "c"]), Folding::AsWritten).unwrap();
+        let cols = super::changed_columns(sql, &then, sql, &model(&["id", "a", "c"]), &Reading::default()).unwrap();
         assert_eq!(cols, BTreeSet::from(["c".to_string()]));
         let (was, moved) = ("select id, a from raw", "select a, id from raw");
-        let changed = super::changed_columns(was, &then, moved, &model(&["a", "id"]), Folding::AsWritten);
+        let changed = super::changed_columns(was, &then, moved, &model(&["a", "id"]), &Reading::default());
         assert!(changed.unwrap().is_empty());
     }
 

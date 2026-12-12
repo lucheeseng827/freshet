@@ -95,7 +95,7 @@ __all__ = [
     "unknown_placeholders",
 ]
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 #: The contract revision this package reads — the planner's own
 #: ``freshet_embed::WIRE_CONTRACT_VERSION``, which dagron-state stamps too. Bump it
@@ -103,8 +103,10 @@ __version__ = "0.3.1"
 #: ``cost.unpruned_millicu``, which this package does not read; v6 added ``cold``,
 #: which :class:`Plan` carries; v7 added ``costs`` on the request and
 #: ``cost.measured``, which this package does not read either; v8 added ``warnings``,
-#: which :class:`Plan` carries and each :class:`Task` its own model's.)
-WIRE_CONTRACT_VERSION = "planner-embed/8"
+#: which :class:`Plan` carries and each :class:`Task` its own model's; v9 added
+#: ``volatile_functions`` on the request, which a caller sends in its request dict,
+#: and v10 ``set_returning_functions``, the same way.)
+WIRE_CONTRACT_VERSION = "planner-embed/10"
 
 #: The replace strategies, spelled as the wire (and the project's config) spells them.
 REPLACE_STRATEGIES = ("insert_overwrite", "delete_insert", "merge", "replace_where", "full_refresh")

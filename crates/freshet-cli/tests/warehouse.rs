@@ -1,6 +1,8 @@
 //! `project.json`'s warehouse through the real binary: a project that names it plans
 //! a re-cased model as no edit, one that does not compares names as written, and a
 //! warehouse or field the CLI does not know stops every command that loads a project.
+//! The functions it declares volatile rebuild what reads a column calling one, and
+//! those it declares set-returning what reads a column beside a call to one.
 //!
 //! How each warehouse reads a name is pinned in `freshet-sql`, and the plans it gives
 //! in `freshet-embed`. What is asserted here is the CLI's half: that it reads the file.
@@ -95,4 +97,67 @@ fn an_unknown_warehouse_or_field_stops_every_command_that_loads_the_project() {
             assert!(err.contains(said) && err.contains("project.json"), "{args:?}: {err}");
         }
     }
+}
+
+/// `project.json`'s `volatile_functions`: a model's column calling one is redrawn by
+/// any rebuild of the model, so what reads it rebuilds with it, even when the edit
+/// that rebuilt the model reached only another column.
+#[test]
+fn a_declared_volatile_function_rebuilds_what_reads_its_column() {
+    let plan_after_edit = |case: &str, settings: Option<&str>| {
+        let stg = |n| format!("select analytics.draw(id) as bucket, amount + {n} as amount from raw_orders");
+        let readers = [("reads_bucket", "select bucket from stg"), ("reads_amount", "select amount from stg")];
+        rebuilt_after_edit(&format!("volatile-{case}"), [&stg(1), &stg(2)], &readers, settings)
+    };
+    assert_eq!(plan_after_edit("undeclared", None), ["reads_amount", "stg"]);
+    let declared = plan_after_edit("declared", Some(r#"{"volatile_functions": ["analytics.draw"]}"#));
+    assert_eq!(declared, ["reads_amount", "reads_bucket", "stg"]);
+
+    let dir = project("empty-volatile", Some(r#"{"volatile_functions": [""]}"#));
+    let out = freshet(&["plan", "--project", dir.to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("an empty name in `volatile_functions`"), "{}", stderr(&out));
+}
+
+/// `project.json`'s `set_returning_functions`: called in a select list, one decides how
+/// many rows its model has, so an edit to what it reads reaches the columns beside it.
+#[test]
+fn a_declared_set_returning_function_rebuilds_what_reads_the_columns_beside_it() {
+    let plan_after_edit = |case: &str, settings: Option<&str>| {
+        let stg = |n| format!("select id, analytics.spread(amount + {n}) as part from raw_orders");
+        let readers = [("reads_id", "select id from stg"), ("reads_part", "select part from stg")];
+        rebuilt_after_edit(&format!("rows-{case}"), [&stg(1), &stg(2)], &readers, settings)
+    };
+    assert_eq!(plan_after_edit("undeclared", None), ["reads_part", "stg"]);
+    let declared = plan_after_edit("declared", Some(r#"{"set_returning_functions": ["Analytics.Spread"]}"#));
+    assert_eq!(declared, ["reads_id", "reads_part", "stg"]);
+}
+
+/// The models `freshet plan` rebuilds after `stg` is edited from `stg[0]` to `stg[1]`
+/// and committed between, its `readers` beside it and `settings` as `project.json`.
+fn rebuilt_after_edit(case: &str, stg: [&str; 2], readers: &[(&str, &str)], settings: Option<&str>) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("freshet-functions-{case}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, "stg.sql", stg[0]);
+    for (name, sql) in readers {
+        write(&dir, &format!("{name}.sql"), sql);
+    }
+    write(&dir, "sources.json", r#"{"raw_orders": ["id", "amount"]}"#);
+    if let Some(settings) = settings {
+        write(&dir, "project.json", settings);
+    }
+    let (d, state) = (dir.to_str().unwrap(), dir.join("state.json"));
+    let s = state.to_str().unwrap();
+    let committed = freshet(&["plan", "--project", d, "--state", s, "--commit"]);
+    assert!(committed.status.success(), "{}", stderr(&committed));
+    write(&dir, "stg.sql", stg[1]);
+    let out = freshet(&["plan", "--project", d, "--state", s, "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    let mut models: Vec<String> =
+        plan["models"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap().to_string()).collect();
+    models.sort();
+    let _ = std::fs::remove_dir_all(&dir);
+    models
 }

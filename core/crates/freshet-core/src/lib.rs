@@ -54,14 +54,27 @@ impl ColumnRef {
 pub struct Column {
     pub name: String,
     pub upstream: Vec<ColumnRef>,
+    /// Evaluating the column again can give another value, or another set of rows,
+    /// from the same inputs: it calls `random()`, `gen_random_uuid()`, `now()` or the
+    /// like. Every rebuild of its model changes it, whatever changed upstream, so the
+    /// planner counts it as changed whenever its model is in a plan.
+    pub volatile: bool,
 }
 
 impl Column {
+    /// A column that is not [`volatile`](Column::volatile).
     pub fn new(name: impl Into<String>, upstream: Vec<ColumnRef>) -> Self {
         Self {
             name: name.into(),
             upstream,
+            volatile: false,
         }
+    }
+
+    /// This column, [`volatile`](Column::volatile) or not.
+    pub fn with_volatile(mut self, volatile: bool) -> Self {
+        self.volatile = volatile;
+        self
     }
 }
 
@@ -81,6 +94,14 @@ pub struct Model {
 impl Model {
     pub fn output_columns(&self) -> BTreeSet<String> {
         self.columns.iter().map(|c| c.name.clone()).collect()
+    }
+
+    /// The columns any rebuild of this model changes ([`Column::volatile`]).
+    pub fn volatile_columns(&self) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .filter(|c| c.volatile)
+            .map(|c| c.name.as_str())
     }
 }
 
@@ -496,9 +517,66 @@ fn is_partition_scopable(model: &Model) -> bool {
     matches!(model.materialization, Materialization::Incremental)
 }
 
+/// The columns any rebuild of `name` changes, whatever reached it: its
+/// [volatile](Column::volatile) columns, and those that read a volatile column of a
+/// view. A view stores nothing, so a model reading one evaluates its volatile calls
+/// again when it is built, while a table's were drawn once, when the table was. A
+/// column of unknown lineage counts as reading every such column of a view it reads.
+fn redrawn(
+    project: &Project,
+    name: &str,
+    memo: &mut BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    if let Some(done) = memo.get(name) {
+        return done.clone();
+    }
+    // A model on a cycle meets itself as redrawing nothing more; topo_order reports
+    // the cycle.
+    memo.insert(name.to_string(), BTreeSet::new());
+    let Some(model) = project.get(name) else {
+        return BTreeSet::new();
+    };
+    let mut views: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for dep in &model.depends_on {
+        if project
+            .get(dep)
+            .is_some_and(|m| m.materialization == Materialization::View)
+        {
+            let cols = redrawn(project, dep, memo);
+            if !cols.is_empty() {
+                views.insert(dep.as_str(), cols);
+            }
+        }
+    }
+    let out: BTreeSet<String> = model
+        .columns
+        .iter()
+        .filter(|col| {
+            col.volatile
+                || if col.upstream.is_empty() {
+                    !views.is_empty()
+                } else {
+                    col.upstream.iter().any(|r| {
+                        views
+                            .get(r.model.as_str())
+                            .is_some_and(|cols| cols.contains(&r.column))
+                    })
+                }
+        })
+        .map(|col| col.name.clone())
+        .collect();
+    memo.insert(name.to_string(), out.clone());
+    out
+}
+
 /// Column-aware backfill at whole-model granularity (every selected model rebuilds
 /// fully). Thin wrapper over [`plan_backfill_scoped`] — use that for partition
 /// scoping. `changed` maps each directly-changed model to its changed columns.
+///
+/// Every model the plan rebuilds also changes its [volatile](Column::volatile) columns,
+/// whether it was changed directly or reached through a column it reads, so a model
+/// reading one of those is rebuilt too. So does a column that reads a view's volatile
+/// column: a view stores nothing, and the rebuild evaluates its calls again.
 pub fn plan_backfill(
     project: &Project,
     changed: &BTreeMap<String, BTreeSet<String>>,
@@ -553,7 +631,8 @@ impl PartitionMapper for IdentityMapper {
 ///   restatement uses [`PartitionChange::Partitions`].
 ///
 /// Column propagation is unchanged from [`plan_backfill`]: a downstream model is
-/// included only if it consumes a changed column (empty lineage ⇒ conservative).
+/// included only if it consumes a changed column (empty lineage ⇒ conservative), and
+/// a rebuilt model's volatile columns count as changed.
 ///
 /// Partition propagation uses **identity mapping**: a partition-scopable
 /// (incremental) downstream inherits the upstream's affected partitions for the
@@ -581,6 +660,7 @@ pub fn plan_backfill_scoped_with(
     let mut part: BTreeMap<String, PartitionChange> = BTreeMap::new();
     let mut reasons: BTreeMap<String, BackfillReason> = BTreeMap::new();
     let mut selected: BTreeSet<String> = BTreeSet::new();
+    let mut redrawn_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     let mut queue: VecDeque<String> = VecDeque::new();
     for (name, spec) in changed {
@@ -592,7 +672,10 @@ pub fn plan_backfill_scoped_with(
         reasons
             .entry(name.clone())
             .or_insert(BackfillReason::DirectlyChanged);
-        changed_cols.insert(name.clone(), spec.columns.clone());
+        // A rebuild changes its volatile columns, whichever columns the edit changed.
+        let mut columns = spec.columns.clone();
+        columns.extend(redrawn(project, name, &mut redrawn_by));
+        changed_cols.insert(name.clone(), columns);
         // A directly-changed model that can't be partition-scoped is always Full.
         let p = if is_partition_scopable(model) {
             spec.partitions.clone()
@@ -662,9 +745,13 @@ pub fn plan_backfill_scoped_with(
                 PartitionChange::Full
             };
 
+            // `d` is rebuilt now, so its volatile columns change too, though nothing it
+            // read reaches them: `y + random() as c` is redrawn when only `x` changed.
             let cols_entry = changed_cols.entry(d.clone()).or_default();
-            let cols_grew = new_changed.iter().any(|c| !cols_entry.contains(c));
-            cols_entry.extend(new_changed.iter().cloned());
+            let volatile = redrawn(project, &d, &mut redrawn_by);
+            let rebuilt: BTreeSet<String> = new_changed.iter().cloned().chain(volatile).collect();
+            let cols_grew = rebuilt.iter().any(|c| !cols_entry.contains(c));
+            cols_entry.extend(rebuilt);
 
             let part_entry = part
                 .entry(d.clone())
@@ -794,6 +881,98 @@ mod tests {
         changed.insert("u".to_string(), BTreeSet::from(["a".to_string()]));
         let plan = plan_backfill(&p, &changed);
         assert!(plan.models.contains(&"d".to_string()));
+    }
+
+    // up(x, y) -> stg(x <- up.x, c = y + random() <- up.y) -> reads_x, reads_c
+    fn volatile_sample() -> Project {
+        Project::from_models([
+            model("up", &[], vec![col("x", &[]), col("y", &[])]),
+            model(
+                "stg",
+                &["up"],
+                vec![
+                    col("x", &[("up", "x")]),
+                    col("c", &[("up", "y")]).with_volatile(true),
+                ],
+            ),
+            model("reads_x", &["stg"], vec![col("x", &[("stg", "x")])]),
+            model("reads_c", &["stg"], vec![col("c", &[("stg", "c")])]),
+        ])
+    }
+
+    #[test]
+    fn a_rebuilt_model_changes_its_volatile_columns() {
+        let p = volatile_sample();
+        // Only up.x changed: stg is rebuilt through x, and redraws c on the way.
+        let changed = BTreeMap::from([("up".to_string(), BTreeSet::from(["x".to_string()]))]);
+        let plan = plan_backfill(&p, &changed);
+        assert_eq!(plan.models, ["up", "stg", "reads_c", "reads_x"]);
+        assert_eq!(
+            plan.reasons["reads_c"],
+            BackfillReason::Downstream {
+                because_of: "stg".into(),
+                via_columns: vec!["c".into()],
+            }
+        );
+        // The reason names what reached stg, not what its rebuild redrew.
+        assert_eq!(
+            plan.reasons["stg"],
+            BackfillReason::Downstream {
+                because_of: "up".into(),
+                via_columns: vec!["x".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn a_directly_changed_model_changes_its_volatile_columns() {
+        let p = volatile_sample();
+        // An edit proven to change x alone still rebuilds stg, so c is redrawn.
+        let changed = BTreeMap::from([("stg".to_string(), BTreeSet::from(["x".to_string()]))]);
+        assert_eq!(
+            plan_backfill(&p, &changed).models,
+            ["stg", "reads_c", "reads_x"]
+        );
+        // So does a rebuild that changes no column at all (a renamed model).
+        let changed = BTreeMap::from([("stg".to_string(), BTreeSet::new())]);
+        assert_eq!(plan_backfill(&p, &changed).models, ["stg", "reads_c"]);
+    }
+
+    #[test]
+    fn a_rebuild_redraws_what_it_reads_from_a_volatile_view() {
+        // up(x) and v(c = random()) -> t(x <- up.x, c <- v.c) -> reads_tc(c <- t.c)
+        let project = |v: Materialization| {
+            Project::from_models([
+                model("up", &[], vec![col("x", &[])]),
+                Model {
+                    materialization: v,
+                    ..model("v", &[], vec![col("c", &[]).with_volatile(true)])
+                },
+                model(
+                    "t",
+                    &["up", "v"],
+                    vec![col("x", &[("up", "x")]), col("c", &[("v", "c")])],
+                ),
+                model("reads_tc", &["t"], vec![col("c", &[("t", "c")])]),
+            ])
+        };
+        let changed = BTreeMap::from([("up".to_string(), BTreeSet::from(["x".to_string()]))]);
+        // Rebuilding t reads the view again, which draws again.
+        let view = project(Materialization::View);
+        assert_eq!(
+            plan_backfill(&view, &changed).models,
+            ["up", "t", "reads_tc"]
+        );
+        // A table keeps the draw it was built with.
+        let table = project(Materialization::Table);
+        assert_eq!(plan_backfill(&table, &changed).models, ["up", "t"]);
+    }
+
+    #[test]
+    fn a_volatile_column_changes_nothing_while_its_model_is_not_rebuilt() {
+        let p = volatile_sample();
+        let changed = BTreeMap::from([("reads_x".to_string(), BTreeSet::from(["x".to_string()]))]);
+        assert_eq!(plan_backfill(&p, &changed).models, ["reads_x"]);
     }
 
     fn incremental(name: &str, deps: &[&str], cols: Vec<Column>) -> Model {

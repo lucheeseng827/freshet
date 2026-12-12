@@ -4,9 +4,12 @@
 //! `"db"."s"."<alias>"` for models and seeds, `"raw"."<source>"."<table>"` for sources.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use freshet_core::{plan_backfill, ColumnRef};
-use freshet_dbt::{explain, Artifacts, DbtProject, ExplainReport, Lineage, Manifest, RunResults, SqlBasis};
+use freshet_dbt::{
+    explain, explain_against, Artifacts, DbtProject, ExplainReport, Lineage, Manifest, RunResults, SqlBasis,
+};
 use serde_json::{json, Map, Value};
 
 const PKG: &str = "pkg";
@@ -60,6 +63,8 @@ struct Dbt {
     nodes: Map<String, Value>,
     sources: Map<String, Value>,
     macros: Map<String, Value>,
+    /// User-defined functions (dbt 1.11 and later), as `dbt compile` writes them.
+    functions: Map<String, Value>,
     /// `metadata.adapter_type`: the warehouse the manifest was compiled for.
     adapter: Option<&'static str>,
 }
@@ -99,19 +104,45 @@ impl Dbt {
         self.macros.insert(id.to_string(), json!({"macro_sql": sql, "depends_on": {"macros": calls}}));
         self
     }
+    /// A scalar SQL function, its `volatility` as the project configures it: a node as
+    /// dbt 1.11.17 writes one into `manifest.json`'s `functions`.
+    fn function(mut self, name: &str, volatility: Option<&str>) -> Self {
+        let id = format!("function.{PKG}.{name}");
+        self.functions.insert(
+            id.clone(),
+            json!({
+                "unique_id": id, "resource_type": "function", "name": name, "package_name": PKG,
+                "alias": name, "database": "db", "schema": "s", "relation_name": null, "language": "sql",
+                "raw_code": "n * 2", "config": {"volatility": volatility, "type": "scalar"},
+                "depends_on": {"macros": [], "nodes": []},
+                "checksum": {"name": "sha256", "checksum": name},
+            }),
+        );
+        self
+    }
+    /// [`Dbt::function`], its `type` (`scalar`, `aggregate` or `table`) as the project
+    /// configures it.
+    fn function_of_type(self, name: &str, volatility: Option<&str>, ty: &str) -> Self {
+        let mut dbt = self.function(name, volatility);
+        dbt.functions[&format!("function.{PKG}.{name}")]["config"]["type"] = json!(ty);
+        dbt
+    }
     fn on(mut self, adapter: &'static str) -> Self {
         self.adapter = Some(adapter);
         self
     }
-    fn manifest(&self) -> Manifest {
-        serde_json::from_value(json!({
+    fn manifest_json(&self) -> Value {
+        json!({
             "metadata": {
                 "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
                 "adapter_type": self.adapter,
             },
             "nodes": self.nodes, "sources": self.sources, "macros": self.macros,
-        }))
-        .expect("a manifest")
+            "functions": self.functions,
+        })
+    }
+    fn manifest(&self) -> Manifest {
+        serde_json::from_value(self.manifest_json()).expect("a manifest")
     }
     fn project(&self) -> DbtProject {
         DbtProject::build(&self.manifest())
@@ -324,6 +355,167 @@ fn an_edit_to_one_expression_rebuilds_only_what_reads_that_column() {
     let r = compare(&before, &after);
     assert_eq!(r.comparison.as_ref().unwrap().changed[0].columns, Some(vec!["amount".to_string()]));
     assert_eq!(rebuilt(&r), vec!["stg", "mart_amounts"]);
+}
+
+#[test]
+fn an_edit_to_one_expression_still_redraws_a_volatile_column_of_its_model() {
+    let draws = |stg_sql: &str| {
+        stg_and_marts(stg_sql)
+            .model(M::new("mart_draws", "select draw from \"db\".\"s\".\"stg\"").reads(&[&uid("stg")]))
+    };
+    let before = draws("select id, amount, random() as draw from \"raw\".\"app\".\"orders\"");
+    let after = draws("select id, amount * 100 as amount, random() as draw from \"raw\".\"app\".\"orders\"");
+    let r = compare(&before, &after);
+    assert_eq!(r.comparison.as_ref().unwrap().changed[0].columns, Some(vec!["amount".to_string()]));
+    assert_eq!(rebuilt(&r), vec!["stg", "mart_amounts", "mart_draws"]);
+}
+
+/// A dbt function is volatile unless it says it is `deterministic`: compiled SQL calls
+/// it by its relation name, and an edit to another column of the model still redraws
+/// the column that calls it, so what reads that column rebuilds too.
+#[test]
+fn a_function_dbt_does_not_call_deterministic_redraws_the_column_calling_it() {
+    let rebuilt_by_an_edit = |volatility: Option<&str>| {
+        let stg = |amount: &str| {
+            let sql = format!(
+                "select id, {amount} as amount, \"db\".\"s\".\"bucket\"(id) as bucket from \"raw\".\"app\".\"orders\""
+            );
+            let draws = M::new("mart_buckets", "select bucket from \"db\".\"s\".\"stg\"").reads(&[&uid("stg")]);
+            stg_and_marts(&sql).function("bucket", volatility).model(draws)
+        };
+        rebuilt(&compare(&stg("amount"), &stg("amount * 100")))
+    };
+    let with_buckets = ["stg", "mart_amounts", "mart_buckets"];
+    assert_eq!(rebuilt_by_an_edit(Some("non-deterministic")), with_buckets);
+    assert_eq!(rebuilt_by_an_edit(Some("stable")), with_buckets);
+    assert_eq!(rebuilt_by_an_edit(None), with_buckets, "unsaid, it may be volatile, as PostgreSQL's default is");
+    assert_eq!(rebuilt_by_an_edit(Some("deterministic")), ["stg", "mart_amounts"]);
+}
+
+#[test]
+fn model_level_lineage_keeps_which_columns_are_volatile() {
+    let dbt = Dbt::default()
+        .model(M::new("a", "select 1 as x"))
+        .model(M::new("b", "select 2 as y"))
+        .model(
+            M::new("ab", "select a.x, now() as loaded_at from \"db\".\"s\".\"a\" a cross join \"db\".\"s\".\"b\" b")
+                .reads(&[&uid("a"), &uid("b")]),
+        );
+    let p = dbt.project();
+    assert!(model_level_reason(&p, "ab").contains("CROSS JOIN"));
+    let volatile: Vec<&str> = p.project.get("ab").unwrap().volatile_columns().collect();
+    assert_eq!(volatile, ["loaded_at"]);
+}
+
+/// `stg` (`id`, `amount`) and its marts, then `parts`, calling `spread(amount)` beside
+/// `id`, and `part_ids`, reading only `parts.id`.
+fn spreading(stg_amount: &str, call: &str) -> Dbt {
+    stg_and_marts(&format!("select id, {stg_amount} as amount from \"raw\".\"app\".\"orders\""))
+        .model(M::new("parts", &format!("select id, {call} as part from \"db\".\"s\".\"stg\"")).reads(&[&uid("stg")]))
+        .model(M::new("part_ids", "select id from \"db\".\"s\".\"parts\"").reads(&[&uid("parts")]))
+}
+
+const SPREAD: &str = "\"db\".\"s\".\"spread\"(amount)";
+
+/// A dbt function whose `type` is `table` returns rows: called in a select list, it
+/// decides how many rows the model has, so the columns beside it read what it reads,
+/// and an edit to the call is an edit to every column of its model.
+#[test]
+fn a_table_function_of_the_project_decides_the_rows_of_the_columns_beside_it() {
+    let rebuilt_by = |ty: &str, before: (&str, &str), after: (&str, &str)| {
+        let side = |(amount, call)| spreading(amount, call).function_of_type("spread", Some("deterministic"), ty);
+        rebuilt(&compare(&side(before), &side(after)))
+    };
+    let an_edit_to_what_it_reads = (("amount", SPREAD), ("amount * 100", SPREAD));
+    let (before, after) = an_edit_to_what_it_reads;
+    assert_eq!(rebuilt_by("scalar", before, after), ["stg", "mart_amounts", "parts"]);
+    assert_eq!(rebuilt_by("table", before, after), ["stg", "mart_amounts", "parts", "part_ids"]);
+    let an_edit_to_the_call = ("amount", "\"db\".\"s\".\"spread\"(amount + 1)");
+    assert_eq!(rebuilt_by("scalar", before, an_edit_to_the_call), ["parts"]);
+    assert_eq!(rebuilt_by("TABLE", before, an_edit_to_the_call), ["parts", "part_ids"]);
+}
+
+/// A dbt project on disk, for [`explain_against`]: `target/manifest.json` from `now`,
+/// `state/manifest.json` from `then`, and `freshet.json` beside them when `declared`
+/// is some. Removed when dropped.
+struct OnDisk(PathBuf);
+
+impl OnDisk {
+    fn new(test: &str, then: &Dbt, now: &Dbt, declared: Option<&str>) -> Self {
+        let root = std::env::temp_dir().join(format!("freshet-dbt-scenarios-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, dbt) in [("target", now), ("state", then)] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("manifest.json"), dbt.manifest_json().to_string()).unwrap();
+        }
+        if let Some(declared) = declared {
+            std::fs::write(root.join("freshet.json"), declared).unwrap();
+        }
+        OnDisk(root)
+    }
+    fn explain(&self, dir: &Path) -> anyhow::Result<ExplainReport> {
+        explain_against(dir, Some(&self.0.join("state")))
+    }
+}
+
+impl Drop for OnDisk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A function created outside dbt (by a migration, an extension) is not in the
+/// manifest: a `freshet.json` beside `dbt_project.yml` declares it, read from the
+/// project's root or its `target` directory alike.
+#[test]
+fn a_freshet_json_declares_the_functions_dbt_did_not_create() {
+    let (then, now) = (spreading("amount", SPREAD), spreading("amount * 100", SPREAD));
+    let undeclared = OnDisk::new("undeclared", &then, &now, None);
+    let r = undeclared.explain(&undeclared.0).unwrap();
+    assert_eq!(rebuilt(&r), ["stg", "mart_amounts", "parts"]);
+    assert_eq!(r.artifacts.declarations, None);
+
+    let declared = OnDisk::new("declared", &then, &now, Some(r#"{"set_returning_functions": ["Spread"]}"#));
+    for dir in [declared.0.clone(), declared.0.join("target")] {
+        let r = declared.explain(&dir).unwrap();
+        assert_eq!(rebuilt(&r), ["stg", "mart_amounts", "parts", "part_ids"], "{}", dir.display());
+        let path = r.artifacts.declarations.as_deref().expect("the report names the file it read");
+        let same = |p: &Path| std::fs::canonicalize(p).unwrap();
+        assert_eq!(same(Path::new(path)), same(&declared.0.join("freshet.json")));
+        assert!(r.render_text().contains(&format!("functions declared outside dbt: {path}")));
+    }
+
+    // A volatile one: the column calling it is redrawn whenever its model rebuilds.
+    let bucketing = |amount: &str| {
+        let sql =
+            format!("select id, {amount} as amount, \"db\".\"s\".\"bucket\"(id) as b from \"raw\".\"app\".\"orders\"");
+        stg_and_marts(&sql).model(M::new("mart_b", "select b from \"db\".\"s\".\"stg\"").reads(&[&uid("stg")]))
+    };
+    let (then, now) = (bucketing("amount"), bucketing("amount * 100"));
+    for (declared, expected) in [
+        (None, &["stg", "mart_amounts"][..]),
+        (Some(r#"{"volatile_functions": ["analytics.bucket"]}"#), &["stg", "mart_amounts", "mart_b"][..]),
+    ] {
+        let disk = OnDisk::new("volatile", &then, &now, declared);
+        assert_eq!(rebuilt(&disk.explain(&disk.0).unwrap()), expected, "{declared:?}");
+    }
+}
+
+/// `freshet.json` is read strictly: a misspelled list would otherwise be a project that
+/// declares nothing, and a dbt project's warehouse is its manifest's adapter.
+#[test]
+fn a_freshet_json_with_a_warehouse_an_unknown_field_or_an_empty_name_is_refused() {
+    let dbt = stg_and_marts("select id, amount from \"raw\".\"app\".\"orders\"");
+    for (test, declared, says) in [
+        ("warehouse", r#"{"warehouse": "postgres"}"#, "metadata.adapter_type"),
+        ("misspelled", r#"{"volatile_function": ["f"]}"#, "unknown field `volatile_function`"),
+        ("empty", r#"{"set_returning_functions": [" "]}"#, "an empty name in `set_returning_functions`"),
+        ("not_json", "volatile_functions: [f]", "parsing"),
+    ] {
+        let disk = OnDisk::new(test, &dbt, &dbt, Some(declared));
+        let err = format!("{:#}", disk.explain(&disk.0).unwrap_err());
+        assert!(err.contains(says) && err.contains("freshet.json"), "{test}: {err}");
+    }
 }
 
 /// The adapter is the warehouse, and decides how names are read: on Postgres, a model

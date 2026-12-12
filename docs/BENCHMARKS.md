@@ -5,9 +5,9 @@
 > time whole processes — Freshet's CLI beside dbt-core, dbt v2 and SQLMesh — on one
 > exported topology (`scripts/compare.sh`). And one kind of answer that is not timed
 > at all: **plan quality**, which models a plan rebuilds against the models that
-> really change, across lineage densities. Nothing is extrapolated. Every comparison
-> and quality number below is printed from a committed file in `results/`, which a
-> test holds to its raw repetitions or to the code.
+> really change, across lineage densities and after a code edit. Nothing is
+> extrapolated. Every comparison and quality number below is printed from a committed
+> file in `results/`, which a test holds to its raw repetitions or to the code.
 
 ## Reproduce
 
@@ -22,9 +22,9 @@ cargo bench -p freshet-bench --bench freshet_bench -- plan_warm \
 # plan quality across lineage densities (exact, and also a test)
 cargo run -p freshet-bench --bin freshet-bench-quality -- --table results/quality-sweep.json
 
-# the weekly gate, locally (~20 min on 4 cores)
-scripts/compare.sh --only freshet --sizes 80x128,625x160 --out weekly.json
-target/release/freshet-bench-manifest --gate weekly.json
+# the scheduled gate, locally (~20 min on 4 cores)
+scripts/compare.sh --only freshet --sizes 80x128,625x160 --out gate.json
+target/release/freshet-bench-manifest --gate gate.json
 ```
 
 `freshet-bench` sits outside `default-members`, so `criterion` never enters the
@@ -121,7 +121,7 @@ edited plan's is 0.24 s.
 one-model edit at 100,000 models within 10 s — "100k < 10s" from the roadmap's
 targets to beat. The median is 9.976 s, 24 ms under, and that row's own MAD is
 240 ms: on this host the budget holds at the median and would not hold on a slower
-minute. That is why it is a weekly gate on a runner rather than a sentence on this
+minute. That is why it is a scheduled gate on a runner rather than a sentence on this
 page.
 
 **Scaling is mildly super-linear, and inside the rule.** Per model, 100,000 models
@@ -200,11 +200,12 @@ project, five times each, settles it: `graph` 7.97 s and 7.03 s, the edited plan
 was slower during run E's 100,000-model rung. The budget stands on run D, and the
 gate's verdict on run E is published as it came out.
 
-## The weekly gate
+## The scheduled gate
 
-Every Sunday (and on demand) a GitHub-hosted runner runs `scripts/compare.sh --only freshet --sizes
-80x128,625x160` and `freshet-bench-manifest --gate` over what it wrote. The job fails
-on any of three rules (`freshet_bench::gate::Rules::PUBLISHED`):
+On the 1st of every month (and on demand) a GitHub-hosted runner runs
+`scripts/compare.sh --only freshet --sizes 80x128,625x160` and
+`freshet-bench-manifest --gate` over what it wrote. It ran weekly until 2026-12-10.
+The job fails on any of three rules (`freshet_bench::gate::Rules::PUBLISHED`):
 
 | rule | holds when |
 |---|---|
@@ -215,9 +216,15 @@ on any of three rules (`freshet_bench::gate::Rules::PUBLISHED`):
 Both rungs run in the same job on the same runner, so a slow runner slows both and
 cancels out of the scaling ratio: that rule catches a super-linear regression on any
 machine. The budget does not cancel out — it is a 4-vCPU GitHub runner's; on run D's
-2.1 GHz host it holds by 1.4 s, on run C's by 24 ms. The run's manifest is kept with
-the job. Tests hold the committed runs C and D, and run B's two rungs, to the same
-rules, and the kept-trees run and run E's CLI rows to failing them. Plan *quality* is not timed, so it is not in the weekly job: the quality
+2.1 GHz host it holds by 1.4 s, on run C's by 24 ms. On GitHub's runners, the five
+weeks to 2026-12-06 took 4.8–6.9 s, each week on a different CPU. On 2026-12-12 the
+0.4.0 code took 6.37 s (MAD 30 ms) on a Xeon Platinum 8573C and passed every rule.
+That code is slower than 0.3.1's: on one 2.3 GHz host, in rotated rounds, the edit
+plans in 6.86 s where 0.3.1's took 5.62 s (medians of five). All of it came with the
+commit that marks volatile columns (5.64 s before it, 6.67 s with it), most of it in
+loading the project, whose analysis carries a volatile marker through every query.
+The run's manifest is kept with the job. Tests hold the committed runs C and D, and run B's two rungs, to the same
+rules, and the kept-trees run and run E's CLI rows to failing them. Plan *quality* is not timed, so it is not in the scheduled job: the quality
 sweep above is a test on every change.
 
 ## Plan quality across lineage densities
@@ -260,8 +267,21 @@ its join — never from the SQL the planner reads.
 | 4 | 2 | `c0` (key) | 5593 | 5593 | 5593 | 1.00 | 1.00 | 0 |
 | 4 | 2 | last (value) | 5593 | 1578 | 1578 | 0.28 | 1.00 | 0 |
 
+The same topology with every later model also reading one more model of the previous layer, only inside a subquery (`IN`, `EXISTS` and a correlated scalar column, in turn); **conservative** is the plan when a subquery proves nothing.
+
+| parents | columns read per parent | edited column | closure | changed (truth) | conservative | planned | planned / conservative | truth / planned | missed |
+|--:|--:|---|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 2 | `c0` (key) | 5156 | 4015 | 5156 | 4015 | 0.78 | 1.00 | 0 |
+| 1 | 2 | last (value) | 5156 | 1592 | 5156 | 1592 | 0.31 | 1.00 | 0 |
+| 1 | 8 | `c0` (key) | 5329 | 4663 | 5329 | 4663 | 0.88 | 1.00 | 0 |
+| 1 | 8 | last (value) | 5329 | 1989 | 5329 | 1989 | 0.37 | 1.00 | 0 |
+| 2 | 2 | `c0` (key) | 6012 | 5752 | 6012 | 5752 | 0.96 | 1.00 | 0 |
+| 2 | 2 | last (value) | 6012 | 1135 | 6012 | 1135 | 0.19 | 1.00 | 0 |
+| 4 | 2 | `c0` (key) | 6873 | 6856 | 6873 | 6856 | 1.00 | 1.00 | 0 |
+| 4 | 2 | last (value) | 6873 | 1599 | 6873 | 1599 | 0.23 | 1.00 | 0 |
+
 `results/quality-sweep.json`, regenerated by `freshet-bench-quality >
-results/quality-sweep.json`; `freshet-bench-quality --table` printed the table.
+results/quality-sweep.json`; `freshet-bench-quality --table` printed both tables.
 
 **How to read it.** `missed` is the column that matters: a model that changes and is
 not planned is left stale, and the test that pins this file fails as **unsound** the
@@ -274,15 +294,30 @@ whole closure), and up to all but the edited models where a value nobody downstr
 selects changes (two parents, one column each: 8 of 3,916). A change to a join key
 reaches every join below it, so its rows sit at 1.00 wherever there are joins.
 
+**Subqueries.** In the second table, a later model's subquery reads its model's
+`c0` and one other column, chosen at random: `IN` and `EXISTS` filter on them, so
+a change to either can change every column's rows, and the scalar subquery's
+column reads them. The **conservative** plan clears the lineage of every column a
+subquery feeds, the "may depend on anything this model reads" answer, and
+`plan_backfill` plans it. That is what the lineage released in 0.3.1 did: run on
+the one- and two-parent points that read two columns, it planned exactly the
+conservative counts. Here it is the whole closure, because two models in three
+filter through a subquery, and a filter nobody can read makes every column of the
+model uncertain. Reading the subquery in
+its own scope plans only what changes (`truth / planned` 1.00, none missed): from
+the conservative plan, an edited value column keeps between 19% and 37% of the
+rebuilds, an edited key between 78% and all of them.
+
 The test fails as a **regression** if any row's plan grows, and asks for the file
 to be regenerated if one shrinks, so the published numbers cannot overstate or
 understate the planner. It was checked against two deliberate breakages of the
 planner: dropping join keys from row lineage fails it as unsound (2,429 models
 missed), and making every column depend on all of its source's columns fails it as
-a regression. What the sweep does not exercise is filters: the generator writes no
-`WHERE`, `GROUP BY` or `QUALIFY`, and those row-deciding clauses are covered by the
-live-PostgreSQL oracle in CI instead, which executes random projects and checks
-every model whose rows changed was planned.
+a regression. What the sweep exercises little is filters: beyond its subqueries'
+`IN` and `EXISTS`, the generator writes no `WHERE`, `GROUP BY` or `QUALIFY`, and
+those row-deciding clauses are covered by the live-PostgreSQL oracle in CI instead,
+which executes random projects and checks every model whose rows changed was
+planned.
 
 Nor does it exercise edits that trip a planner rather than a topology: a misspelled,
 quoted or upper-cased reference, a reordered or renamed column, `select *` taking a
@@ -291,6 +326,92 @@ new column, a CTE named like a model. Those are the adversarial corpus's
 PostgreSQL, and each planner's plan must be that list plus the needless rebuilds the
 case records, so a plan that misses a model fails as unsound and one that grows fails
 as a regression, as here.
+
+### After a code edit: what the column proof saves
+
+The sweep changes a column's data. A code edit redefines a model, and then the
+question is which of its columns the edit reaches. Freshet's state keeps a digest of
+each model's query (`shapes`), and the column proof counts only the columns an edit
+reaches, matched by name. Without it, every column of a redefined model counts as
+changed, which is what the same planner does against a state that has no shapes. Each
+corpus case plans its edit both ways, through the JSON funnel the bindings call:
+
+| 36 cases | must rebuild | planned without the column proof | planned with it |
+|---|--:|--:|--:|
+| median per edit | 2 | 3 | 2 |
+| total | 62 | 98 | 70 |
+
+The cases where the two plans differ:
+
+| case | models | must rebuild | without the column proof | with it |
+|---|--:|--:|--:|--:|
+| `changed_column_only_filters` | 4 | 2 | 3 | 2 |
+| `column_inserted_read_by_position` | 5 | 2 | 4 | 2 |
+| `column_renamed` | 4 | 1 | 3 | 1 |
+| `cte_named_after_the_model_it_reads` | 5 | 3 | 4 | 3 |
+| `cte_shadows_a_model` | 5 | 2 | 3 | 2 |
+| `integer_division_widened` | 4 | 2 | 3 | 2 |
+| `model_renamed_and_edited` | 4 | 2 | 3 | 2 |
+| `qualified_name_in_another_schema` | 5 | 2 | 4 | 3 |
+| `quoted_reference` | 4 | 2 | 3 | 2 |
+| `read_only_in_a_subquery` | 5 | 3 | 4 | 3 |
+| `read_through_subqueries` | 5 | 2 | 4 | 2 |
+| `reference_in_upper_case` | 4 | 2 | 3 | 2 |
+| `reordered_columns` | 5 | 2 | 4 | 2 |
+| `reordered_columns_read_by_position` | 5 | 2 | 4 | 2 |
+| `star_grows_with_its_source` | 4 | 1 | 3 | 1 |
+| `star_grows_with_its_upstream` | 6 | 2 | 5 | 2 |
+| `typo_left_in_place` | 5 | 2 | 3 | 2 |
+| `whole_row_in_its_own_query` | 4 | 3 | 4 | 3 |
+| `whole_row_of_an_upstream` | 3 | 2 | 3 | 2 |
+| `widened_cast` | 4 | 2 | 3 | 2 |
+
+`results/corpus-column-diff.json`, pinned by
+`the_column_proof_shrinks_the_plan_after_a_code_edit`
+(`crates/freshet-embed/tests/corpus.rs`), which printed these tables;
+`FRESHET_WRITE_RESULTS=1 cargo test -p freshet-embed --test corpus column_proof`
+regenerates it.
+
+**How to read it.** The median edit plans 2 models with the proof and 3 without, and
+2 is what must rebuild. Over every case, the rebuilds beyond what changes fall from 36
+to 8. The 8 left are each recorded, with the reason, in their case's `over`. The proof
+only ever takes models out, and never one that must rebuild: the test fails if it adds
+one, if a model that must rebuild goes unplanned either way, or if the median or the
+total stops falling. The corpus is adversarial, not a sample: each case is an edit
+chosen because a planner could get it wrong, so these are not the savings on a typical
+project's history. In the 16 cases that plan the same both ways, the edit reaches
+nothing (a comment, whitespace), reaches every column of its model (a model renamed, a
+reference retargeted, a column that filters its model's own rows, a string its filter
+compares with, a column a set-returning call reads), moves columns that the model's only reader names by
+position, or is one the proof gives up on (a derived table's column list, a computed
+column renamed, names respelled where no warehouse is declared); each case records
+such a rebuild in its `over`, with the reason.
+
+**Through the core's facade.** `freshet-api`'s `BackfillPlanner`, the planner an
+embedder of the core links, plans as the funnel does when it is given this proof
+(`with_column_proof(freshet_embed::SqlColumnProof { .. })`): the proof fingerprints
+each model's parsed query, re-keys fingerprints written under another scheme, follows
+renames and narrows, and the facade commits its fingerprints and shapes.
+`the_core_facade_narrows_with_the_column_proof_plugged_in` plans every case through it
+with the proof and without it, each against the snapshot that planner committed for
+`before/`:
+
+| 36 cases | must rebuild | planned without the column proof | planned with it |
+|---|--:|--:|--:|
+| median per edit | 2 | 3 | 2 |
+| total | 62 | 113 | 70 |
+
+With the proof it plans exactly the funnel's models in every case, which the test
+checks. Without it, it fingerprints SQL text and follows no rename, so it plans 15
+more than the funnel without shapes does, in 6 cases: a comment, a keyword's case or
+a respelled name redefines `stg_orders` (`comment_only`, `quoted_identifiers`,
+`unquoted_identifier_case`, `whitespace_and_keyword_case`), and a renamed model is a
+new one whose readers are redefined (`model_renamed`, `model_renamed_in_a_chain`).
+
+Pinned in `results/corpus-column-diff-facade.json` by the same rules: the test fails if
+the proof adds a model, if a model that must rebuild goes unplanned either way, if the
+facade with the proof plans other than the funnel, or if the median or the total stops
+falling.
 
 ## Results — criterion
 
@@ -330,7 +451,7 @@ containerised Xeon, not a rate card.
 An 80× growth in model count costs 50% more per model, flattening at the top (44.0 →
 45.5 over the last 2×). Not the blow-up the problem statement attributes to dbt-core,
 and — at 10,240 in run A — 90× faster than dbt-core's own parse of the same files,
-but not flat, and this is the constant the weekly gate's scaling rule watches.
+but not flat, and this is the constant the scheduled gate's scaling rule watches.
 
 ### What the numbers actually say about the product
 
@@ -408,9 +529,10 @@ These remain roadmap; this page does not claim them.
   fails the build if a median stops matching its samples.
 * A full four-tool run on the merged planner (run A predates it; run B re-timed
   Freshet and one control tool). `scripts/compare.sh` does it in ~2.5 hours.
-* Bytes/sec per rung, and criterion's own `--save-baseline` diffs. The weekly gate
-  judges whole-process runs instead (see [The weekly gate](#the-weekly-gate)),
+* Bytes/sec per rung, and criterion's own `--save-baseline` diffs. The scheduled gate
+  judges whole-process runs instead (see [The scheduled gate](#the-scheduled-gate)),
   and its budget is a GitHub-hosted runner's, not a fixed host's.
-* The sweep's topology has no filters, so its precision says nothing about
-  `WHERE` / `GROUP BY` / `QUALIFY` lineage; the live-PostgreSQL oracle covers their
-  soundness, and nothing yet measures their precision.
+* Beyond its subquery points' `IN` and `EXISTS`, the sweep's topology has no filters,
+  so its precision says nothing about `WHERE` / `GROUP BY` / `QUALIFY` lineage; the
+  live-PostgreSQL oracle covers their soundness, and nothing yet measures their
+  precision.

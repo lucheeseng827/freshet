@@ -111,16 +111,221 @@ fn cte_flattens_to_real_upstreams() {
 }
 
 #[test]
-fn scalar_subquery_in_projection_is_conservative() {
-    let catalog = cat(&[("raw", &["a"]), ("other", &["k"])]);
+fn a_scalar_subquery_reads_what_it_returns() {
+    let catalog = cat(&[("raw", &["a"]), ("other", &["k", "j"])]);
     let sql = "select a, (select max(k) from other) as m from raw";
     let l = analyze(sql, &known(&["raw", "other"]), &catalog).unwrap();
-    // `m` involves a subquery → empty upstream (conservative). `a` still precise.
     assert_eq!(refs(col(&l.columns, "a")), vec![("raw".into(), "a".into())]);
-    assert!(
-        col(&l.columns, "m").upstream.is_empty(),
-        "subquery column must be conservative"
+    // `m` is `other.k`'s maximum, once per row of `raw`: `raw.a` carries those rows.
+    // `other.j` decides nothing.
+    assert_eq!(
+        refs(col(&l.columns, "m")),
+        vec![("other".into(), "k".into()), ("raw".into(), "a".into())]
     );
+}
+
+#[test]
+fn a_correlated_subquery_reads_the_columns_it_correlates_on() {
+    let catalog = cat(&[
+        ("customers", &["id", "name"]),
+        ("orders", &["id", "customer_id", "amount", "note"]),
+    ]);
+    let sql = "select c.name, (select sum(o.amount) from orders o where o.customer_id = c.id) \
+               as total from customers c";
+    let l = analyze(sql, &known(&["customers", "orders"]), &catalog).unwrap();
+    assert_eq!(
+        refs(col(&l.columns, "total")),
+        vec![
+            ("customers".into(), "id".into()),
+            ("orders".into(), "amount".into()),
+            ("orders".into(), "customer_id".into()),
+        ]
+    );
+    assert_eq!(
+        refs(col(&l.columns, "name")),
+        vec![("customers".into(), "name".into())]
+    );
+}
+
+#[test]
+fn in_and_exists_decide_rows_by_what_they_read() {
+    let catalog = cat(&[("a", &["id", "x"]), ("b", &["id", "flag", "other"])]);
+    let models = known(&["a", "b"]);
+    let semi = analyze(
+        "select a.x from a where a.id in (select id from b where b.flag)",
+        &models,
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        refs(col(&semi.columns, "x")),
+        vec![
+            ("a".into(), "id".into()),
+            ("a".into(), "x".into()),
+            ("b".into(), "flag".into()),
+            ("b".into(), "id".into()),
+        ]
+    );
+    // `exists` asks only whether rows come back: the select list reads nothing.
+    let exists = analyze(
+        "select a.x from a where exists (select b.other from b where b.id = a.id)",
+        &models,
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        refs(col(&exists.columns, "x")),
+        vec![
+            ("a".into(), "id".into()),
+            ("a".into(), "x".into()),
+            ("b".into(), "id".into()),
+        ]
+    );
+    // A function in the select list may be set-returning — one this analysis does
+    // not know by name makes zero or more rows from what it reads — so `exists`
+    // reads that too, with or without a FROM.
+    for sql in [
+        "select a.x from a where exists (select my_srf(b.other) from b where b.id = a.id)",
+        "select a.x from a where exists (select my_srf((select max(other) from b)))",
+    ] {
+        let l = analyze(sql, &models, &catalog).unwrap();
+        let got = refs(col(&l.columns, "x"));
+        assert!(
+            got.contains(&("b".into(), "other".into())),
+            "`{sql}` must read b.other, got {got:?}"
+        );
+    }
+    // With nothing filtering it, `exists` still reads which rows `b` has.
+    let any = analyze(
+        "select a.x from a where not exists (select 1 from b)",
+        &models,
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        refs(col(&any.columns, "x")),
+        vec![("a".into(), "x".into()), ("b".into(), "id".into())]
+    );
+}
+
+#[test]
+fn a_name_resolves_in_the_nearest_scope_that_has_it() {
+    let catalog = cat(&[("a", &["k", "v"]), ("b", &["k", "v"]), ("c", &["kk"])]);
+    let models = known(&["a", "b", "c"]);
+    // The subquery's own `a` is `b`: the outer `a` is hidden.
+    let shadowed = analyze(
+        "select (select max(a.v) from b a) as m from a",
+        &models,
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        refs(col(&shadowed.columns, "m")),
+        vec![("a".into(), "k".into()), ("b".into(), "v".into())]
+    );
+    // Unqualified: `kk` is not `b`'s, so it is the enclosing SELECT's.
+    let unqualified = analyze(
+        "select (select max(v) from b where k = kk) as m from c",
+        &models,
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        refs(col(&unqualified.columns, "m")),
+        vec![
+            ("b".into(), "k".into()),
+            ("b".into(), "v".into()),
+            ("c".into(), "kk".into()),
+        ]
+    );
+    // Two levels down, a name still reaches the outermost SELECT.
+    let nested = analyze(
+        "select (select max(b.v) from b where exists (select 1 from c where c.kk = a.k)) as m \
+         from a",
+        &models,
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        refs(col(&nested.columns, "m")),
+        vec![
+            ("a".into(), "k".into()),
+            ("b".into(), "v".into()),
+            ("c".into(), "kk".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_subquery_that_cannot_be_proven_stays_conservative() {
+    let catalog = cat(&[("a", &["k", "v"]), ("b", &["k", "v"]), ("opaque_src", &[])]);
+    let models = known(&["a", "b"]);
+    for sql in [
+        // A name neither the subquery nor the SELECT around it has.
+        "select (select max(v) from b where k = nowhere) as m from a",
+        // An unqualified name, while a source of unknown columns could hold it.
+        "select (select max(v) from opaque_src where k = 1) as m from a",
+        // `*` over a source of unknown columns.
+        "select (select count(*) from (select * from opaque_src) s) as m from a",
+        // `s.k`: no source is `s`, and `b` has a column `s` it could be a field of.
+        "select (select max(s.k) from (select k as s, v from b) t) as m from a",
+        // A LATERAL subquery resolves only against its own FROM.
+        "select (select max(l.w) from b, lateral (select a.v as w) l) as m from a",
+        // A function's subquery argument is not analyzed.
+        "select (select max(v) from b) + array_length(array(select k from b), 1) as m from a",
+        // `public.a.v` names the table `a`, which an alias hides: it is the outer
+        // `a`, not the inner `b` called `a`. A name of three parts proves nothing.
+        "select (select public.a.v from b a limit 1) as m from public.a",
+    ] {
+        let l = analyze(sql, &models, &catalog).unwrap();
+        assert!(
+            col(&l.columns, "m").upstream.is_empty(),
+            "`{sql}` must be conservative, got {:?}",
+            refs(col(&l.columns, "m"))
+        );
+    }
+}
+
+#[test]
+fn a_change_a_subquery_does_not_read_rebuilds_nothing_through_it() {
+    let p = project(
+        &[("src_a", &["id", "x"]), ("src_b", &["id", "flag", "note"])],
+        &[
+            ("a", "select id, x from src_a"),
+            ("b", "select id, flag, note from src_b"),
+            (
+                "semi",
+                "select a.x from a where a.id in (select id from b where flag)",
+            ),
+            (
+                "scalar",
+                "select a.id, (select count(*) from b where b.id = a.id) as n from a",
+            ),
+            (
+                "exists",
+                "select a.x from a where exists (select 1 from b where b.id = a.id)",
+            ),
+        ],
+    );
+    let changed = |cols: &[&str]| {
+        plan_backfill(
+            &p,
+            &BTreeMap::from([(
+                "b".to_string(),
+                cols.iter().map(|c| c.to_string()).collect(),
+            )]),
+        )
+        .models
+    };
+    // `note` reaches none of them.
+    assert_eq!(changed(&["note"]), vec!["b".to_string()]);
+    // `id` reaches all three; `flag` only the one that filters on it.
+    for reader in ["semi", "scalar", "exists"] {
+        assert!(changed(&["id"]).contains(&reader.to_string()), "{reader}");
+    }
+    assert!(changed(&["flag"]).contains(&"semi".to_string()));
+    assert!(!changed(&["flag"]).contains(&"scalar".to_string()));
+    assert!(!changed(&["flag"]).contains(&"exists".to_string()));
 }
 
 #[test]
@@ -629,6 +834,72 @@ fn a_set_returning_function_in_the_projection_decides_the_rows() {
             "{srf}: `id` repeats once per element of `tags`"
         );
     }
+}
+
+#[test]
+fn a_declared_set_returning_function_in_the_projection_decides_the_rows() {
+    let catalog = cat(&[("up", &["x", "y"])]);
+    let lineage = |sql: &str, reading: Reading| {
+        analyze_with(sql, &known(&["up"]), &catalog, reading).unwrap()
+    };
+    let sql = "select x, analytics.draw_rows(y) as d from up";
+    // Undeclared, a function of the project's own reads as one of one value: `x`
+    // reads `x` alone.
+    let undeclared = lineage(sql, Reading::new(Folding::AsWritten));
+    assert_eq!(
+        refs(col(&undeclared.columns, "x")),
+        [("up".into(), "x".into())]
+    );
+    // Declared, `x` repeats once per row it returns for `y`.
+    let reading =
+        || Reading::new(Folding::AsWritten).with_set_returning_functions(["ANALYTICS.Draw_Rows"]);
+    let declared = lineage(sql, reading());
+    assert_eq!(
+        refs(col(&declared.columns, "x")),
+        [("up".into(), "x".into()), ("up".into(), "y".into())]
+    );
+    // Inside another call too, and in a CTE whose reader keeps only `x`.
+    let nested = "with s as (select x, coalesce(draw_rows(y), 0) as d from up) select x from s";
+    assert_eq!(
+        refs(col(&lineage(nested, reading()).columns, "x")),
+        [("up".into(), "x".into()), ("up".into(), "y".into())]
+    );
+    // A function of another name stays one of one value.
+    let other = lineage("select x, draw_row(y) as d from up", reading());
+    assert_eq!(refs(col(&other.columns, "x")), [("up".into(), "x".into())]);
+    // Declared volatile too, it draws other rows on every rebuild: every column.
+    let both = reading().with_volatile_functions(["draw_rows"]);
+    let volatile: Vec<String> = lineage(sql, both)
+        .columns
+        .iter()
+        .filter(|c| c.volatile)
+        .map(|c| c.name.clone())
+        .collect();
+    assert_eq!(volatile, ["x", "d"]);
+}
+
+#[test]
+fn a_build_declaring_a_set_returning_function_rebuilds_its_siblings_readers() {
+    let models = pairs(&[
+        ("a", "select x, y from up"),
+        ("stg", "select x, draw_rows(y) as d from a"),
+        ("reads_x", "select x from stg"),
+    ]);
+    let sources = cat(&[("up", &["x", "y"])]);
+    let build = |reading: Reading| {
+        build_project_taking(&models, &sources, None, reading, |_, _| {})
+            .unwrap()
+            .project
+    };
+    // `a.y` changes: how many rows `stg` has for each `x` may too.
+    let changed = BTreeMap::from([("a".to_string(), BTreeSet::from(["y".to_string()]))]);
+    let undeclared = build(Reading::new(Folding::AsWritten));
+    assert_eq!(plan_backfill(&undeclared, &changed).models, ["a", "stg"]);
+    let declared = build(Reading::new(Folding::Lower).with_set_returning_functions(["draw_rows"]));
+    assert_eq!(
+        plan_backfill(&declared, &changed).models,
+        ["a", "stg", "reads_x"]
+    );
 }
 
 // ---- undeclared tables: a typo'd reference is not an external table ----------
@@ -1401,4 +1672,295 @@ fn star_options_read_names_as_the_warehouse_does() {
         [("stg".into(), "other".into())]
     );
     assert_eq!(names(&pg.project, "renamed"), ["id", "v", "other"]);
+}
+
+// ---- volatile functions ------------------------------------------------------
+
+/// The names of `sql`'s volatile columns, over `up(x, y)`.
+fn volatile_over_up(sql: &str) -> Vec<String> {
+    let catalog = cat(&[("up", &["x", "y"])]);
+    let l = analyze(sql, &known(&["up"]), &catalog).unwrap();
+    l.columns
+        .iter()
+        .filter(|c| c.volatile)
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+#[test]
+fn a_column_that_calls_a_volatile_function_is_volatile() {
+    let catalog = cat(&[("up", &["x", "y"])]);
+    let sql = "select x, y + random() as c, coalesce(y, now()) as t, \
+               current_timestamp as loaded_at, gen_random_uuid() as id from up";
+    let l = analyze(sql, &known(&["up"]), &catalog).unwrap();
+    let volatile: Vec<&str> = l
+        .columns
+        .iter()
+        .filter(|c| c.volatile)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(volatile, ["c", "t", "loaded_at", "id"]);
+    // The call is no column: what the column reads is unchanged.
+    assert_eq!(refs(col(&l.columns, "c")), [("up".into(), "y".into())]);
+    assert_eq!(
+        refs(col(&l.columns, "loaded_at")),
+        [("up".into(), "x".into())]
+    );
+}
+
+#[test]
+fn volatility_travels_where_a_value_goes() {
+    // Through a CTE, a derived table, a scalar subquery and a union branch; a sibling
+    // that reads none of it stays deterministic.
+    assert_eq!(
+        volatile_over_up("with s as (select x, random() as r from up) select x, r from s"),
+        ["r"]
+    );
+    assert_eq!(
+        volatile_over_up("select d.r from (select x, random() as r from up) d"),
+        ["r"]
+    );
+    assert_eq!(
+        volatile_over_up("select x, (select max(y) from up where random() > 0.5) as m from up"),
+        ["m"]
+    );
+    assert_eq!(
+        volatile_over_up("select x as a, y as b from up union all select random(), y from up"),
+        ["a"]
+    );
+    // How many rows a volatile column has is not volatile.
+    assert!(
+        volatile_over_up("select count(*) as n from (select random() as r from up) s").is_empty()
+    );
+}
+
+#[test]
+fn a_volatile_choice_of_rows_makes_every_column_volatile() {
+    assert_eq!(
+        volatile_over_up("select x, y from up where random() < 0.5"),
+        ["x", "y"]
+    );
+    assert_eq!(
+        volatile_over_up("select x from up where y > current_date - 7"),
+        ["x"]
+    );
+    assert_eq!(
+        volatile_over_up("select x from up order by random() limit 10"),
+        ["x"]
+    );
+    assert_eq!(
+        volatile_over_up("select x from up limit floor(random() * 10)"),
+        ["x"]
+    );
+    assert_eq!(
+        volatile_over_up("select x from up join (select random() as r) s on s.r < 0.5"),
+        ["x"]
+    );
+    // Order alone keeps the same rows.
+    assert!(volatile_over_up("select x from up order by random()").is_empty());
+}
+
+#[test]
+fn a_column_analysis_cannot_prove_is_volatile_when_the_query_calls_one() {
+    // A table function: nothing through it is proven, so neither is what `r` reads.
+    assert_eq!(
+        volatile_over_up("select t.v, random() as r from generate_series(1, 3) t(v)"),
+        ["v", "r"]
+    );
+    assert!(volatile_over_up("select t.v from generate_series(1, 3) t(v)").is_empty());
+}
+
+#[test]
+fn volatile_functions_by_name_and_form() {
+    for sql in [
+        "select RANDOM() as v from up",
+        "select pg_catalog.random() as v from up",
+        "select unix_timestamp() as v from up",
+        "select uuid_string() as v from up",
+        "select dbms_random.value() as v from up",
+        "select sysdate as v from up",
+        "select localtimestamp as v from up",
+        "select nextval('ids') as v from up",
+        "select currval('ids') as v from up",
+        "select uuidv7() as v from up",
+        "select array_shuffle(array[x, y]) as v from up",
+        // Today's age of `y`, which grows by a day every day.
+        "select age(y) as v from up",
+    ] {
+        assert_eq!(volatile_over_up(sql), ["v"], "{sql}");
+    }
+    for sql in [
+        "select unix_timestamp(y) as v from up",
+        "select uuid_string(x, y) as v from up",
+        "select age(x, y) as v from up",
+        "select x + y as v from up",
+        r#"select "sysdate" as v from (select x as sysdate from up) s"#,
+    ] {
+        assert!(volatile_over_up(sql).is_empty(), "{sql}");
+    }
+    // A bare word that is also a column keeps the column among what it reads.
+    let catalog = cat(&[("up", &["x", "sysdate"])]);
+    let l = analyze("select sysdate as v from up", &known(&["up"]), &catalog).unwrap();
+    assert!(l.columns[0].volatile);
+    assert_eq!(refs(&l.columns[0]), [("up".into(), "sysdate".into())]);
+}
+
+#[test]
+fn a_string_that_reads_the_clock_is_volatile() {
+    for sql in [
+        "select 'today'::date as v from up",
+        "select cast('NOW' as timestamp) as v from up",
+        "select timestamp 'now' as v from up",
+        "select date 'yesterday' as v from up",
+        "select timestamp with time zone 'tomorrow 10:00 UTC' as v from up",
+        "select ' Today '::varchar::date as v from up",
+        "select y - '10:00 today'::timestamp as v from up",
+        "select $$now$$::time as v from up",
+        "select E'tomorrow'::date as v from up",
+    ] {
+        assert_eq!(volatile_over_up(sql), ["v"], "{sql}");
+    }
+    // Compared with a date column, a string is read as a date without a cast, and the
+    // rows it keeps change every day.
+    assert_eq!(
+        volatile_over_up("select x from up where y >= 'today'"),
+        ["x"]
+    );
+    // The other special inputs are constants, as is a string that holds the word only
+    // inside another.
+    for sql in [
+        "select 'epoch'::timestamp as v from up",
+        "select 'infinity'::date as v from up",
+        "select 'allballs'::time as v from up",
+        "select date '2026-12-11' as v from up",
+        "select 'nowhere' as v from up",
+        "select to_char(y, 'Day') as v from up",
+        "select x from up where y >= current_setting('nowadays')::date",
+    ] {
+        assert!(volatile_over_up(sql).is_empty(), "{sql}");
+    }
+    // A label that only looks like the clock counts too: a rebuild too many.
+    assert_eq!(
+        volatile_over_up("select x, 'today' as label from up"),
+        ["label"]
+    );
+}
+
+#[test]
+fn a_folded_build_finds_volatile_functions_in_any_case() {
+    let sf = folded_build(
+        Folding::Upper,
+        &[("up", &["x"])],
+        &[("m", "select x, random() as r, current_date as d from up")],
+    );
+    let m = sf.project.get("m").unwrap();
+    let volatile: Vec<&str> = m.volatile_columns().collect();
+    assert_eq!(volatile, ["R", "D"]);
+}
+
+#[test]
+fn a_rebuild_redraws_a_volatile_column_its_change_did_not_reach() {
+    let models = pairs(&[
+        ("stg", "select x, y + random() as c from up"),
+        ("reads_x", "select x from stg"),
+        ("reads_c", "select c from stg"),
+    ]);
+    let project = build_project(&models, &cat(&[("up", &["x", "y"])])).unwrap();
+    // `stg` is redefined and proven to change `x` alone: `c` is redrawn anyway.
+    let changed = BTreeMap::from([("stg".to_string(), BTreeSet::from(["x".to_string()]))]);
+    assert_eq!(
+        plan_backfill(&project, &changed).models,
+        ["stg", "reads_c", "reads_x"]
+    );
+}
+
+/// The volatile columns of `sql` over `up(x, y)`, with `declared` declared volatile.
+fn volatile_declaring(sql: &str, declared: &[&str]) -> Vec<String> {
+    let catalog = cat(&[("up", &["x", "y"])]);
+    let reading =
+        Reading::new(Folding::AsWritten).with_volatile_functions(declared.iter().copied());
+    let l = analyze_with(sql, &known(&["up"]), &catalog, reading).unwrap();
+    l.columns
+        .iter()
+        .filter(|c| c.volatile)
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+#[test]
+fn a_declared_function_is_volatile_where_its_value_goes() {
+    let sql = "with s as (select x, analytics.draw(y) as d from up) select x, d, d + 1 as e from s";
+    // Undeclared, a function of the project's own reads as deterministic.
+    assert!(volatile_declaring(sql, &[]).is_empty());
+    assert_eq!(volatile_declaring(sql, &["analytics.draw"]), ["d", "e"]);
+    // What decides the rows: every column.
+    let filtered = "select x, y from up where draw(x) > 0";
+    assert_eq!(volatile_declaring(filtered, &["draw"]), ["x", "y"]);
+    // A function of another name stays deterministic.
+    assert!(volatile_declaring("select drawn(x) as d from up", &["draw"]).is_empty());
+}
+
+#[test]
+fn a_declared_function_matches_by_its_last_name_in_any_case() {
+    for (sql, declared) in [
+        (
+            "select ANALYTICS.DRAW(x) as v from up",
+            r#""analytics"."Draw""#,
+        ),
+        ("select other_schema.draw(x) as v from up", "analytics.draw"),
+        ("select draw(x) as v from up", "  Draw "),
+        (r#"select "my.fn"(x) as v from up"#, r#""my.fn""#),
+        ("select draw(x) as v from up", "db.analytics.draw"),
+    ] {
+        assert_eq!(
+            volatile_declaring(sql, &[declared]),
+            ["v"],
+            "{sql} declaring {declared}"
+        );
+    }
+    // An empty name matches nothing.
+    assert!(volatile_declaring("select draw(x) as v from up", &["", "  "]).is_empty());
+}
+
+#[test]
+fn a_volatile_function_read_as_a_table_draws_its_rows_again() {
+    let sql = "select r.v from draw_rows(3) as r";
+    assert_eq!(volatile_declaring(sql, &["draw_rows"]), ["v"]);
+    // A table function that is not volatile returns the same rows.
+    assert!(volatile_declaring(sql, &[]).is_empty());
+    assert!(
+        volatile_declaring("select g from generate_series(1, 3) as g", &["draw_rows"]).is_empty()
+    );
+    // Read as a table, a function volatile only at some argument count is so there too:
+    // one-argument `age` measures from today, two-argument `age` between its arguments.
+    let age_today = "select a.v from age(timestamp '2000-01-01') as a(v)";
+    assert_eq!(volatile_declaring(age_today, &[]), ["v"]);
+    let age_between = "select a.v from age(timestamp '2001-01-01', timestamp '2000-01-01') as a(v)";
+    assert!(volatile_declaring(age_between, &[]).is_empty());
+}
+
+#[test]
+fn a_build_declaring_a_function_rebuilds_what_reads_its_column() {
+    let models = pairs(&[
+        ("stg", "select x, analytics.draw(y) as c from up"),
+        ("reads_x", "select x from stg"),
+        ("reads_c", "select c from stg"),
+    ]);
+    let sources = cat(&[("up", &["x", "y"])]);
+    let build = |reading: Reading| {
+        build_project_taking(&models, &sources, None, reading, |_, _| {}).unwrap()
+    };
+    // `stg` is proven to change `x` alone.
+    let changed = BTreeMap::from([("stg".to_string(), BTreeSet::from(["x".to_string()]))]);
+    let undeclared = build(Reading::new(Folding::AsWritten)).project;
+    assert_eq!(
+        plan_backfill(&undeclared, &changed).models,
+        ["stg", "reads_x"]
+    );
+    let declared =
+        build(Reading::new(Folding::Lower).with_volatile_functions(["analytics.draw"])).project;
+    assert_eq!(
+        plan_backfill(&declared, &changed).models,
+        ["stg", "reads_c", "reads_x"]
+    );
 }

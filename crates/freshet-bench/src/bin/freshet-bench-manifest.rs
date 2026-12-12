@@ -7,7 +7,7 @@
 //! freshet-bench-manifest --gate compare.json [--budget-ms N] [--budget-models N] [--max-scaling X]
 //! ```
 //!
-//! `--gate` holds a written manifest to the weekly gate's rules ([`freshet_bench::gate`]):
+//! `--gate` holds a written manifest to the scheduled gate's rules ([`freshet_bench::gate`]):
 //! one line per check, exit 1 if any failed or the runs cannot be judged. The
 //! defaults are the published budget.
 //!

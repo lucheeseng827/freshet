@@ -221,8 +221,17 @@ test("a project.json the CLI would refuse is refused when it loads", () => {
   assert.equal(settingsProblem({ warehouse: "postgres" }), null);
   assert.equal(settingsProblem({}), null, "a project that names no warehouse");
   assert.equal(settingsProblem({ warehouse: null }), null);
-  assert.equal(settingsProblem({ warehose: "postgres" }), "unknown field `warehose`; it names only `warehouse`");
+  assert.equal(
+    settingsProblem({ warehose: "postgres" }),
+    "unknown field `warehose`; it names only `warehouse`, `volatile_functions`, `set_returning_functions`",
+  );
   assert.match(settingsProblem({ warehouse: 5 }), /`warehouse` is a name/);
+  assert.equal(settingsProblem({ warehouse: "postgres", volatile_functions: ["analytics.draw"] }), null);
+  assert.equal(settingsProblem({ volatile_functions: [] }), null);
+  assert.match(settingsProblem({ volatile_functions: "draw" }), /`volatile_functions` is a list of function names/);
+  assert.match(settingsProblem({ volatile_functions: [5] }), /`volatile_functions` is a list of function names/);
+  assert.equal(settingsProblem({ set_returning_functions: ["analytics.spread"] }), null);
+  assert.match(settingsProblem({ set_returning_functions: "spread" }), /`set_returning_functions` is a list of/);
   assert.equal(settingsProblem(["postgres"]), "not a JSON object");
 });
 

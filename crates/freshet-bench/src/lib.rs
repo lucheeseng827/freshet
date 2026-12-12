@@ -53,6 +53,11 @@ pub struct GenSpec {
     /// to prune: a change to a column no reader selects reaches no reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<usize>,
+    /// Every later model also reads one more model of the previous layer, only inside
+    /// a subquery: an `IN` filter, an `EXISTS` filter or a correlated scalar column,
+    /// in turn ([`SubKind`]). Off, the default, writes no subquery.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subqueries: bool,
 }
 
 fn one() -> usize {
@@ -63,9 +68,13 @@ fn is_one(n: &usize) -> bool {
     *n == 1
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 impl Default for GenSpec {
     fn default() -> Self {
-        Self { layers: 8, width: 16, cols: 8, seed: 0x5151_5151, fan_in: 1, reads: None }
+        Self { layers: 8, width: 16, cols: 8, seed: 0x5151_5151, fan_in: 1, reads: None, subqueries: false }
     }
 }
 
@@ -86,10 +95,10 @@ impl GenSpec {
         (fan_in, reads)
     }
 
-    /// Every model reads every column of one parent: the topology every committed
-    /// result before the density sweep was measured on.
+    /// Every model reads every column of one parent, and nothing in a subquery: the
+    /// topology every committed result before the density sweep was measured on.
     fn reads_everything(&self) -> bool {
-        self.density() == (1, self.cols.max(1))
+        self.density() == (1, self.cols.max(1)) && !self.subqueries
     }
 }
 
@@ -106,7 +115,8 @@ pub struct GeneratedProject {
 ///
 /// With `fan_in` or `reads` set, each later model instead joins `fan_in` distinct
 /// parents on `c0` and selects `reads` columns of each, output `c{j}` being the
-/// `j`-th of them round-robin.
+/// `j`-th of them round-robin. With `subqueries` set, it also reads one more model of
+/// the previous layer inside a subquery ([`SubRead`]).
 pub fn generate(spec: &GenSpec) -> GeneratedProject {
     generate_wired(spec).0
 }
@@ -121,8 +131,42 @@ pub struct ModelWiring {
     /// than one means they are joined on `c0`.
     pub parents: Vec<String>,
     /// For each output column `c{j}`, `(index into parents, the parent's column)`.
-    /// Layer 0's `c{j}` is `src.c{j}`, recorded as `(0, j)`.
+    /// Layer 0's `c{j}` is `src.c{j}`, recorded as `(0, j)`. A scalar subquery's
+    /// column is recorded as `(0, 0)`: what it correlates on.
     pub columns: Vec<(usize, usize)>,
+    /// The model read only inside a subquery, when the spec writes them.
+    pub sub: Option<SubRead>,
+}
+
+/// A model read only inside a subquery, aliased `s`. Whatever its kind, what decides
+/// its answer is the same three columns: the first parent's `c0`, and this model's
+/// `c0` and `c{column}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubRead {
+    pub model: String,
+    pub kind: SubKind,
+    /// The column of `model` the subquery filters on (`s.c{column} > 0`).
+    pub column: usize,
+}
+
+/// How a generated model reads its [`SubRead`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubKind {
+    /// `where p0.c0 in (select s.c0 from … as s where s.c{column} > 0)`: decides rows.
+    In,
+    /// `where exists (select 1 from … as s where s.c0 = p0.c0 and s.c{column} > 0)`:
+    /// decides rows.
+    Exists,
+    /// Output `c{output}` is `(select max(s.c{column}) from … as s where s.c0 = p0.c0)`:
+    /// decides that one column's values.
+    Scalar { output: usize },
+}
+
+impl SubKind {
+    /// Whether the subquery decides which rows the model has, rather than one value.
+    pub fn filters(self) -> bool {
+        !matches!(self, SubKind::Scalar { .. })
+    }
 }
 
 /// [`generate`], with each model's [`ModelWiring`], in generation (topological) order.
@@ -141,26 +185,42 @@ pub fn generate_wired(spec: &GenSpec) -> (GeneratedProject, Vec<ModelWiring>) {
     for layer in 0..spec.layers.max(1) {
         for i in 0..width {
             let name = format!("m_{layer}_{i}");
-            let (sql, parents, columns) = if layer == 0 {
-                (format!("select {col_list} from src"), Vec::new(), (0..cols).map(|j| (0, j)).collect())
+            let (sql, parents, columns, sub) = if layer == 0 {
+                (format!("select {col_list} from src"), Vec::new(), (0..cols).map(|j| (0, j)).collect(), None)
             } else if spec.reads_everything() {
                 // Exactly the draws and the SQL of every result committed before the
                 // density knobs existed, so their topologies are unchanged.
                 let parent = format!("m_{}_{}", layer - 1, rng.next_below(width));
-                (format!("select {col_list} from {parent}"), vec![parent], (0..cols).map(|j| (0, j)).collect())
+                (format!("select {col_list} from {parent}"), vec![parent], (0..cols).map(|j| (0, j)).collect(), None)
             } else {
-                let parents: Vec<String> = distinct(&mut rng, fan_in, width)
+                // One draw more for the model read in a subquery, when there is one to
+                // read: the parents' draws, and so every spec without subqueries, are
+                // what they were.
+                let mut drawn: Vec<String> = distinct(&mut rng, fan_in + usize::from(spec.subqueries), width)
                     .into_iter()
                     .map(|p| format!("m_{}_{p}", layer - 1))
                     .collect();
+                let read_in_sub = (drawn.len() > fan_in).then(|| drawn.pop()).flatten();
+                let parents = drawn;
                 let chosen: Vec<Vec<usize>> = parents.iter().map(|_| distinct(&mut rng, reads, cols)).collect();
                 let inputs: Vec<(usize, usize)> =
                     (0..reads).flat_map(|r| chosen.iter().enumerate().map(move |(p, c)| (p, c[r]))).collect();
-                let columns: Vec<(usize, usize)> = (0..cols).map(|j| inputs[j % inputs.len()]).collect();
-                (joined_select(&parents, &columns), parents, columns)
+                let mut columns: Vec<(usize, usize)> = (0..cols).map(|j| inputs[j % inputs.len()]).collect();
+                let sub = read_in_sub.map(|model| {
+                    let kind = match i % 3 {
+                        0 => SubKind::In,
+                        1 => SubKind::Exists,
+                        _ => SubKind::Scalar { output: cols - 1 },
+                    };
+                    if let SubKind::Scalar { output } = kind {
+                        columns[output] = (0, 0);
+                    }
+                    SubRead { model, kind, column: if cols > 1 { 1 + rng.next_below(cols - 1) } else { 0 } }
+                });
+                (joined_select(&parents, &columns, sub.as_ref()), parents, columns, sub)
             };
             models.push((name.clone(), sql));
-            wiring.push(ModelWiring { name, parents, columns });
+            wiring.push(ModelWiring { name, parents, columns, sub });
         }
     }
     (GeneratedProject { models, sources }, wiring)
@@ -177,13 +237,20 @@ fn distinct(rng: &mut Lcg, k: usize, n: usize) -> Vec<usize> {
     pool
 }
 
-/// `select … as c{j}` over one parent, or over several joined on `c0`.
-fn joined_select(parents: &[String], columns: &[(usize, usize)]) -> String {
-    let one = parents.len() == 1;
+/// `select … as c{j}` over one parent, or over several joined on `c0` (aliased
+/// `p{n}`, as one parent is too when a subquery reads `p0.c0`), and the subquery.
+fn joined_select(parents: &[String], columns: &[(usize, usize)], sub: Option<&SubRead>) -> String {
+    let one = parents.len() == 1 && sub.is_none();
     let items: Vec<String> = columns
         .iter()
         .enumerate()
-        .map(|(j, (p, c))| if one { format!("c{c} as c{j}") } else { format!("p{p}.c{c} as c{j}") })
+        .map(|(j, (p, c))| match sub {
+            Some(SubRead { model, kind: SubKind::Scalar { output }, column }) if *output == j => {
+                format!("(select max(s.c{column}) from {model} as s where s.c0 = p0.c0) as c{j}")
+            }
+            _ if one => format!("c{c} as c{j}"),
+            _ => format!("p{p}.c{c} as c{j}"),
+        })
         .collect();
     if one {
         return format!("select {} from {}", items.join(", "), parents[0]);
@@ -192,7 +259,16 @@ fn joined_select(parents: &[String], columns: &[(usize, usize)]) -> String {
     for (p, parent) in parents.iter().enumerate().skip(1) {
         from.push_str(&format!(" join {parent} as p{p} on p0.c0 = p{p}.c0"));
     }
-    format!("select {} from {from}", items.join(", "))
+    let filter = match sub {
+        Some(SubRead { model, kind: SubKind::In, column }) => {
+            format!(" where p0.c0 in (select s.c0 from {model} as s where s.c{column} > 0)")
+        }
+        Some(SubRead { model, kind: SubKind::Exists, column }) => {
+            format!(" where exists (select 1 from {model} as s where s.c0 = p0.c0 and s.c{column} > 0)")
+        }
+        _ => String::new(),
+    };
+    format!("select {} from {from}{filter}", items.join(", "))
 }
 
 /// Reproducibility envelope for a benchmark run. Timings are filled by the harness /
@@ -403,7 +479,7 @@ impl Lcg {
 /// than as an order-of-magnitude claim, because that is the form that cannot drift
 /// from what the function returns. A 1e5 rung is deliberately *not* added here: at
 /// ~50 µs/model for `build_project` a single iteration is near 5 s, which belongs in
-/// the weekly job, not in a suite anyone runs before pushing. It is timed there as
+/// the scheduled job, not in a suite anyone runs before pushing. It is timed there as
 /// whole processes (`scripts/compare.sh --sizes 80x128,625x160`) and held to
 /// [`gate::Rules::PUBLISHED`].
 pub fn size_ladder() -> Vec<GenSpec> {
@@ -459,7 +535,7 @@ mod tests {
 
     #[test]
     fn a_sparse_model_joins_its_parents_and_reads_what_its_wiring_says() {
-        let spec = GenSpec { layers: 2, width: 4, cols: 4, seed: 9, fan_in: 2, reads: Some(1) };
+        let spec = GenSpec { layers: 2, width: 4, cols: 4, seed: 9, fan_in: 2, reads: Some(1), subqueries: false };
         let (g, wiring) = generate_wired(&spec);
         let (name, sql) = &g.models[4];
         let w = &wiring[4];
@@ -482,8 +558,35 @@ mod tests {
     }
 
     #[test]
+    fn a_later_model_reads_one_more_model_only_inside_its_subquery() {
+        let spec = GenSpec { layers: 2, width: 6, cols: 4, seed: 7, fan_in: 1, reads: Some(2), subqueries: true };
+        let (g, wiring) = generate_wired(&spec);
+        let project = freshet_sql::build_project(&g.models, &g.sources).expect("generated SQL parses");
+        for (w, (name, sql)) in wiring.iter().zip(&g.models).skip(6) {
+            let sub = w.sub.as_ref().expect("every later model reads one in a subquery");
+            assert!(!w.parents.contains(&sub.model), "a model no parent is: {sql}");
+            assert!((1..4).contains(&sub.column), "the filtered column is never the key");
+            let (m, c) = (&sub.model, sub.column);
+            let shape = match sub.kind {
+                SubKind::In => format!(" where p0.c0 in (select s.c0 from {m} as s where s.c{c} > 0)"),
+                SubKind::Exists => format!(" where exists (select 1 from {m} as s where s.c0 = p0.c0 and s.c{c} > 0)"),
+                SubKind::Scalar { output } => {
+                    format!("(select max(s.c{c}) from {m} as s where s.c0 = p0.c0) as c{output}")
+                }
+            };
+            assert!(sql.contains(&shape), "{sql}");
+            let deps = &project.get(name).unwrap().depends_on;
+            assert!(deps.contains(&sub.model) && deps.contains(&w.parents[0]), "{deps:?}");
+        }
+        let kinds: Vec<SubKind> = wiring[6..9].iter().map(|w| w.sub.as_ref().unwrap().kind).collect();
+        assert_eq!(kinds, [SubKind::In, SubKind::Exists, SubKind::Scalar { output: 3 }], "in turn");
+        assert_eq!(wiring[8].columns[3], (0, 0), "a scalar subquery's column is what it correlates on");
+        assert!(serde_json::to_string(&spec).unwrap().ends_with(r#","subqueries":true}"#));
+    }
+
+    #[test]
     fn density_is_clamped_to_what_a_model_can_read() {
-        let spec = |fan_in, reads| GenSpec { layers: 2, width: 3, cols: 8, seed: 1, fan_in, reads };
+        let spec = |fan_in, reads| GenSpec { layers: 2, width: 3, cols: 8, seed: 1, fan_in, reads, subqueries: false };
         assert_eq!(spec(1, None).density(), (1, 8));
         assert_eq!(spec(0, Some(0)).density(), (1, 1));
         assert_eq!(spec(9, None).density(), (3, 2), "no more parents than a layer has");

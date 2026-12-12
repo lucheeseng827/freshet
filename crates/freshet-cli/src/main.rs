@@ -49,7 +49,7 @@ use freshet_core::{CostModel, Materialization, Project};
 use freshet_embed::{to_wire, to_wire_with_estimate_and_budget, with_hints};
 use freshet_fingerprint::{AstFingerprinter, TreeHashes};
 use freshet_incremental::IncrementalConfig;
-use freshet_sql::{build_project_taking, Catalog, Folding, Undeclared, UndeclaredTables};
+use freshet_sql::{build_project_taking, Catalog, Reading, Undeclared, UndeclaredTables};
 use freshet_state::StateSnapshot;
 use state::{ExpectedVersion, StateLocation};
 
@@ -358,10 +358,10 @@ fn diff_against_state(
     project: &Project,
     trees: TreeHashes,
     incremental: &IncrementalConfig,
-    folding: Folding,
+    reading: &Reading,
     previous: &StateSnapshot,
 ) -> freshet_embed::CodeChangePlan {
-    let fp = AstFingerprinter::new().folding(folding);
+    let fp = AstFingerprinter::new().reading(reading);
     let current = fp.report_hashed(project, trees).into_state_map();
     // A scheme upgrade re-keys unchanged models instead of rebuilding them.
     let r = freshet_fingerprint::reconcile_from(previous, project, &fp, current);
@@ -372,7 +372,7 @@ fn diff_against_state(
             r.rekeyed.len()
         );
     }
-    let planned = freshet_embed::plan_code_change(project, previous, r.current, r.changed, incremental, folding);
+    let planned = freshet_embed::plan_code_change(project, previous, r.current, r.changed, incremental, reading);
     // A renamed model is built under its new name; what reads it there is not rebuilt.
     for (now, then) in &planned.renames.renamed {
         eprintln!("note: `{then}` is now `{now}`: built under its new name, as its old self");
@@ -456,11 +456,11 @@ fn cmd_plan(
     with_next_state: bool,
     render: &RenderArgs,
 ) -> Result<()> {
-    let (Loaded { project, incremental, warnings, folding }, trees) = load_project_hashed(project_dir)?;
+    let (Loaded { project, incremental, warnings, reading }, trees) = load_project_hashed(project_dir)?;
     let location = StateLocation::parse(state_arg)?;
     let prior = load_state(&location, expect)?;
     let freshet_embed::CodeChangePlan { plan, redefined, next_state, .. } =
-        diff_against_state(&project, trees, &incremental, folding, &prior.snapshot);
+        diff_against_state(&project, trees, &incremental, &reading, &prior.snapshot);
 
     let budget_millicu = budget.map(budget_to_millicu).transpose()?;
     // One call produces both the JSON and the headroom, so the number printed to a
@@ -666,11 +666,11 @@ fn cmd_submit(args: SubmitArgs<'_>) -> Result<()> {
             _ => {}
         }
     }
-    let (Loaded { project, incremental, warnings, folding }, trees) = load_project_hashed(args.project_dir)?;
+    let (Loaded { project, incremental, warnings, reading }, trees) = load_project_hashed(args.project_dir)?;
     let location = StateLocation::parse(args.state)?;
     let prior = load_state(&location, None)?;
     let freshet_embed::CodeChangePlan { plan, redefined, next_state, .. } =
-        diff_against_state(&project, trees, &incremental, folding, &prior.snapshot);
+        diff_against_state(&project, trees, &incremental, &reading, &prior.snapshot);
 
     // An empty plan opens no socket. But `--dry-run` promises the request body on
     // stdout, and the README pipes that straight into `dagron-state explain -`, so
@@ -858,8 +858,8 @@ fn print_sql_human(resp: &freshet_embed::PlanResponse) {
 }
 
 fn cmd_fingerprint(project_dir: &Path) -> Result<()> {
-    let (Loaded { project, folding, .. }, trees) = load_project_hashed(project_dir)?;
-    let report = AstFingerprinter::new().folding(folding).report_hashed(&project, trees);
+    let (Loaded { project, reading, .. }, trees) = load_project_hashed(project_dir)?;
+    let report = AstFingerprinter::new().reading(&reading).report_hashed(&project, trees);
     for (name, fp) in &report.per_model {
         println!("{name:<24} {:016x}  [{:?}]", fp.fingerprint, fp.scheme);
     }
@@ -1134,7 +1134,8 @@ fn describe_widening(w: &freshet_incremental::Widening) -> String {
 
 /// Load a project directory: `*.sql` models + optional `sources.json` +
 /// optional `materializations.json` + optional `incremental.json` + optional
-/// `project.json`, which names the warehouse whose reading of names the build uses.
+/// `project.json`, which names the warehouse whose reading of names the build uses and
+/// the project's own volatile functions.
 fn load_project(dir: &Path) -> Result<Loaded> {
     load(dir, None)
 }
@@ -1165,10 +1166,10 @@ fn load(dir: &Path, mut trees: Option<&mut TreeHashes>) -> Result<Loaded> {
 
     let sources: Catalog = read_json_map(&dir.join("sources.json"))?.unwrap_or_default();
     let hints = read_materializations(&dir.join("materializations.json"))?;
-    let folding = read_folding(&dir.join("project.json"))?;
+    let reading = read_reading(&dir.join("project.json"))?;
 
     let undeclared = UNDECLARED.get().copied().unwrap_or_default();
-    let built = build_project_taking(&models, &sources, Some(undeclared), folding, |name, query| {
+    let built = build_project_taking(&models, &sources, Some(undeclared), &reading, |name, query| {
         if let Some(trees) = trees.as_deref_mut() {
             trees.take(name, query);
         }
@@ -1184,14 +1185,16 @@ fn load(dir: &Path, mut trees: Option<&mut TreeHashes>) -> Result<Loaded> {
     }
     let project = with_hints(built.project, &hints);
     let incremental = read_incremental(&dir.join("incremental.json"))?;
-    Ok(Loaded { project, incremental, warnings, folding })
+    Ok(Loaded { project, incremental, warnings, reading })
 }
 
-/// How `project.json`'s warehouse reads names; as written without the file, or
-/// without a warehouse in it. An unknown warehouse or field is an error.
-fn read_folding(path: &Path) -> Result<Folding> {
+/// How a build reads the project `project.json` describes: its warehouse's reading of
+/// names, as written without the file or without a warehouse in it, and the volatile
+/// and set-returning functions it declares. An unknown warehouse or field, or an empty
+/// function name, is an error.
+fn read_reading(path: &Path) -> Result<Reading> {
     let settings: freshet_embed::ProjectSettings = read_json_map(path)?.unwrap_or_default();
-    settings.folding().with_context(|| format!("reading {}", path.display()))
+    settings.reading().with_context(|| format!("reading {}", path.display()))
 }
 
 /// Everything a project directory yields that a caller still needs.
@@ -1207,9 +1210,10 @@ struct Loaded {
     /// Contract v8's `warnings`: each undeclared table one edit from a model or
     /// source, which every plan of this project carries.
     warnings: Vec<freshet_embed::WireWarning>,
-    /// How `project.json`'s warehouse reads names, as the build did: what the
-    /// fingerprints and the column proof must read them as too.
-    folding: Folding,
+    /// How the build read the project, as `project.json` says: its warehouse's reading
+    /// of names and the functions it declares. What the fingerprints and the column
+    /// proof must read it as too.
+    reading: Reading,
 }
 
 /// Read `incremental.json`: per-model `grain`, per-edge lookback `edges`, and the

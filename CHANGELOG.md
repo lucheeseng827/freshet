@@ -6,6 +6,259 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-12
+
+Fewer rebuilds after a code edit, and none missed. The column proof narrows an edited
+model in the core's facade as it does in the CLI, a subquery is read in its own scope,
+a rebuild that redraws a volatile column rebuilds what reads it, and a project
+declares the functions only it knows. Every format another program reads is frozen.
+On the adversarial corpus, 36 edits whose right plans PostgreSQL confirms, the CLI
+and the bindings rebuild 70 models where 62 must (the dbt reading 68), and no planner
+leaves one out.
+
+**Upgrading from 0.3.** Nothing rebuilds because of the upgrade: a `state.json` that
+0.3 committed is read as it is, and a fingerprint written under an older scheme is
+re-keyed. A 0.3 plan request is a valid `planner-embed/10` request, since every
+revision only adds. `freshet-airflow` and `freshet-dagster` 0.4 need `freshet-plan`
+0.4, so upgrade the Python packages together. Rust embedders: `freshet_core::Column`
+has a new field, and the column proof takes a `freshet_sql::Reading` (Changed, below).
+
+### Added
+- **The formats are frozen.** What another program reads from Freshet, and what a later
+  Freshet reads from an earlier one, now changes only as a new version, and a version
+  only adds. That covers the plan contract (from `planner-embed/8`; this release
+  speaks `/10`), the move contract (`freshet-move/1`), `state.json`, `costs.json` and
+  `project.json`. Each has a lock,
+  one line per JSON path with its type, that a test checks the code against. A new
+  field or enum variant fails to compile until the test records it. The newest lock
+  must be the version the crate speaks, and each lock must keep every line of the one
+  before. See [API.md §2b](docs/API.md#2b-frozen-formats).
+- **A fingerprint is Freshet's own hash, whatever compiler built it.** Fingerprints and
+  shape digests were `std`'s `DefaultHasher` over `std`'s own encoding of each value,
+  and Rust leaves both free to change between releases. A toolchain upgrade could
+  then have made every model in a committed `state.json` look edited, and rebuilt the
+  project. They are now SipHash-1-3, keyed with zeros, over bytes Freshet spells
+  itself: a string's UTF-8 bytes and then `0xff`, an integer's little-endian bytes.
+  That is the hash `DefaultHasher` ran, so no fingerprint already written moved.
+  Fifteen models' fingerprints under every scheme, and their shape digests, are
+  pinned by a test. One input is still not Freshet's: the `AstV2` fingerprint hashes
+  the parsed tree as Rust's derived `Debug` prints it, which the pinned vectors watch
+  but cannot guarantee. Embedders: `freshet_state::FingerprintHasher`. `PlanRequest`,
+  `RenderRequest`, `WireModel` and `Restate` now derive `Serialize`.
+- **What the column proof saves after a code edit is measured on the corpus.** Each
+  corpus case's edit is planned twice, against the state before it as it is and with
+  its `shapes` taken away, so that every column of a redefined model counts as
+  changed. The median edit plans 2 models with the proof and 3 without, and over the
+  36 cases the rebuilds beyond what changes fall from 36 to 8. The counts are pinned in
+  `results/corpus-column-diff.json`, and a test fails if the proof adds a model, or if
+  the median or the total stops falling
+  ([BENCHMARKS.md](docs/BENCHMARKS.md#after-a-code-edit-what-the-column-proof-saves)).
+- **The core's facade plans a code edit as the funnel does.** `freshet-api`'s
+  `BackfillPlanner` counted every column of a changed model, wrote no shapes,
+  fingerprinted SQL text and followed no rename, so an embedder of the core got the
+  column proof, the parsed fingerprint and rename following only through
+  `freshet-embed`'s funnel. It now takes a proof (`with_column_proof`), which
+  fingerprints the project (`ColumnProof::fingerprint`, the core's text fingerprint
+  unless the proof overrides it), counts only the columns it says an edit reaches,
+  and names the redefined models whose definition did not move
+  (`Narrowed::unchanged`), which are committed re-keyed and not planned. The facade
+  only lets a proof narrow: a redefined model the proof says nothing of counts every
+  column. The proof the CLI, the daemon and the bindings use is
+  `freshet_embed::SqlColumnProof { reading }`: it fingerprints each parsed query,
+  re-keys a fingerprint written under another scheme (so plugging it into a facade
+  that ran without it rebuilds nothing), and follows renamed models and columns.
+  `freshet_embed::Narrowed` is now `freshet_api::Narrowed`, re-exported. On the
+  corpus, the facade with the proof plans 70 models, exactly the funnel's in every
+  case, where it plans 113 without, for 62 that must rebuild, and misses none
+  (`results/corpus-column-diff-facade.json`). Each plan with the proof parses every
+  model, and taking the proof out again redefines every model once.
+- **A project declares its own volatile functions.** The planner knows the
+  warehouses' own (`random()`, `now()`, `gen_random_uuid()`, …), not a function the
+  project wrote, which it read as deterministic: a model reading
+  `analytics.draw_sample(id) as bucket` kept the old draws whenever its model rebuilt
+  for another column. `project.json` now names them, `{"volatile_functions":
+  ["analytics.draw_sample"]}`, and a column calling one is volatile as a column
+  calling `random()` is, in its value, in what decides its rows, or read as a table
+  (`from analytics.sample_rows(10)`). A name matches a call by its last part, in any
+  case, which can mark more than meant but never less. Declaring one rebuilds nothing
+  by itself. A dbt project declares nothing: the manifest's `functions` (dbt 1.11 and
+  later) are read, each volatile unless its `volatility` is `deterministic`, so an
+  unset one counts, as PostgreSQL's and Snowflake's default is volatile. A function
+  created outside dbt is not in the manifest, and is not known. The plan contract is
+  now `planner-embed/9`: a request's `volatile_functions`, its response unchanged, and
+  `project.json`'s lock is version 2. The daemon's `reload` takes the list and names
+  it back, and reads it from `project.json` for `--project` and `--watch`; the Python
+  SDK's `reload(..., volatile_functions=...)` refuses a daemon that does not name it
+  back, and `load_volatile_functions` reads it; the browser page reads it from the
+  `project.json` it is given
+  ([API.md](docs/API.md#contract-v9--volatile_functions)). Embedders:
+  `freshet_sql::Reading` is a `Folding` and the declared functions;
+  `analyze_with` and `build_project_taking` take `impl Into<Reading>`, so a `Folding`
+  still works. `freshet_embed::PlanRequest`, `ProjectSettings`,
+  `freshet_serve::Request::Reload` and `Response::Reloaded` each have a
+  `volatile_functions` field, `freshet_embed::reading_of` builds the reading, and
+  `freshet_dbt::Manifest::volatile_functions` lists a manifest's.
+- **A project declares its own set-returning functions.** Called in a select list, a
+  function that returns rows decides how many rows its model has: `select order_id,
+  explode_items(items) as item from orders` repeats `order_id` once per item. The
+  planner knows the warehouses' own (`unnest`, `generate_series`, `explode`, …), so
+  the columns beside a call to one read what it reads. One the project wrote reads,
+  in SQL, as a function of one value, so an edit to `items` upstream rebuilt what
+  reads `item` and left what reads `order_id` stale, and an edit to the call was
+  narrowed to `item` alone. `project.json` now names them, `{"set_returning_functions":
+  ["analytics.explode_items"]}`, matched as `volatile_functions` are, and the column
+  proof counts every column of a model whose call to one is edited. Declaring one
+  rebuilds nothing by itself; the next edit to a model calling one counts every column
+  of it, once. In a dbt project, a manifest function whose `type` is `table` counts.
+  The plan contract is now `planner-embed/10`: a request's `set_returning_functions`,
+  its response unchanged, and `project.json`'s lock is version 3. Every reader of
+  `volatile_functions` reads it too: the CLI, the daemon's `reload` (which names it
+  back, and rebuilds its whole project when it changes) and `--project`/`--watch`, the
+  Python SDK (`reload(..., set_returning_functions=...)`,
+  `load_set_returning_functions`) and the browser page
+  ([API.md](docs/API.md#contract-v10--set_returning_functions)).
+- **A dbt project declares the functions dbt did not create.** `freshet explain
+  --against` reads a `freshet.json` beside `dbt_project.yml`, with `project.json`'s
+  two lists, `volatile_functions` and `set_returning_functions`, for functions a
+  migration or an extension created, which the manifest cannot list. It is not named
+  `project.json` because other tools keep one at a project's root (Nx does). A
+  `warehouse` in it is refused, since a dbt project's warehouse is the adapter its
+  manifest was compiled for, and so is any other field or an empty name. The report
+  names the file it read (`artifacts.declarations`). Embedders:
+  `freshet_dbt::Declarations`, `explain_declaring` and `DbtProject::build_declaring`.
+
+### Changed
+- **`freshet-airflow` and `freshet-dagster` require `freshet-plan` 0.4.** They pinned
+  `freshet-plan>=0.3,<0.4`, which 0.4.0 would not satisfy; they now pin
+  `>=0.4,<0.5`.
+- **A plan of a large project takes about a fifth longer.** Marking volatile columns
+  carries a marker through every query's analysis. On one host, a one-model edit at
+  100,000 models plans in 6.86 s, where 0.3.1 took 5.62 s (medians of five), most of
+  it in loading the project. The scheduled gate's run took 6.37 s against its 10 s
+  budget ([BENCHMARKS.md](docs/BENCHMARKS.md#the-scheduled-gate)).
+- **Embedders: the column proof and the fingerprinter take a `freshet_sql::Reading`.**
+  What the proof reads depends on the functions a project declares set-returning, so
+  `freshet_embed::SqlColumnProof` is `{ reading }`, not `{ folding }` (a `Folding`
+  converts with `.into()`), and `narrow`, `narrow_with`, `narrow_renamed` and
+  `plan_code_change` take `&Reading`. `AstFingerprinter::reading` sets the whole
+  reading, which makes the fingerprinter `Clone`, not `Copy`; a fingerprint still
+  depends on the folding alone. `freshet_fingerprint::columns` and `sqlscan::shape`
+  take the reading, or its `freshet_sql::SetReturning`.
+- **A model that reads another only inside a subquery rebuilds when what the subquery
+  reads changes, not on any change to it.** A column computed with a scalar, `IN` or
+  `EXISTS` subquery, or in a query filtered by one, was assumed to read everything its
+  model reads. A subquery is now analyzed in its own scope: a name it does not have
+  resolves in the query around it (a correlated subquery), a value it returns reads
+  what its columns read, and `EXISTS` reads what decides its rows (and what its select
+  list reads, when that calls a function that may return a set). `where id in (select
+  customer_id from stg_orders where status = 'paid')` no longer rebuilds when
+  `stg_orders` changes only its `amount`. A subquery that cannot be proven stays
+  conservative: a `*` over a source of unknown columns, a name neither it nor the query
+  around it has, a name of three parts (`schema.table.column`), a reference out of a
+  `LATERAL` subquery, a subquery passed to a function. Checked against PostgreSQL by
+  the lineage oracle, which now also generates correlated scalar, count and
+  `[NOT] EXISTS` subqueries: over its 26,136 three-model chains, rebuilds beyond the
+  models that changed fell from 25,999 to 23,018, with none missed. The plan-quality
+  sweep ([BENCHMARKS.md](docs/BENCHMARKS.md#plan-quality-across-lineage-densities))
+  now generates `IN`, `EXISTS` and correlated scalar reads too, and reports the plan
+  against the conservative one, which reads such columns as 0.3.1 did: that is the
+  whole closure on those projects, and this plans only the models that change,
+  19–37% of it for an edited value.
+
+### Fixed
+- **Whitespace inside a string is part of its value.** The core's fingerprint, and the
+  one Freshet falls back to for SQL that does not parse, collapsed every run of
+  whitespace, inside quoted text too. Fixing `where status <> 'partly  refunded'` to
+  `'partly refunded'` changed no fingerprint, so nothing rebuilt, though the filter
+  now drops a row. A line break after a `--` comment counted as a space too, though
+  the comment ends at it. Both fingerprints now collapse only the whitespace between
+  tokens:
+  - quoted text and comments are kept as written;
+  - a line break is kept where it ends a comment, or where it separates two strings
+    (PostgreSQL joins those into one);
+  - from anything dialects read differently, the rest of the SQL is kept as written:
+    `$$`, a backslash or a doubled quote inside quotes, backticks, brackets, a
+    comment inside a comment.
+
+  A new oracle has PostgreSQL run 500 generated queries both as written and as
+  normalized, and gets the same answer for every one. The normalization releases
+  before 0.4.0 used changes what some of them mean, and the oracle checks that it
+  does. The scheme is new (`TextV2`, tag 3), with frozen vectors of its own.
+  Fingerprints that an earlier release committed are re-keyed, not rebuilt, by the
+  core's facade (`freshet_state::rekeyed_from_v1`) and by `reconcile`. Re-keying
+  reads a stored value under the scheme that wrote it, so the first plan after
+  upgrading still misses an edit made before the upgrade that changed only whitespace
+  inside a string, as that release would have.
+
+  Models that parse were never affected: `AstV2` hashes the parsed tree, which keeps
+  a string as written. That covers every model the CLI, the daemon and the bindings
+  plan. The facade without a proof, and `freshet explain`'s dbt reasons, were
+  affected. The new corpus case `whitespace_inside_a_string` fails the facade without
+  a proof under the old normalization. Embedders get
+  `freshet_state::{normalize_sql, fingerprint_model, fingerprint_project_v1,
+  rekeyed_from_v1, TEXT_SCHEME}` and `FingerprintScheme::TextV2`.
+- **A string the warehouse reads as the clock is volatile.** PostgreSQL reads `'now'`,
+  `'today'`, `'tomorrow'` and `'yesterday'` as the time it is when a string becomes a
+  date or a timestamp, so `'today'::date`, `timestamp 'now'` and `where day >=
+  'yesterday'` change from one run to the next as `now()` does, and a model reading
+  one was read as constant. Any string holding one of those words, alone or beside a
+  time (`'tomorrow 10:00'`), now counts as calling the clock. SQL alone cannot tell
+  which strings a warehouse reads as a date, so a label `'today'` counts too: a
+  rebuild too many, never one too few. `'epoch'`, `'infinity'` and `'allballs'` are
+  constants. The lineage oracle asks PostgreSQL which of its special date inputs read
+  the clock, and fails on any the planner reads otherwise.
+- **A rebuild that redraws a volatile column rebuilds what reads it.** A column that
+  calls `random()`, `gen_random_uuid()`, `nextval`, `now()`, `current_date` or another
+  volatile function changes every time its model is rebuilt, whatever made it rebuild.
+  The planner counted only the columns a change reached: `y + random() as c` reads
+  `y`, so a change to `x` alone rebuilt the model, redrew `c`, and left a model that
+  reads only `c` on the old draws. The column proof made it easier to reach: an edit
+  proven to change `b` in `select random() as a, b + 1 as b` skipped every reader of
+  `a`. `freshet-sql` now marks such a column `volatile`, whether the call is in its
+  value or in what decides its rows, and carries the call through CTEs, derived
+  tables, set operations and subqueries as it carries a column. Every model a plan
+  rebuilds counts its volatile columns as changed, and so the columns it reads from a
+  view's volatile ones, since a view stores nothing and the rebuild draws again (a
+  table reading a view's `now() - created_at as age`). The clock counts too, so a
+  `current_timestamp as loaded_at` rebuilds its readers whenever its model rebuilds.
+  The lineage oracle now generates `random()` columns and `random()` row filters,
+  drawn once per build and redrawn only for the models the plan rebuilds: without the
+  planner's rule it finds 600 stale readers over its 32,760 chains, and with it none.
+  Embedders: `freshet_core::Column` has a `volatile` field, so a `Column { .. }`
+  literal names it (`Column::new` is unchanged and `with_volatile` sets it), and
+  `Model::volatile_columns` lists them; `freshet_sql::is_volatile_function` is the
+  list of names. It is checked against PostgreSQL: every function `pg_proc` marks
+  volatile is in it, or is not a value a column could hold (the server's state, large
+  objects, maintenance), so `currval`, `lastval`, `setval`, `array_sample` and
+  `array_shuffle` joined it, with `uuidv4`, `uuidv7`, Spark's `shuffle` and
+  `monotonically_increasing_id`, and `age(ts)` with one argument, which is the time
+  since `ts` today. A project's own functions are declared (Added, above).
+- **An edit to what a set-returning call reads rebuilds every column beside it.** The
+  column proof keeps a call such as `explode(tags) as tag` in a model's frame, so an
+  edit to the call counted every column, but an edit to what it reads further up the
+  query did not: in `with c as (select id, other as tags from raw) select id,
+  explode(tags) as tag from c`, the new `tags` changes how many rows every column
+  has, and the proof counted `tag` alone, leaving what reads `id` stale. It now gives
+  up when a changed column feeds a call that makes rows, built in or declared.
+- **A column moved past one the column proof keeps in place counts as moved.** The
+  proof matches a model's projection items by name and keeps some in its frame: a
+  call that makes rows, an aggregate with no GROUP BY, a column the query's own filter
+  or grouping names. Moving a matched item past a kept one (`select customer_id,
+  sum(x) as total … group by customer_id` to `select sum(x) as total, customer_id …`)
+  showed in neither, so a model naming the columns by position (`from revenue as
+  r(customer, cents)`) read other columns and was not rebuilt. Where the query's own
+  SELECT keeps such an item beside a matched one, every proven edit now counts the
+  columns as moved, so what reads the model by position rebuilds. The shape digest is
+  unchanged. Two corpus cases cover both, checked against PostgreSQL
+  (`rows_made_from_a_changed_column`, `column_moved_past_a_grouping_key`).
+- **`scripts/compare.sh` counts a cold plan's models.** With no state file,
+  `freshet plan` prints a note before the plan (`cold plan: … every model
+  rebuilds`), and the script read only the output's first line. So every run since
+  the note appeared reported the "plan vs no prior state" row as `MISMATCH
+  (expected N): ? models in plan`, and `freshet-bench-manifest --gate` failed its
+  answers rule on that row. The plan itself was right: every model, as expected. The
+  script now reads the plan's own line wherever it falls.
+
 ## [0.3.1] — 2026-12-06
 
 ### Added

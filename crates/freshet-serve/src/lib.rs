@@ -72,7 +72,7 @@ use freshet_embed::{attach_measured, measured::Costs, to_wire_with_estimate, und
 use freshet_fingerprint::columns::SqlShape;
 use freshet_fingerprint::{sqlscan, AstFingerprinter, SqlHash};
 use freshet_incremental::IncrementalConfig;
-use freshet_sql::{Catalog, Folding};
+use freshet_sql::{Catalog, Folding, Reading, SetReturning};
 use freshet_state::{changed_models, MemoryStateBackend, StateSnapshot};
 use serde::{Deserialize, Serialize};
 
@@ -118,6 +118,19 @@ pub enum Request {
         /// reload, and the last good project keeps serving.
         #[serde(default)]
         warehouse: Option<String>,
+        /// The project's own volatile functions, as `project.json` declares them
+        /// (`freshet_embed::PlanRequest::volatile_functions`): what reads a column
+        /// calling one rebuilds whenever its model does. Replaced by every reload, so a
+        /// reload without them declares none. An empty name refuses the reload, and the
+        /// last good project keeps serving.
+        #[serde(default)]
+        volatile_functions: Vec<String>,
+        /// The project's own set-returning functions, as `project.json` declares them
+        /// (`freshet_embed::PlanRequest::set_returning_functions`): the columns beside a
+        /// call to one read what it reads. Replaced by every reload, like
+        /// `volatile_functions`, and refused for an empty name the same way.
+        #[serde(default)]
+        set_returning_functions: Vec<String>,
     },
     /// Plan code changes vs. committed state; returns a commit token.
     ///
@@ -182,6 +195,18 @@ pub enum Response {
         /// here: a daemon older than the field ignores it and compares names as written.
         #[serde(skip_serializing_if = "Option::is_none")]
         warehouse: Option<String>,
+        /// The functions this reload reads as volatile, as the request declared them;
+        /// absent when it declared none. A client that declares some checks they are
+        /// here: a daemon older than the field ignores them and reads every column that
+        /// calls one as deterministic, which leaves its readers stale.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        volatile_functions: Vec<String>,
+        /// The functions this reload reads as set-returning, as the request declared
+        /// them; absent when it declared none. A client that declares some checks they
+        /// are here: a daemon older than the field ignores them and reads a column beside
+        /// a call to one as if the call made one row, which leaves its readers stale.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        set_returning_functions: Vec<String>,
     },
     Committed { revision: u64 },
     Error { message: String },
@@ -361,9 +386,40 @@ impl ProjectCache {
     /// Dispatch one request.
     pub fn handle(&self, req: Request) -> Response {
         match req {
-            Request::Reload { models, sources, materializations, incremental, strict_refs, costs, warehouse } => {
+            Request::Reload {
+                models,
+                sources,
+                materializations,
+                incremental,
+                strict_refs,
+                costs,
+                warehouse,
+                volatile_functions,
+                set_returning_functions,
+            } => {
                 let strict_refs = strict_refs || self.strict_refs;
-                self.reload(models, sources, materializations, incremental, strict_refs, costs, warehouse.as_deref())
+                let reading = match freshet_embed::reading_of(
+                    warehouse.as_deref(),
+                    &volatile_functions,
+                    &set_returning_functions,
+                ) {
+                    Ok(reading) => reading,
+                    Err(e) => return Response::Error { message: format!("{e:#}") },
+                };
+                let mut answer =
+                    self.reload(models, sources, materializations, incremental, strict_refs, costs, &reading);
+                if let Response::Reloaded {
+                    warehouse: applied,
+                    volatile_functions: volatile,
+                    set_returning_functions: set_returning,
+                    ..
+                } = &mut answer
+                {
+                    *applied = warehouse.map(|w| w.to_ascii_lowercase());
+                    *volatile = volatile_functions;
+                    *set_returning = set_returning_functions;
+                }
+                answer
             }
             Request::Plan { include_cost, include_queue } => self.plan(include_cost, include_queue),
             Request::Restate { model, partitions, include_cost, include_queue } => {
@@ -400,7 +456,7 @@ impl ProjectCache {
         incremental: IncrementalConfig,
         strict_refs: bool,
         costs: Option<Costs>,
-        warehouse: Option<&str>,
+        reading: &Reading,
     ) -> Response {
         let hints = match parse_materializations(materializations) {
             Ok(h) => h,
@@ -409,14 +465,10 @@ impl ProjectCache {
         if let Some(Err(e)) = costs.as_ref().map(Costs::check) {
             return Response::Error { message: format!("{e:#}") };
         }
-        let folding = match freshet_embed::folding_of(warehouse) {
-            Ok(folding) => folding,
-            Err(e) => return Response::Error { message: format!("{e:#}") },
-        };
         // Reparse against a snapshot, outside the lock, so plans keep being answered
         // meanwhile; the write lock in `install` covers the swap and little else.
         let base = self.reload_base();
-        let outcome = match reparse::reload(base.built.as_deref(), &models, &sources, &hints, folding) {
+        let outcome = match reparse::reload(base.built.as_deref(), &models, &sources, &hints, reading) {
             Ok(outcome) => outcome,
             Err(e) => return Response::Error { message: format!("build_project: {e}") },
         };
@@ -429,11 +481,7 @@ impl ProjectCache {
         }
         // Worded once, in freshet-embed, for the reload's answer and for every plan.
         let warnings = undeclared_warnings(&undeclared);
-        let mut answer = self.install(&base, outcome, incremental, costs, warnings, strict_refs);
-        if let Response::Reloaded { warehouse: applied, .. } = &mut answer {
-            *applied = warehouse.map(str::to_ascii_lowercase);
-        }
-        answer
+        self.install(&base, outcome, incremental, costs, warnings, strict_refs)
     }
 
     fn reload_base(&self) -> ReloadBase {
@@ -457,8 +505,13 @@ impl ProjectCache {
     ) -> Response {
         let project = outcome.built.project.clone();
         let folding = outcome.built.folding;
-        let changed = plan_state_differs(&base.project, &base.incremental, &project, &incremental)
-            || folding_of_build(&base.built) != folding;
+        let rows = outcome.built.rows.clone();
+        // Which items the column proof compares moves with the declared set-returning
+        // functions, so a plan staged under others is stale.
+        let read_alike =
+            |built: &Option<Arc<Built>>| folding_of_build(built) == folding && *rows_of_build(built) == *rows;
+        let changed =
+            plan_state_differs(&base.project, &base.incremental, &project, &incremental) || !read_alike(&base.built);
 
         let mut st = self.inner.write().unwrap();
         // Another reload may have landed while this one parsed. The revision has to
@@ -468,15 +521,14 @@ impl ProjectCache {
         let changed = if same_build(&st.built, &base.built) {
             changed
         } else {
-            plan_state_differs(&st.project, &st.incremental, &project, &incremental)
-                || folding_of_build(&st.built) != folding
+            plan_state_differs(&st.project, &st.incremental, &project, &incremental) || !read_alike(&st.built)
         };
         // Keyed by the SQL they were hashed from and how its names were read, so a hash
         // from any reload is exact for any project — this one, or one another reload
         // swaps in after it.
         for (name, (hash, shape)) in outcome.sql_halves {
             if let Some(m) = project.get(&name) {
-                st.sql_halves.insert(name, SqlHalves { sql: m.sql.clone(), folding, hash, shape });
+                st.sql_halves.insert(name, SqlHalves { sql: m.sql.clone(), folding, rows: rows.clone(), hash, shape });
             }
         }
         st.project = project;
@@ -499,6 +551,8 @@ impl ProjectCache {
             warnings: warnings.into_iter().map(|w| w.message).collect(),
             strict_refs,
             warehouse: None,
+            volatile_functions: Vec::new(),
+            set_returning_functions: Vec::new(),
         }
     }
 
@@ -507,20 +561,22 @@ impl ProjectCache {
         let st = &mut *guard;
         // v2 AST-canonical fingerprints (drop-in for freshet_state::fingerprint_project),
         // parsing only SQL the cache has not hashed before.
-        let folding = folding_of_build(&st.built);
-        let current = fingerprints(&st.project, &mut st.sql_halves, folding);
+        let reading = st.built.as_ref().map_or_else(Reading::default, |b| b.reading());
+        let folding = reading.folding;
+        let rows = rows_of_build(&st.built);
+        let current = fingerprints(&st.project, &mut st.sql_halves, folding, &rows);
         let mut changed = changed_models(&st.snapshot, &current);
         // A renamed model is built under its new name, and a model that reads it there
         // and is otherwise as it was is not redefined: `freshet plan`'s rule.
-        let fp = AstFingerprinter::new().folding(folding);
+        let fp = AstFingerprinter::new().reading(&reading);
         let renames = freshet_fingerprint::follow_renames(&st.snapshot, &st.project, &current, &mut changed, &fp);
 
         // A redefined model seeds only the columns its edit can reach, proven against
         // the shape the snapshot recorded when it was last built: `freshet plan`'s rule.
         // Every shape to write comes from the cache `fingerprints` just filled.
         let narrowed =
-            freshet_embed::narrow_renamed(&st.project, &st.snapshot, &changed, &renames, folding, |name, model| {
-                let halves = st.sql_halves.get(name).filter(|h| h.made_from(&model.sql, folding))?;
+            freshet_embed::narrow_renamed(&st.project, &st.snapshot, &changed, &renames, &reading, |name, model| {
+                let halves = st.sql_halves.get(name).filter(|h| h.made_from(&model.sql, folding, &rows))?;
                 halves.shape.as_ref().map(|shape| shape.digest(model))
             });
         let plan = plan_backfill(&st.project, &narrowed.columns);
@@ -643,39 +699,47 @@ impl ProjectCache {
 }
 
 /// What a plan reads of a model's SQL alone, kept beside the SQL it came from and how
-/// its names were read ([`fingerprints`]): its fingerprint's SQL half, and its shape's
+/// it was read ([`fingerprints`]): its fingerprint's SQL half, and its shape's
 /// (`freshet_fingerprint::columns`), if the column proof reads its query.
 struct SqlHalves {
     sql: String,
     folding: Folding,
+    /// The functions that made rows when the shape was made.
+    rows: Arc<SetReturning>,
     hash: SqlHash,
     shape: Option<SqlShape>,
 }
 
 impl SqlHalves {
-    /// Both halves from one parse of `sql`, its names read as `folding` reads them:
-    /// what a full reload keeps from the tree it parsed anyway, made here for a model
-    /// whose SQL that reload did not see.
-    fn of(sql: &str, fp: &AstFingerprinter, folding: Folding) -> SqlHalves {
+    /// Both halves from one parse of `sql`, its names read as `folding` reads them and
+    /// `rows` the functions that make rows: what a full reload keeps from the tree it
+    /// parsed anyway, made here for a model whose SQL that reload did not see.
+    fn of(sql: &str, fp: &AstFingerprinter, folding: Folding, rows: &Arc<SetReturning>) -> SqlHalves {
         let (hash, shape) = match sqlscan::parse_folded(sql, folding) {
             Some(query) => {
-                let shape = SqlShape::of_query(&query).ok();
+                let shape = SqlShape::of_query(&query, rows).ok();
                 (SqlHash::of_query(query), shape)
             }
             None => (fp.hash_sql(sql), None),
         };
-        SqlHalves { sql: sql.to_string(), folding, hash, shape }
+        SqlHalves { sql: sql.to_string(), folding, rows: rows.clone(), hash, shape }
     }
 
-    /// Whether these are the halves of `sql` with its names read as `folding` reads them.
-    fn made_from(&self, sql: &str, folding: Folding) -> bool {
-        self.sql == sql && self.folding == folding
+    /// Whether these are the halves of `sql` read so.
+    fn made_from(&self, sql: &str, folding: Folding, rows: &Arc<SetReturning>) -> bool {
+        self.sql == sql && self.folding == folding && (Arc::ptr_eq(&self.rows, rows) || self.rows == *rows)
     }
 }
 
 /// How the names of `built` were read; as written before the first reload.
 fn folding_of_build(built: &Option<Arc<Built>>) -> Folding {
     built.as_ref().map_or(Folding::AsWritten, |b| b.folding)
+}
+
+/// The functions that made rows in `built`; the built-in ones alone before the first
+/// reload.
+fn rows_of_build(built: &Option<Arc<Built>>) -> Arc<SetReturning> {
+    built.as_ref().map_or_else(Arc::default, |b| b.rows.clone())
 }
 
 /// Each model's AST fingerprint — exactly `AstFingerprinter::new().folding(folding)
@@ -688,19 +752,24 @@ fn folding_of_build(built: &Option<Arc<Built>>) -> Folding {
 /// dependencies, which a reload can change without touching a model's SQL — is hashed
 /// from the model as it is now, every time. Without the cache, a plan parsed every
 /// model: 3.3 s of a replan at 100,000 models, under the write lock.
-fn fingerprints(project: &Project, cache: &mut BTreeMap<String, SqlHalves>, folding: Folding) -> BTreeMap<String, u64> {
+fn fingerprints(
+    project: &Project,
+    cache: &mut BTreeMap<String, SqlHalves>,
+    folding: Folding,
+    rows: &Arc<SetReturning>,
+) -> BTreeMap<String, u64> {
     let fp = AstFingerprinter::new().folding(folding);
     cache.retain(|name, _| project.get(name).is_some());
     let mut out = BTreeMap::new();
     for name in project.names() {
         let model = project.get(name).expect("names() yields known models");
         let halves = match cache.get_mut(name) {
-            Some(halves) if halves.made_from(&model.sql, folding) => halves,
+            Some(halves) if halves.made_from(&model.sql, folding, rows) => halves,
             Some(stale) => {
-                *stale = SqlHalves::of(&model.sql, &fp, folding);
+                *stale = SqlHalves::of(&model.sql, &fp, folding, rows);
                 stale
             }
-            None => cache.entry(name.clone()).or_insert(SqlHalves::of(&model.sql, &fp, folding)),
+            None => cache.entry(name.clone()).or_insert_with(|| SqlHalves::of(&model.sql, &fp, folding, rows)),
         };
         out.insert(name.clone(), halves.hash.finish(model).fingerprint);
     }
@@ -815,6 +884,10 @@ impl ProjectFiles {
             let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
             serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))
         }
+        let settings: freshet_embed::ProjectSettings = match self.settings() {
+            path if path.exists() => json(&Some(path))?,
+            _ => Default::default(),
+        };
         Ok(Request::Reload {
             models: read_models(&self.dir)?,
             sources: json(&self.sources)?,
@@ -829,16 +902,17 @@ impl ProjectFiles {
                 Some(path) if path.exists() => Some(json(&Some(path.clone()))?),
                 _ => None,
             },
-            // Beside the models, as the CLI reads it: no file is no warehouse.
-            warehouse: match self.settings() {
-                path if path.exists() => json::<freshet_embed::ProjectSettings>(&Some(path))?.warehouse,
-                _ => None,
-            },
+            // Beside the models, as the CLI reads it: no file is no warehouse, and no
+            // function declared volatile or set-returning.
+            warehouse: settings.warehouse,
+            volatile_functions: settings.volatile_functions,
+            set_returning_functions: settings.set_returning_functions,
         })
     }
 
-    /// `project.json` in [`dir`](Self::dir): what the project says about itself,
-    /// today the warehouse it runs on ([`freshet_embed::ProjectSettings`]).
+    /// `project.json` in [`dir`](Self::dir): what the project says about itself, the
+    /// warehouse it runs on and its own volatile functions
+    /// ([`freshet_embed::ProjectSettings`]).
     pub fn settings(&self) -> std::path::PathBuf {
         self.dir.join("project.json")
     }
@@ -1391,6 +1465,8 @@ mod tests {
             strict_refs: false,
             costs: None,
             warehouse: None,
+            volatile_functions: Vec::new(),
+            set_returning_functions: Vec::new(),
         })
     }
 
@@ -1434,6 +1510,8 @@ mod tests {
             strict_refs: false,
             costs: None,
             warehouse: None,
+            volatile_functions: Vec::new(),
+            set_returning_functions: Vec::new(),
         })
     }
 
@@ -1523,7 +1601,7 @@ mod tests {
         let shapes_as_the_cli_writes = |cache: &ProjectCache| {
             let project = project(cache);
             let all = project.names().cloned().collect();
-            freshet_embed::narrow(&project, &StateSnapshot::default(), &all, Folding::AsWritten).shapes
+            freshet_embed::narrow(&project, &StateSnapshot::default(), &all, &Reading::default()).shapes
         };
         let committed = |cache: &ProjectCache| cache.inner.read().unwrap().snapshot.clone();
         let cache = ProjectCache::new();
@@ -1648,11 +1726,11 @@ mod tests {
                     columns: vec![freshet_core::Column::new("a", Vec::new())],
                     depends_on: Vec::new(),
                 };
-                let halves = SqlHalves::of(sql, &fp, folding);
+                let halves = SqlHalves::of(sql, &fp, folding, &Arc::default());
                 assert_eq!(halves.hash.finish(&model), fp.fingerprint_model(&model), "{sql} {folding:?}");
                 assert_eq!(
                     halves.shape.map(|s| s.digest(&model)),
-                    freshet_fingerprint::columns::digest(sql, &model, folding).ok(),
+                    freshet_fingerprint::columns::digest(sql, &model, &Reading::new(folding)).ok(),
                     "{sql} {folding:?}"
                 );
             }
@@ -1675,6 +1753,8 @@ mod tests {
             strict_refs: false,
             costs: None,
             warehouse: None,
+            volatile_functions: Vec::new(),
+            set_returning_functions: Vec::new(),
         });
         let message = commit_error(&cache, token);
         assert!(message.starts_with("stale plan"), "{message}");
@@ -1855,6 +1935,8 @@ mod tests {
             strict_refs: true,
             costs: None,
             warehouse: None,
+            volatile_functions: Vec::new(),
+            set_returning_functions: Vec::new(),
         })
     }
 
@@ -2008,6 +2090,8 @@ mod tests {
                 strict_refs: false,
                 costs: None,
                 warehouse: warehouse.map(str::to_string),
+                volatile_functions: Vec::new(),
+                set_returning_functions: Vec::new(),
             })
         };
         let shouted: Vec<(String, String)> = owned(CHAIN).into_iter().map(|(n, s)| (n, s.to_uppercase())).collect();
@@ -2037,6 +2121,73 @@ mod tests {
         assert_eq!(cache.revision(), unsaid.revision, "a refused reload keeps the revision");
     }
 
+    /// A reload declaring the project's own volatile functions rebuilds what reads a
+    /// column calling one with its model, as `freshet plan` does with `project.json`;
+    /// declaring others takes the full path, since they decide which columns are
+    /// volatile.
+    #[test]
+    fn a_reload_declaring_a_volatile_function_rebuilds_what_reads_its_column() {
+        let cache = ProjectCache::new();
+        let reload = |stg_b: &str, declared: &[&str]| {
+            const READERS: &[(&str, &str)] =
+                &[("stg", ""), ("reads_a", "select a from stg"), ("reads_b", "select b from stg")];
+            cache.handle(Request::Reload {
+                models: owned(&edit(READERS, "stg", stg_b)),
+                sources: raw(),
+                materializations: BTreeMap::new(),
+                incremental: IncrementalConfig::default(),
+                strict_refs: false,
+                costs: None,
+                warehouse: None,
+                volatile_functions: declared.iter().map(|d| d.to_string()).collect(),
+                set_returning_functions: Vec::new(),
+            })
+        };
+        const BASE: &str = "select analytics.draw(a) as a, b + 1 as b from raw";
+        const EDITED: &str = "select analytics.draw(a) as a, b + 2 as b from raw";
+        // The answer names what it declared, so a client can tell this daemon read them.
+        let first = reload(BASE, &["analytics.draw"]);
+        let declared = vec!["analytics.draw".to_string()];
+        assert!(matches!(&first, Response::Reloaded { volatile_functions: d, .. } if *d == declared), "{first:?}");
+        let (token, _) = planned(&cache);
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+
+        let edited = reloaded(reload(EDITED, &["analytics.draw"]));
+        assert_eq!(edited.full_rebuild, None);
+        assert_eq!(planned(&cache).1, names(&["stg", "reads_a", "reads_b"]));
+
+        let unsaid = reload(EDITED, &[]);
+        assert!(matches!(&unsaid, Response::Reloaded { volatile_functions: d, .. } if d.is_empty()), "{unsaid:?}");
+        let undeclared = reloaded(unsaid);
+        assert!(undeclared.full_rebuild.as_deref().is_some_and(|why| why.contains("volatile")), "{undeclared:?}");
+        assert_eq!(planned(&cache).1, names(&["stg", "reads_b"]), "undeclared, `draw` reads as deterministic");
+
+        let refused = reload(EDITED, &[""]);
+        let empty = "an empty name in `volatile_functions`";
+        assert!(matches!(&refused, Response::Error { message } if message.starts_with(empty)), "{refused:?}");
+    }
+
+    /// `project.json`'s volatile functions reach the reload a watched or started daemon
+    /// makes from the files on disk.
+    #[test]
+    fn the_files_reload_with_project_json_s_volatile_functions() {
+        let dir = std::env::temp_dir().join(format!("freshet-serve-volatile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stg.sql"), "select draw(1) as a").unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"warehouse":"postgres","volatile_functions":["draw"]}"#).unwrap();
+        let files =
+            ProjectFiles { dir: dir.clone(), sources: None, materializations: None, incremental: None, costs: None };
+        let request = files.reload_request();
+        std::fs::remove_dir_all(&dir).unwrap();
+        match request.unwrap() {
+            Request::Reload { warehouse, volatile_functions, .. } => {
+                assert_eq!(warehouse.as_deref(), Some("postgres"));
+                assert_eq!(volatile_functions, ["draw"]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn a_reload_racing_another_is_measured_against_what_it_replaces() {
         let cache = ProjectCache::new();
@@ -2046,7 +2197,7 @@ mod tests {
         // identical reload, which would keep the revision...
         let base = cache.reload_base();
         let outcome =
-            reparse::reload(base.built.as_deref(), &owned(CHAIN), &raw(), &BTreeMap::new(), Folding::AsWritten)
+            reparse::reload(base.built.as_deref(), &owned(CHAIN), &raw(), &BTreeMap::new(), &Reading::default())
                 .unwrap();
 
         // ...but reload B lands first with an edit, and a plan is staged against it.
@@ -2179,6 +2330,8 @@ mod tests {
             strict_refs: false,
             costs,
             warehouse: None,
+            volatile_functions: Vec::new(),
+            set_returning_functions: Vec::new(),
         })
     }
 

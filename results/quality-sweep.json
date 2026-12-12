@@ -168,6 +168,94 @@
       "truth": 1578,
       "planned": 1578,
       "missed": 0
+    },
+    {
+      "fan_in": 1,
+      "reads": 2,
+      "edit": "key",
+      "closure": 5156,
+      "truth": 4015,
+      "planned": 4015,
+      "missed": 0,
+      "subqueries": true,
+      "conservative": 5156
+    },
+    {
+      "fan_in": 1,
+      "reads": 2,
+      "edit": "value",
+      "closure": 5156,
+      "truth": 1592,
+      "planned": 1592,
+      "missed": 0,
+      "subqueries": true,
+      "conservative": 5156
+    },
+    {
+      "fan_in": 1,
+      "reads": 8,
+      "edit": "key",
+      "closure": 5329,
+      "truth": 4663,
+      "planned": 4663,
+      "missed": 0,
+      "subqueries": true,
+      "conservative": 5329
+    },
+    {
+      "fan_in": 1,
+      "reads": 8,
+      "edit": "value",
+      "closure": 5329,
+      "truth": 1989,
+      "planned": 1989,
+      "missed": 0,
+      "subqueries": true,
+      "conservative": 5329
+    },
+    {
+      "fan_in": 2,
+      "reads": 2,
+      "edit": "key",
+      "closure": 6012,
+      "truth": 5752,
+      "planned": 5752,
+      "missed": 0,
+      "subqueries": true,
+      "conservative": 6012
+    },
+    {
+      "fan_in": 2,
+      "reads": 2,
+      "edit": "value",
+      "closure": 6012,
+      "truth": 1135,
+      "planned": 1135,
+      "missed": 0,
+      "subqueries": true,
+      "conservative": 6012
+    },
+    {
+      "fan_in": 4,
+      "reads": 2,
+      "edit": "key",
+      "closure": 6873,
+      "truth": 6856,
+      "planned": 6856,
+      "missed": 0,
+      "subqueries": true,
+      "conservative": 6873
+    },
+    {
+      "fan_in": 4,
+      "reads": 2,
+      "edit": "value",
+      "closure": 6873,
+      "truth": 1599,
+      "planned": 1599,
+      "missed": 0,
+      "subqueries": true,
+      "conservative": 6873
     }
   ]
 }

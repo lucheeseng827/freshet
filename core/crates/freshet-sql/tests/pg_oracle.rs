@@ -3,10 +3,20 @@
 //! The planner's one unforgivable error is an **under-rebuild**: skipping a model
 //! whose data changed. Unit tests pin the patterns we thought of; this test asks
 //! PostgreSQL. Each case generates a random project — joins, filters, aggregates,
-//! `DISTINCT`, `UNION`, import CTEs, scalar and `IN` subqueries, windows,
-//! `ORDER BY … LIMIT`, cross joins, set-returning functions — over random data, builds every model, then
-//! changes one model and builds everything again. Every model whose rows actually
-//! changed must be in the plan the planner computes for that change.
+//! `DISTINCT`, `UNION`, import CTEs, scalar and `IN` subqueries, correlated scalar,
+//! count and `[NOT] EXISTS` subqueries, windows,
+//! `ORDER BY … LIMIT`, cross joins, set-returning functions, `random()` — over random data, builds
+//! every model, then changes one model and builds everything again. Every model whose
+//! rows actually changed must be in the plan the planner computes for that change.
+//!
+//! `random()` is the oracle's own here: one draw per build of a model, which a
+//! rebuild redraws. The second build gives a new draw to the models the plan rebuilds
+//! and the first one's to the rest, as a warehouse that ran the plan would hold them,
+//! so a model left out of the plan that reads a redrawn column shows as changed.
+//! A third test reads `pg_proc` for every function PostgreSQL marks volatile, and
+//! fails on one the planner does not know that a column could hold. A fourth asks
+//! which of PostgreSQL's special date/time inputs (`'today'`, `'epoch'`, …) read the
+//! clock, and fails where the planner marks a string otherwise.
 //!
 //! Two kinds of change, because they exercise different halves of the planner:
 //!
@@ -30,7 +40,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 use freshet_core::{plan_backfill, Project};
-use freshet_sql::{build_project, Catalog};
+use freshet_sql::{analyze, build_project, Catalog};
 
 // ---- a tiny deterministic RNG (no dependency for a test) ----------------------
 
@@ -146,6 +156,39 @@ enum Shape {
         a: usize,
         c: i64,
     },
+    /// A correlated scalar subquery: each row's `w` is the largest `v` of `b`'s rows
+    /// with its `k`.
+    CorrScalar {
+        a: usize,
+        b: usize,
+        c: i64,
+    },
+    /// `[NOT] EXISTS`, correlated on `k` and filtered on `b`'s `v`: decides rows only.
+    Exists {
+        a: usize,
+        b: usize,
+        c: i64,
+        negated: bool,
+    },
+    /// A correlated count of `b`'s rows with a `v` at most this row's. It names no
+    /// column of `b` but `v`, so a change to `b`'s other columns reaches it only
+    /// through `b`'s rows.
+    CorrCount {
+        a: usize,
+        b: usize,
+        c: i64,
+    },
+    /// A column drawn from `random()`: every rebuild redraws `v`, which most shapes
+    /// read, whatever else changed — an edit to `w` alone included.
+    Draw {
+        a: usize,
+        c: i64,
+    },
+    /// Rows chosen by `random()`: a rebuild may keep other rows, so every column moves.
+    DrawRows {
+        a: usize,
+        c: i64,
+    },
 }
 
 impl Shape {
@@ -159,7 +202,7 @@ impl Shape {
         };
         let b = rng.below(upto);
         let c = rng.int(-3, 8);
-        match rng.below(15) {
+        match rng.below(20) {
             0 => Shape::Project { a, c },
             1 => Shape::Filter { a, c },
             2 => Shape::Join {
@@ -192,6 +235,16 @@ impl Shape {
             11 => Shape::CrossCount { a, b, c },
             12 => Shape::Series { a, c },
             13 => Shape::KeyCount { a, c },
+            14 => Shape::CorrScalar { a, b, c },
+            15 => Shape::Exists {
+                a,
+                b,
+                c,
+                negated: rng.chance(40),
+            },
+            16 => Shape::CorrCount { a, b, c },
+            17 => Shape::Draw { a, c },
+            18 => Shape::DrawRows { a, c },
             _ => Shape::KeysOnly { a, c },
         }
     }
@@ -199,14 +252,18 @@ impl Shape {
     fn cols(&self, rels: &[Rel]) -> Vec<&'static str> {
         match self {
             Shape::Project { a, .. } if rels[*a].cols.contains(&"id") => vec!["id", "k", "v", "w"],
-            Shape::Filter { a, .. } | Shape::Semi { a, .. } => rels[*a].cols.clone(),
+            Shape::Filter { a, .. } | Shape::Semi { a, .. } | Shape::Exists { a, .. } => {
+                rels[*a].cols.clone()
+            }
             Shape::Distinct { .. }
             | Shape::Union { .. }
             | Shape::ImportCte { .. }
             | Shape::TopN { .. }
             | Shape::CrossCount { .. }
             | Shape::KeyCount { .. }
-            | Shape::KeysOnly { .. } => vec!["k", "v"],
+            | Shape::KeysOnly { .. }
+            | Shape::CorrCount { .. }
+            | Shape::DrawRows { .. } => vec!["k", "v"],
             _ => vec!["k", "v", "w"],
         }
     }
@@ -274,6 +331,31 @@ impl Shape {
                 format!("select k, count(*) + {c} as v from {} group by k", n(a))
             }
             Shape::KeysOnly { a, c } => format!("select k, k * 2 + {c} as v from {}", n(a)),
+            Shape::CorrScalar { a, b, c } => format!(
+                "select x.k, x.v, (select coalesce(max(y.v), 0) + {c} from {} y where y.k = x.k) as w \
+                 from {} x",
+                n(b),
+                n(a)
+            ),
+            Shape::Exists { a, b, c, negated } => format!(
+                "select {} from {} x where {}exists (select 1 from {} y where y.k = x.k and y.v > {c})",
+                rels[*a].cols.iter().map(|col| format!("x.{col}")).collect::<Vec<_>>().join(", "),
+                n(a),
+                if *negated { "not " } else { "" },
+                n(b)
+            ),
+            Shape::CorrCount { a, b, c } => format!(
+                "select x.k, (select count(*) from {} y where y.v <= x.v) + {c} as v from {} x",
+                n(b),
+                n(a)
+            ),
+            Shape::Draw { a, c } => format!(
+                "select k, floor(random() * 100)::int as v, v + {c} as w from {}",
+                n(a)
+            ),
+            Shape::DrawRows { a, c } => {
+                format!("select k, v from {} where random() * 10 > {c}", n(a))
+            }
         }
     }
 
@@ -284,11 +366,14 @@ impl Shape {
             | Shape::Join { .. }
             | Shape::Scalar { .. }
             | Shape::Window { .. }
-            | Shape::Series { .. } => Some("w"),
+            | Shape::Series { .. }
+            | Shape::CorrScalar { .. }
+            | Shape::Draw { .. } => Some("w"),
             Shape::Agg { .. }
             | Shape::CrossCount { .. }
             | Shape::KeyCount { .. }
-            | Shape::KeysOnly { .. } => Some("v"),
+            | Shape::KeysOnly { .. }
+            | Shape::CorrCount { .. } => Some("v"),
             Shape::Union { all: true, .. } => Some("v"),
             _ => None,
         }
@@ -310,7 +395,12 @@ impl Shape {
             | Shape::CrossCount { c, .. }
             | Shape::Series { c, .. }
             | Shape::KeyCount { c, .. }
-            | Shape::KeysOnly { c, .. } => bump(c, rng),
+            | Shape::KeysOnly { c, .. }
+            | Shape::CorrScalar { c, .. }
+            | Shape::Exists { c, .. }
+            | Shape::CorrCount { c, .. }
+            | Shape::Draw { c, .. }
+            | Shape::DrawRows { c, .. } => bump(c, rng),
             Shape::Join { c, bound, .. } => {
                 if rng.chance(50) {
                     bump(c, rng)
@@ -341,7 +431,10 @@ impl Shape {
             | Shape::Union { c, .. }
             | Shape::Series { c, .. }
             | Shape::KeyCount { c, .. }
-            | Shape::KeysOnly { c, .. } => *c += 5,
+            | Shape::KeysOnly { c, .. }
+            | Shape::CorrScalar { c, .. }
+            | Shape::CorrCount { c, .. }
+            | Shape::Draw { c, .. } => *c += 5,
             _ => unreachable!("not a value-only shape"),
         }
         s
@@ -445,16 +538,28 @@ fn sources() -> Vec<Rel> {
 
 // ---- running it ----------------------------------------------------------------
 
+/// The draw every model gets in the first build, and a model the plan rebuilds in the
+/// second.
+const FIRST_DRAW: f64 = 0.25;
+const REDRAWN: f64 = 0.75;
+
 /// Build every model in a fresh schema and return each one's content hash.
+///
+/// `random()` is a function of the schema, ahead of PostgreSQL's own on the search
+/// path: it returns `draw(model)` for every row of the model being built, so whether
+/// a model's draw moved between two builds is the caller's to say.
 fn build_and_hash(
     url: &str,
     schema: &str,
     data: &[String],
     models: &[(String, String)],
+    draw: &dyn Fn(&str) -> f64,
 ) -> BTreeMap<String, String> {
     let mut script = format!(
         "\\set ON_ERROR_STOP 1\nset client_min_messages = warning;\ndrop schema if exists {schema} cascade;\n\
-         create schema {schema};\nset search_path = {schema};\n\
+         create schema {schema};\nset search_path = {schema}, pg_catalog;\n\
+         create function random() returns double precision language sql volatile \
+         as $$ select current_setting('freshet.draw')::double precision $$;\n\
          create table src1 (id int, k int, v int, w int);\ncreate table src2 (id int, k int, v int);\n"
     );
     for d in data {
@@ -462,7 +567,10 @@ fn build_and_hash(
         script.push_str(";\n");
     }
     for (name, sql) in models {
-        script.push_str(&format!("create table {name} as {sql};\n"));
+        script.push_str(&format!(
+            "set freshet.draw = '{}';\ncreate table {name} as {sql};\n",
+            draw(name)
+        ));
     }
     for (name, _) in models {
         script.push_str(&format!(
@@ -542,19 +650,26 @@ fn every_model_whose_rows_change_is_in_the_plan() {
         };
         let after_models = case.models(&after);
 
-        let before = build_and_hash(&url, &schema, &case.data, &before_models);
-        let after_hash = build_and_hash(&url, &schema, &case.data, &after_models);
-        let changed: BTreeSet<&String> = before
-            .keys()
-            .filter(|m| before.get(*m) != after_hash.get(*m))
-            .collect();
-
         let columns: BTreeSet<String> = match value_col {
             Some(c) => BTreeSet::from([c.to_string()]),
             None => project.get(&name).unwrap().output_columns(),
         };
         let plan = plan_backfill(&project, &BTreeMap::from([(name.clone(), columns.clone())]));
         let planned: BTreeSet<&String> = plan.models.iter().collect();
+
+        let before = build_and_hash(&url, &schema, &case.data, &before_models, &|_| FIRST_DRAW);
+        let redraw = |m: &str| {
+            if plan.models.iter().any(|p| p == m) {
+                REDRAWN
+            } else {
+                FIRST_DRAW
+            }
+        };
+        let after_hash = build_and_hash(&url, &schema, &case.data, &after_models, &redraw);
+        let changed: BTreeSet<&String> = before
+            .keys()
+            .filter(|m| before.get(*m) != after_hash.get(*m))
+            .collect();
 
         let missed: Vec<&&String> = changed.iter().filter(|m| !planned.contains(**m)).collect();
         if !missed.is_empty() {
@@ -640,6 +755,22 @@ fn every_shape(a: usize, b: usize) -> Vec<Shape> {
         Shape::Series { a, c: 1 },
         Shape::KeyCount { a, c: 1 },
         Shape::KeysOnly { a, c: 1 },
+        Shape::CorrScalar { a, b, c: 1 },
+        Shape::Exists {
+            a,
+            b,
+            c: 2,
+            negated: false,
+        },
+        Shape::Exists {
+            a,
+            b,
+            c: 2,
+            negated: true,
+        },
+        Shape::CorrCount { a, b, c: 1 },
+        Shape::Draw { a, c: 1 },
+        Shape::DrawRows { a, c: 4 },
     ]
 }
 
@@ -649,7 +780,9 @@ fn every_shape(a: usize, b: usize) -> Vec<Shape> {
 /// shape feeding another — a set-returning projection read by a model that reads only
 /// its key, say — turns up once in thousands of random projects, and here in every
 /// run. The root changes both ways (a definition change, and a value-only one where
-/// the shape has a value column), so the change crosses two hops of lineage.
+/// the shape has a value column), so the change crosses two hops of lineage. A `y`
+/// that reads two relations reads `x` both ways: as its first, and as the second
+/// (`src1` first), which for a subquery is the side inside it.
 #[test]
 #[ignore = "needs a live PostgreSQL (FRESHET_PG_URL) and psql"]
 fn every_three_model_chain_is_sound() {
@@ -674,7 +807,11 @@ fn every_three_model_chain_is_sound() {
             if value_only && x.value_column().is_none() {
                 continue;
             }
-            for (j, y) in shapes.iter().enumerate() {
+            let ys = shapes.iter().enumerate().flat_map(|(j, y)| {
+                let through_b = reads_two(y).then(|| (j, with_inputs(y, 0, 2)));
+                std::iter::once((j, with_inputs(y, 2, 1))).chain(through_b)
+            });
+            for (j, y) in ys {
                 for (k, z) in shapes.iter().enumerate() {
                     let n = chains.len();
                     let names = [
@@ -682,7 +819,7 @@ fn every_three_model_chain_is_sound() {
                         format!("c{n}_y{j}"),
                         format!("c{n}_z{k}"),
                     ];
-                    let chain = [x.clone(), with_inputs(y, 2, 1), with_inputs(z, 3, 1)];
+                    let chain = [x.clone(), y.clone(), with_inputs(z, 3, 1)];
                     let changed_x = if value_only {
                         x.with_value_bumped()
                     } else {
@@ -713,37 +850,48 @@ fn every_three_model_chain_is_sound() {
         let before_models = flat(|c| &c.before);
         let after_models = flat(|c| &c.after);
         let project = build_project(&before_models, &catalog()).expect("every chain builds");
-        let before = build_and_hash(&url, &schema, &data, &before_models);
-        let after = build_and_hash(&url, &schema, &data, &after_models);
+        let plans: Vec<Vec<String>> = batch
+            .iter()
+            .map(|c| {
+                let root = &c.names[0];
+                let columns = c
+                    .root_columns
+                    .clone()
+                    .unwrap_or_else(|| project.get(root).unwrap().output_columns());
+                plan_backfill(&project, &BTreeMap::from([(root.clone(), columns)])).models
+            })
+            .collect();
+        let planned: BTreeSet<&str> = plans.iter().flatten().map(String::as_str).collect();
+        let redraw = |m: &str| {
+            if planned.contains(m) {
+                REDRAWN
+            } else {
+                FIRST_DRAW
+            }
+        };
+        let before = build_and_hash(&url, &schema, &data, &before_models, &|_| FIRST_DRAW);
+        let after = build_and_hash(&url, &schema, &data, &after_models, &redraw);
 
-        for c in batch {
+        for (c, plan) in batch.iter().zip(&plans) {
             let root = &c.names[0];
-            let columns = c
-                .root_columns
-                .clone()
-                .unwrap_or_else(|| project.get(root).unwrap().output_columns());
-            let plan = plan_backfill(&project, &BTreeMap::from([(root.clone(), columns)]));
             let changed: Vec<&String> = c
                 .names
                 .iter()
                 .filter(|m| before.get(*m) != after.get(*m))
                 .collect();
-            let missed: Vec<&&String> = changed
-                .iter()
-                .filter(|m| !plan.models.contains(m))
-                .collect();
+            let missed: Vec<&&String> = changed.iter().filter(|m| !plan.contains(m)).collect();
             if !missed.is_empty() {
                 failures.push(format!(
                     "{} ({}): rows changed in {missed:?}, plan {:?}\n  before: {:#?}\n  after root: {}",
                     root,
                     if c.root_columns.is_some() { "value-only" } else { "definition" },
-                    plan.models,
+                    plan,
                     c.before,
                     c.after[0]
                 ));
             }
             changed_total += changed.len();
-            planned_total += plan.models.len();
+            planned_total += plan.len();
         }
     }
 
@@ -777,17 +925,27 @@ fn with_inputs(shape: &Shape, a_: usize, b_: usize) -> Shape {
         | Shape::Window { a, .. }
         | Shape::Series { a, .. }
         | Shape::KeyCount { a, .. }
-        | Shape::KeysOnly { a, .. } => *a = a_,
+        | Shape::KeysOnly { a, .. }
+        | Shape::Draw { a, .. }
+        | Shape::DrawRows { a, .. } => *a = a_,
         Shape::Join { a, b, .. }
         | Shape::Semi { a, b, .. }
         | Shape::Union { a, b, .. }
         | Shape::Scalar { a, b, .. }
-        | Shape::CrossCount { a, b, .. } => {
+        | Shape::CrossCount { a, b, .. }
+        | Shape::CorrScalar { a, b, .. }
+        | Shape::Exists { a, b, .. }
+        | Shape::CorrCount { a, b, .. } => {
             *a = a_;
             *b = b_;
         }
     }
     s
+}
+
+/// Whether a shape reads a second relation, `b`.
+fn reads_two(shape: &Shape) -> bool {
+    with_inputs(shape, 0, 0).sql(&sources()) != with_inputs(shape, 0, 1).sql(&sources())
 }
 
 /// SQL for a chain: `names[i]` reads `names[i - 1]` (the first reads `src1`).
@@ -803,4 +961,167 @@ fn chain_sql(names: &[String; 3], chain: &[Shape; 3]) -> [String; 3] {
         });
     }
     [sql[0].clone(), sql[1].clone(), sql[2].clone()]
+}
+
+/// What PostgreSQL itself calls volatile, and is not a value a model's column could
+/// hold differently from one rebuild to the next, with why: a name, or a prefix when
+/// it ends in `_`. Everything else of `pg_catalog`'s that `pg_proc` marks volatile
+/// must be in the planner's list.
+const NOT_A_REDRAWN_VALUE: &[(&str, &str)] = &[
+    (
+        "pg_",
+        "the server's own state: statistics, locks, sessions, replication",
+    ),
+    ("binary_upgrade_", "pg_upgrade's"),
+    ("lo_", "large-object storage"),
+    ("loread", "large-object storage"),
+    ("lowrite", "large-object storage"),
+    ("brin_", "index maintenance"),
+    ("gin_clean_pending_list", "index maintenance"),
+    ("amvalidate", "an access method's internals"),
+    ("bthandler", "an access method's internals"),
+    ("hashhandler", "an access method's internals"),
+    ("gisthandler", "an access method's internals"),
+    ("ginhandler", "an access method's internals"),
+    ("spghandler", "an access method's internals"),
+    ("brinhandler", "an access method's internals"),
+    ("heap_tableam_handler", "an access method's internals"),
+    ("plpgsql_", "a language's internals"),
+    ("dsnowball_", "a dictionary's internals"),
+    (
+        "bernoulli",
+        "a TABLESAMPLE method, which a query cannot call",
+    ),
+    ("system", "a TABLESAMPLE method, which a query cannot call"),
+    ("set_config", "sets a setting and returns its argument"),
+    ("setseed", "seeds random() and returns nothing"),
+    (
+        "current_query",
+        "the statement's own text, the same on every rebuild",
+    ),
+    ("txid_status", "a transaction's internals"),
+    ("currtid2", "a tuple's internals"),
+    // These run SQL passed as text: a read lineage cannot see, which no mark of the
+    // column fixes, since what changes is a table, not a draw.
+    ("query_to_xml", "runs SQL passed as text"),
+    ("query_to_xmlschema", "runs SQL passed as text"),
+    ("query_to_xml_and_xmlschema", "runs SQL passed as text"),
+    ("cursor_to_xml", "runs SQL passed as text"),
+    ("cursor_to_xmlschema", "runs SQL passed as text"),
+    ("ts_stat", "runs SQL passed as text"),
+    ("ts_rewrite", "runs SQL passed as text"),
+];
+
+/// Every function PostgreSQL marks volatile that a model could call for a value is
+/// one the planner reads as volatile. A newer PostgreSQL adding one fails here, to be
+/// listed or excluded above with its reason.
+#[test]
+#[ignore = "needs a live PostgreSQL (FRESHET_PG_URL) and psql"]
+fn every_volatile_function_postgresql_has_is_known() {
+    let url = std::env::var("FRESHET_PG_URL").expect("set FRESHET_PG_URL");
+    let out = Command::new("psql")
+        .args([url.as_str(), "-X", "-q", "-A", "-t", "-c"])
+        .arg(
+            "select distinct p.proname from pg_proc p \
+             where p.pronamespace = 'pg_catalog'::regnamespace and p.provolatile = 'v' \
+             and p.prokind = 'f' and p.prorettype not in ('trigger'::regtype, 'event_trigger'::regtype) \
+             order by 1",
+        )
+        .output()
+        .expect("psql on PATH");
+    assert!(
+        out.status.success(),
+        "psql failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "random"),
+        "no volatile functions read: {names:?}"
+    );
+    let excluded = |name: &str| {
+        NOT_A_REDRAWN_VALUE.iter().any(|(n, _)| {
+            if n.ends_with('_') {
+                name.starts_with(n)
+            } else {
+                name == *n
+            }
+        })
+    };
+    let unknown: Vec<&String> = names
+        .iter()
+        .filter(|n| !excluded(n) && !freshet_sql::is_volatile_function(n))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "PostgreSQL's volatile functions the planner does not know: {unknown:?}"
+    );
+}
+
+/// PostgreSQL's special date/time inputs (its documentation's "Special Date/Time
+/// Inputs"), each as the type that takes it. `allballs` is a time alone, midnight UTC.
+const SPECIAL_INPUTS: &[(&str, &str)] = &[
+    ("epoch", "timestamptz"),
+    ("infinity", "timestamptz"),
+    ("-infinity", "timestamptz"),
+    ("now", "timestamptz"),
+    ("today", "timestamptz"),
+    ("tomorrow", "timestamptz"),
+    ("yesterday", "timestamptz"),
+    ("allballs", "time"),
+];
+
+/// A special input reads the clock exactly when the planner marks the string volatile:
+/// PostgreSQL says which ones land within two days of `now()`, and the rest are
+/// constants a rebuild cannot move.
+#[test]
+#[ignore = "needs a live PostgreSQL (FRESHET_PG_URL) and psql"]
+fn every_special_date_input_that_reads_the_clock_is_volatile() {
+    let url = std::env::var("FRESHET_PG_URL").expect("set FRESHET_PG_URL");
+    let query = SPECIAL_INPUTS
+        .iter()
+        .map(|(word, ty)| match *ty {
+            "time" => format!("select '{word}', '{word}'::time = '00:00:00'::time is not true"),
+            _ => format!(
+                "select '{word}', '{word}'::{ty} \
+                 between now() - interval '2 days' and now() + interval '2 days'"
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(" union all ");
+    let out = Command::new("psql")
+        .args([url.as_str(), "-X", "-q", "-A", "-t", "-F", "\t", "-c"])
+        .arg(&query)
+        .output()
+        .expect("psql on PATH");
+    assert!(
+        out.status.success(),
+        "psql failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reads_the_clock: BTreeMap<String, bool> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(word, t)| (word.to_string(), t == "t"))
+        .collect();
+    assert_eq!(
+        reads_the_clock.len(),
+        SPECIAL_INPUTS.len(),
+        "{reads_the_clock:?}"
+    );
+    let catalog: Catalog = [("up".to_string(), vec!["x".to_string()])].into();
+    let known = BTreeSet::from(["up".to_string()]);
+    for (word, ty) in SPECIAL_INPUTS {
+        let sql = format!("select x, '{word}'::{ty} as v from up");
+        let lineage = analyze(&sql, &known, &catalog).unwrap();
+        let volatile = lineage.columns.iter().any(|c| c.name == "v" && c.volatile);
+        assert_eq!(
+            volatile, reads_the_clock[*word],
+            "'{word}'::{ty}: PostgreSQL reads the clock: {}, the planner marks it volatile: {volatile}",
+            reads_the_clock[*word]
+        );
+    }
 }

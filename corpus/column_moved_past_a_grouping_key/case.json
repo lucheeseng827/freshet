@@ -1,0 +1,7 @@
+{
+  "edit": "revenue moves total_cents ahead of customer_id, which its GROUP BY names, and doubles orders; revenue_by_position names revenue's columns by position, so its customer column holds the total now",
+  "must": {
+    "revenue": "its columns are in another order, and orders doubled",
+    "revenue_by_position": "it names revenue's columns by position, so customer is the total now and cents the customer"
+  }
+}

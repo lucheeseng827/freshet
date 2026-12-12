@@ -163,7 +163,7 @@ def test_the_golden_plan_compiles_end_to_end():
 
 
 def test_the_contract_version_is_stamped():
-    assert WIRE_CONTRACT_VERSION == "planner-embed/8"
+    assert WIRE_CONTRACT_VERSION == "planner-embed/10"
 
 
 def test_a_cold_plan_says_so_and_a_warm_one_is_unchanged():

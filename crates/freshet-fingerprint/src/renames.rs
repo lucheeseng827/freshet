@@ -308,7 +308,7 @@ fn follow_columns(
     let mut followed = BTreeSet::new();
     for name in changed.iter() {
         let (Some(model), Some(then)) = (project.get(name), prior.shapes.get(name)) else { continue };
-        let Ok(reach) = crate::columns::reach(then, &model.sql, model, fp.folding, &[]) else { continue };
+        let Ok(reach) = crate::columns::reach(then, &model.sql, model, &fp.reading, &[]) else { continue };
         if reach.renamed.is_empty() {
             continue;
         }
@@ -369,13 +369,13 @@ mod rewrite {
             }
             let mut tree = structural_tree(&model.sql)?;
             let Statement::Query(query) = &mut tree else { return None };
-            self.folding.fold(query);
+            self.reading.folding.fold(query);
 
             // Each name as written, and as the warehouse reads it unquoted.
             let mut spellings: Vec<(String, String)> = Vec::new();
             for (now, then) in relations {
                 spellings.push((now.clone(), then.clone()));
-                let folded = (self.folding.column(now), self.folding.column(then));
+                let folded = (self.reading.folding.column(now), self.reading.folding.column(then));
                 if folded.0 != *now {
                     spellings.push(folded);
                 }
@@ -392,7 +392,7 @@ mod rewrite {
                 return None;
             }
 
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = freshet_state::FingerprintHasher::new();
             hash_tree(&tree, &mut h);
             let deps = model.depends_on.iter().map(|d| models.get(d).unwrap_or(d).as_str());
             Some(finish_with(h, model, deps))
@@ -415,10 +415,11 @@ mod rewrite {
         ) -> Option<BTreeSet<String>> {
             let lower = |name: &String| name.to_ascii_lowercase();
             let mut followers = BTreeSet::new();
+            let rows = freshet_sql::SetReturning::of(&self.reading);
             for name in project.downstream_of(model) {
                 let reader = project.get(name)?;
-                let query = sqlscan::parse_folded(&reader.sql, self.folding)?;
-                let shape = sqlscan::shape(&query)?;
+                let query = sqlscan::parse_folded(&reader.sql, self.reading.folding)?;
+                let shape = sqlscan::shape(&query, &rows)?;
                 let whole = shape.flows.iter().any(|(_, names)| names.contains(WHOLE_ROW));
                 if shape.star || whole || shape.whole_rows_elsewhere || joins_naturally(&query) {
                     return None;
@@ -456,7 +457,7 @@ mod rewrite {
             }
             let Some(mut tree) = structural_tree(&reader.sql) else { return false };
             let Statement::Query(query) = &mut tree else { return false };
-            self.folding.fold(query);
+            self.reading.folding.fold(query);
             let mut scopes = Scopes::default();
             let _ = Visit::visit(&tree, &mut scopes);
             let named = |name: &str| columns.iter().any(|(now, then)| name == now || name == then);
@@ -477,7 +478,7 @@ mod rewrite {
             if spellings.iter().any(|(now, _)| uses(&format!("{tree:?}"), now)) {
                 return false;
             }
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = freshet_state::FingerprintHasher::new();
             hash_tree(&tree, &mut h);
             finish_with(h, reader, reader.depends_on.iter().map(String::as_str)) == *stored
         }
@@ -1076,7 +1077,7 @@ mod tests {
             .names()
             .filter_map(|name| {
                 let m = then.get(name).unwrap();
-                crate::columns::digest(&m.sql, m, freshet_sql::Folding::AsWritten).ok().map(|d| (name.clone(), d))
+                crate::columns::digest(&m.sql, m, &freshet_sql::Reading::default()).ok().map(|d| (name.clone(), d))
             })
             .collect();
         let prior = StateSnapshot { fingerprints: fp.fingerprint_project(then), shapes, ..Default::default() };

@@ -1,0 +1,8 @@
+{
+  "edit": "stg_orders fixes a double space inside the string its filter compares status with, so the partly refunded order it kept by mistake is filtered out",
+  "must": {
+    "stg_orders": "the partly refunded order is gone",
+    "order_status": "it reads every row of stg_orders",
+    "revenue": "customer 1's total no longer counts the partly refunded order"
+  }
+}

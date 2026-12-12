@@ -6,7 +6,7 @@
 //! ```text
 //!   1. fingerprint the current project
 //!   2. load the last snapshot from the StateBackend
-//!   3. diff -> changed models
+//!   3. diff -> changed models (narrowed by a ColumnProof, when one is given)
 //!   4. column-aware plan -> minimal, topo-ordered backfill
 //!   5. (orchestrator runs the plan)
 //!   6. commit() the new snapshot  <- only after the run succeeds
@@ -15,6 +15,16 @@
 //! Steps 1–4 are pure and side-effect-free ([`BackfillPlanner::plan`]); committing
 //! state (step 6) is explicit ([`BackfillPlanner::commit`]) so a failed run never
 //! advances state and the *next* plan still re-backfills the gap.
+//!
+//! A changed model counts every output column as changed, so every model that reads
+//! it rebuilds. The core reads no SQL to do better, so a planner given a
+//! [`ColumnProof`] ([`BackfillPlanner::with_column_proof`]) counts only the columns
+//! the proof says an edit reaches, and its snapshot keeps the digests (`shapes`) the
+//! next plan proves against. The proof may fingerprint the project too, and say which
+//! models changed only their fingerprint: a parse sees that a comment is not an edit,
+//! and that a model reading a renamed one under its new name is the one built.
+//! `freshet-embed`'s `SqlColumnProof` is the proof Freshet's own CLI, daemon and
+//! bindings plan with.
 //!
 //! ## Where dagron fits
 //!
@@ -34,8 +44,8 @@ pub use freshet_core::{
     IdentityMapper, Materialization, Model, ModelCost, PartitionChange, PartitionMapper, Project,
 };
 pub use freshet_state::{
-    changed_models, fingerprint_project, FileStateBackend, Fingerprint, MemoryStateBackend,
-    StateBackend, StateSnapshot,
+    changed_models, fingerprint_project, rekeyed_from_v1, FileStateBackend, Fingerprint,
+    MemoryStateBackend, StateBackend, StateSnapshot,
 };
 
 /// The embeddable planner: a project plus a state backend, with the cost model
@@ -48,6 +58,79 @@ pub struct BackfillPlanner<B: StateBackend> {
     project: Project,
     backend: B,
     cost_model: CostModel,
+    column_proof: Option<Box<dyn ColumnProof + Send + Sync>>,
+}
+
+/// Which output columns of each redefined model its edit reaches, proven against a
+/// digest of the model as it was last built ([`StateSnapshot::shapes`]), and the
+/// digests the next snapshot keeps.
+///
+/// [`BackfillPlanner`] takes one from its embedder
+/// ([`BackfillPlanner::with_column_proof`]), since the core reads no SQL to prove it:
+/// `freshet-embed`'s `SqlColumnProof` is the one Freshet's own planners use. Without
+/// one, a redefined model counts every output column as changed, and the snapshot
+/// keeps no digests.
+///
+/// A proof also chooses the fingerprint ([`ColumnProof::fingerprint`]), which decides
+/// which models are redefined at all. The core's own hashes SQL text, so a comment
+/// redefines a model; a proof that parses can hash the query instead.
+pub trait ColumnProof {
+    /// Every model's fingerprint: what decides which models are redefined, and what
+    /// the snapshot committed after the plan keeps for the next one to compare with.
+    ///
+    /// The default is the core's own, [`fingerprint_project`]: SQL text with the
+    /// whitespace between its tokens collapsed, the output column names and the
+    /// dependencies. A proof
+    /// that overrides it must change a model's fingerprint whenever its definition
+    /// changes; one it changes when the definition did not, as a new scheme does to
+    /// every model, can be named in [`Narrowed::unchanged`] rather than rebuilt.
+    /// Switching between fingerprints, by plugging a proof in or taking it out, can
+    /// redefine every model once, which rebuilds more but misses nothing.
+    fn fingerprint(&self, project: &Project) -> BTreeMap<String, Fingerprint> {
+        fingerprint_project(project)
+    }
+
+    /// Narrow each of `redefined` (the models of `project` whose fingerprints in
+    /// `current`, this proof's [`fingerprint`](Self::fingerprint) of `project`, differ
+    /// from `prior`'s or are new) to the output columns its edit can change, and give
+    /// every model of `project` the digest the snapshot committed after this plan
+    /// keeps.
+    ///
+    /// The planner trusts the answer, so it must be sound:
+    ///
+    /// - a column left out of a model's set is one whose values the edit cannot
+    ///   change. A redefined model left out of [`Narrowed::columns`] counts every
+    ///   column, unless it is in [`Narrowed::unchanged`]; a model that is not
+    ///   redefined but is in `columns` is planned too (one that reads a redefined model
+    ///   by position, whose columns moved, is one);
+    /// - a model in [`Narrowed::unchanged`] is one whose definition is the one `prior`
+    ///   recorded, though its fingerprint is not: one written under another scheme, or
+    ///   one that reads a renamed model under its new name and is otherwise as it was;
+    /// - a redefined model's digest is of its SQL as it is now, never `prior`'s, which
+    ///   describes the version the edit replaced and could hide the next edit. A model
+    ///   that is not redefined may keep `prior`'s, which describes the version built.
+    fn narrow(
+        &self,
+        project: &Project,
+        prior: &StateSnapshot,
+        current: &BTreeMap<String, Fingerprint>,
+        redefined: &BTreeSet<String>,
+    ) -> Narrowed;
+}
+
+/// What a [`ColumnProof`] answers for one plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Narrowed {
+    /// Each redefined model's output columns its edit reaches (all of them, when the
+    /// proof cannot show fewer), and any other model the plan must seed.
+    pub columns: BTreeMap<String, BTreeSet<String>>,
+    /// Every model's digest, for [`StateSnapshot::shapes`]. A model whose query the
+    /// proof does not read has none, and its next edit counts every column.
+    pub shapes: BTreeMap<String, String>,
+    /// Redefined models whose definition is the one built, though their fingerprint
+    /// moved: not planned (unless they are in `columns` too), and committed under
+    /// their new fingerprint.
+    pub unchanged: BTreeSet<String>,
 }
 
 /// A computed plan together with the snapshot to persist once it has run.
@@ -178,7 +261,19 @@ impl<B: StateBackend> BackfillPlanner<B> {
             project,
             backend,
             cost_model: CostModel::default(),
+            column_proof: None,
         }
+    }
+
+    /// Narrow each redefined model to the columns its edit reaches, as `proof` proves
+    /// them, and keep the digests it proves against in the snapshot [`plan`](Self::plan)
+    /// hands back. The project is fingerprinted as `proof` does it
+    /// ([`ColumnProof::fingerprint`]). A snapshot committed without a proof has no
+    /// digests, so the first plan after it counts every column of a redefined model, as
+    /// before.
+    pub fn with_column_proof(mut self, proof: impl ColumnProof + Send + Sync + 'static) -> Self {
+        self.column_proof = Some(Box::new(proof));
+        self
     }
 
     /// Override the cost model used by `plan()` and the budget gate. An embedder
@@ -205,35 +300,69 @@ impl<B: StateBackend> BackfillPlanner<B> {
     }
 
     /// Compute the minimal backfill for the project's current state vs. the last
-    /// committed snapshot. Pure: touches the backend only to *read*.
+    /// committed snapshot. Pure: touches the backend only to *read*. With a
+    /// [`ColumnProof`], the project is fingerprinted as the proof does it, a changed
+    /// model counts only the columns it proves, and the snapshot keeps the digests it
+    /// hands back.
     pub fn plan(&self) -> Result<PlanResult> {
-        let current = fingerprint_project(&self.project);
+        let current = match &self.column_proof {
+            None => fingerprint_project(&self.project),
+            Some(proof) => proof.fingerprint(&self.project),
+        };
         let previous = self.backend.load()?;
-        let changed = changed_models(&previous, &current);
+        let mut changed = changed_models(&previous, &current);
+        if self.column_proof.is_none() {
+            // A snapshot committed by a release before 0.4.0 holds the core's earlier
+            // text fingerprints: a model not redefined since is re-keyed by the commit
+            // after this plan, not rebuilt.
+            let rekeyed = rekeyed_from_v1(&previous, &self.project, &changed);
+            changed.retain(|name| !rekeyed.contains(name));
+        }
 
-        // For each changed model, the whole of its output columns are considered
-        // changed (definition-level change; finer granularity can come from a
-        // column-diff pass later without changing this contract).
-        let mut changed_cols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for name in &changed {
-            let cols = self
-                .project
+        // Each changed model counts the whole of its output columns as changed (a
+        // definition-level change), unless a column proof narrows it.
+        let every = |name: &String| {
+            self.project
                 .get(name)
                 .map(|m| m.output_columns())
-                .unwrap_or_default();
-            changed_cols.insert(name.clone(), cols);
-        }
+                .unwrap_or_default()
+        };
+        let (changed_cols, shapes) = match &self.column_proof {
+            // No shapes: without a proof this planner does not narrow, and a shape
+            // kept past a rebuild it ran would describe an older version than the
+            // fingerprint beside it, which could hide from a planner that does narrow
+            // what that rebuild changed.
+            None => (
+                changed
+                    .iter()
+                    .map(|name| (name.clone(), every(name)))
+                    .collect(),
+                BTreeMap::new(),
+            ),
+            Some(proof) => {
+                let Narrowed {
+                    mut columns,
+                    mut shapes,
+                    unchanged,
+                } = proof.narrow(&self.project, &previous, &current, &changed);
+                columns.retain(|name, _| self.project.get(name).is_some());
+                shapes.retain(|name, _| self.project.get(name).is_some());
+                // The proof may only narrow: a changed model it says nothing of counts
+                // every column, unless it shows the model is the one built.
+                for name in changed.difference(&unchanged) {
+                    columns.entry(name.clone()).or_insert_with(|| every(name));
+                }
+                (columns, shapes)
+            }
+        };
 
         let plan = plan_backfill(&self.project, &changed_cols);
         let cost_estimate = self.estimate(&plan);
 
-        // No shapes: this planner does not narrow, and a shape kept past a rebuild it
-        // ran would describe an older version than the fingerprint beside it, which
-        // could hide from a planner that does narrow what that rebuild changed.
         let next_snapshot = StateSnapshot {
             fingerprints: current,
             watermarks: previous.watermarks,
-            shapes: Default::default(),
+            shapes,
         };
 
         Ok(PlanResult {
@@ -614,5 +743,287 @@ mod tests {
             .unwrap();
         assert_eq!(plain.models, gated.models);
         assert_eq!(plain.unit, gated.unit);
+    }
+
+    /// A stand-in for a real proof: says which columns an edit reaches, and digests
+    /// each model as its SQL.
+    struct Fixed(&'static [(&'static str, &'static [&'static str])]);
+
+    impl ColumnProof for Fixed {
+        fn narrow(
+            &self,
+            project: &Project,
+            _prior: &StateSnapshot,
+            _current: &BTreeMap<String, Fingerprint>,
+            _redefined: &BTreeSet<String>,
+        ) -> Narrowed {
+            let set = |cols: &[&str]| cols.iter().map(|c| c.to_string()).collect();
+            Narrowed {
+                columns: self
+                    .0
+                    .iter()
+                    .map(|(m, c)| (m.to_string(), set(c)))
+                    .collect(),
+                shapes: project
+                    .names()
+                    .map(|n| (n.clone(), project.get(n).unwrap().sql.clone()))
+                    .collect(),
+                unchanged: BTreeSet::new(),
+            }
+        }
+    }
+
+    /// A stand-in for a proof that reads SQL: fingerprints each model by its SQL with
+    /// any `--` comment taken out, and says every redefined model whose SQL is
+    /// `prior`'s, so fingerprinted, is unchanged. It proves no column, so an edit
+    /// counts every one.
+    struct Uncommented;
+
+    impl Uncommented {
+        fn of(model: &Model) -> Fingerprint {
+            let sql: String = model
+                .sql
+                .lines()
+                .map(|l| l.split("--").next().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let one = Project::from_models([Model {
+                sql,
+                ..model.clone()
+            }]);
+            fingerprint_project(&one)[&model.name]
+        }
+    }
+
+    impl ColumnProof for Uncommented {
+        fn fingerprint(&self, project: &Project) -> BTreeMap<String, Fingerprint> {
+            project
+                .names()
+                .map(|n| (n.clone(), Self::of(project.get(n).unwrap())))
+                .collect()
+        }
+
+        fn narrow(
+            &self,
+            project: &Project,
+            prior: &StateSnapshot,
+            _current: &BTreeMap<String, Fingerprint>,
+            redefined: &BTreeSet<String>,
+        ) -> Narrowed {
+            // A fingerprint the core wrote, of the same model: written under another
+            // scheme, not edited.
+            let text = fingerprint_project(project);
+            Narrowed {
+                unchanged: redefined
+                    .iter()
+                    .filter(|n| prior.fingerprints.get(*n) == text.get(*n))
+                    .cloned()
+                    .collect(),
+                ..Narrowed::default()
+            }
+        }
+    }
+
+    /// `stg` (columns a and b) and a model reading each of them, with `stg`'s SQL as
+    /// given.
+    fn readers_of(stg: &str) -> Project {
+        Project::from_models([
+            model("stg", stg, &[], vec![col("a", &[]), col("b", &[])]),
+            model(
+                "reads_a",
+                "select a from stg",
+                &["stg"],
+                vec![col("a", &[("stg", "a")])],
+            ),
+            model(
+                "reads_b",
+                "select b from stg",
+                &["stg"],
+                vec![col("b", &[("stg", "b")])],
+            ),
+        ])
+    }
+
+    fn planned(r: &PlanResult) -> Vec<&str> {
+        r.plan.models.iter().map(String::as_str).collect()
+    }
+
+    /// A snapshot a release before 0.4.0 committed holds the core's earlier text
+    /// fingerprints: a model as it was is re-keyed, not rebuilt, and from the next
+    /// commit on, whitespace inside a string is an edit.
+    #[test]
+    fn a_snapshot_from_before_the_text_scheme_is_rekeyed_and_a_string_keeps_its_spaces() {
+        let backend = MemoryStateBackend::default();
+        let old = StateSnapshot {
+            fingerprints: freshet_state::fingerprint_project_v1(&readers_of(
+                "select 'a  b' a, 2 b",
+            )),
+            ..Default::default()
+        };
+        backend.save(&old).unwrap();
+        let upgraded = BackfillPlanner::new(readers_of("select 'a  b' a,\n  2 b"), &backend)
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&upgraded), Vec::<&str>::new());
+        assert_eq!(
+            upgraded.next_snapshot.fingerprints,
+            fingerprint_project(&readers_of("select 'a  b' a, 2 b"))
+        );
+        backend.save(&upgraded.next_snapshot).unwrap();
+
+        let edited = BackfillPlanner::new(readers_of("select 'a b' a, 2 b"), &backend)
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&edited), ["stg", "reads_a", "reads_b"]);
+    }
+
+    #[test]
+    fn a_column_proof_narrows_a_redefined_model_and_its_digests_are_kept() {
+        let backend = MemoryStateBackend::default();
+        let before = BackfillPlanner::new(readers_of("select 1 a, 2 b"), &backend)
+            .with_column_proof(Fixed(&[]));
+        let cold = before.plan().unwrap();
+        assert_eq!(cold.next_snapshot.shapes.len(), 3, "every model's digest");
+        assert_eq!(cold.next_snapshot.shapes["stg"], "select 1 a, 2 b");
+        before.commit(&cold.next_snapshot).unwrap();
+
+        // The edit reaches `b` alone: what reads only `a` does not rebuild.
+        let after = readers_of("select 1 a, 3 b");
+        let narrowed = BackfillPlanner::new(after.clone(), &backend)
+            .with_column_proof(Fixed(&[("stg", &["b"])]))
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&narrowed), ["stg", "reads_b"]);
+        assert_eq!(narrowed.next_snapshot.shapes["stg"], "select 1 a, 3 b");
+
+        // The same edit without a proof: every column, and a snapshot with no digests.
+        let every = BackfillPlanner::new(after, &backend).plan().unwrap();
+        assert_eq!(planned(&every), ["stg", "reads_a", "reads_b"]);
+        assert!(every.next_snapshot.shapes.is_empty());
+    }
+
+    #[test]
+    fn a_column_proof_can_only_narrow() {
+        let backend = MemoryStateBackend::default();
+        let cold = BackfillPlanner::new(readers_of("select 1 a, 2 b"), &backend)
+            .plan()
+            .unwrap();
+        backend.save(&cold.next_snapshot).unwrap();
+        let after = readers_of("select 1 a, 3 b");
+
+        // A redefined model the proof says nothing of counts every column.
+        let silent = BackfillPlanner::new(after.clone(), &backend)
+            .with_column_proof(Fixed(&[]))
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&silent), ["stg", "reads_a", "reads_b"]);
+
+        // A model the proof names besides the redefined ones is planned too (one that
+        // reads `stg` by position, say, after its columns moved), and a model the
+        // project does not have is not.
+        let wider = BackfillPlanner::new(after, &backend)
+            .with_column_proof(Fixed(&[
+                ("stg", &[]),
+                ("reads_a", &["a"]),
+                ("gone", &["x"]),
+            ]))
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&wider), ["stg", "reads_a"]);
+        assert!(!wider.next_snapshot.shapes.contains_key("gone"));
+    }
+
+    #[test]
+    fn a_column_proof_chooses_the_fingerprint_and_names_what_only_it_moved() {
+        let backend = MemoryStateBackend::default();
+        let stg = "select 1 a, 2 b -- the first";
+        let cold = BackfillPlanner::new(readers_of(stg), &backend)
+            .plan()
+            .unwrap();
+        backend.save(&cold.next_snapshot).unwrap();
+
+        // The core's text fingerprints are not the proof's, but each model is as the
+        // state recorded it: re-keyed, nothing planned.
+        let upgraded = BackfillPlanner::new(readers_of(stg), &backend)
+            .with_column_proof(Uncommented)
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&upgraded), Vec::<&str>::new());
+        let project = readers_of(stg);
+        assert_eq!(
+            upgraded.next_snapshot.fingerprints,
+            Uncommented.fingerprint(&project)
+        );
+        assert_ne!(
+            upgraded.next_snapshot.fingerprints,
+            fingerprint_project(&project)
+        );
+        backend.save(&upgraded.next_snapshot).unwrap();
+
+        // Taking the proof out again redefines every model, once: more, never less.
+        let back = BackfillPlanner::new(readers_of(stg), &backend)
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&back), ["stg", "reads_a", "reads_b"]);
+
+        // A comment is no edit to the proof's fingerprint; to the core's it is one.
+        let commented = readers_of("select 1 a, 2 b -- the second");
+        let with = BackfillPlanner::new(commented.clone(), &backend)
+            .with_column_proof(Uncommented)
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&with), Vec::<&str>::new());
+        let text = MemoryStateBackend::default();
+        text.save(&cold.next_snapshot).unwrap();
+        let without = BackfillPlanner::new(commented, &text).plan().unwrap();
+        assert_eq!(planned(&without), ["stg", "reads_a", "reads_b"]);
+
+        // An edit is one to both, and the proof proves no column of it: every column.
+        let edited = BackfillPlanner::new(readers_of("select 1 a, 3 b"), &backend)
+            .with_column_proof(Uncommented)
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&edited), ["stg", "reads_a", "reads_b"]);
+    }
+
+    #[test]
+    fn a_model_named_unchanged_is_planned_only_when_the_proof_names_its_columns_too() {
+        /// Says `stg` is unchanged, and names `columns` besides.
+        struct Kept(&'static [(&'static str, &'static [&'static str])]);
+        impl ColumnProof for Kept {
+            fn narrow(
+                &self,
+                project: &Project,
+                prior: &StateSnapshot,
+                current: &BTreeMap<String, Fingerprint>,
+                redefined: &BTreeSet<String>,
+            ) -> Narrowed {
+                Narrowed {
+                    unchanged: BTreeSet::from(["stg".to_string()]),
+                    ..Fixed(self.0).narrow(project, prior, current, redefined)
+                }
+            }
+        }
+        let backend = MemoryStateBackend::default();
+        let cold = BackfillPlanner::new(readers_of("select 1 a, 2 b"), &backend)
+            .plan()
+            .unwrap();
+        backend.save(&cold.next_snapshot).unwrap();
+        let after = readers_of("select 1 a, 3 b");
+        let kept = BackfillPlanner::new(after.clone(), &backend)
+            .with_column_proof(Kept(&[]))
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&kept), Vec::<&str>::new());
+        assert_eq!(
+            kept.next_snapshot.fingerprints,
+            fingerprint_project(&after),
+            "re-keyed"
+        );
+        let named = BackfillPlanner::new(after, &backend)
+            .with_column_proof(Kept(&[("stg", &["b"])]))
+            .plan()
+            .unwrap();
+        assert_eq!(planned(&named), ["stg", "reads_b"]);
     }
 }

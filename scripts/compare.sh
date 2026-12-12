@@ -288,9 +288,14 @@ observe() {
 skip() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RUN/skipped.tsv"; log "SKIP $1 | $2: $3"; }
 
 freshet_count() { # "backfill plan (N model(s)" -> N ; "nothing to backfill" -> 0
-    local first
-    IFS= read -r first < "$1" || true
-    if [[ $first =~ ^backfill\ plan\ \(([0-9]+) ]]; then echo "${BASH_REMATCH[1]}"; elif [[ $first == nothing* ]]; then echo 0; else echo "?"; fi
+    # The plan's own line, not the output's first: a note can come before it (a cold
+    # plan says so first), and reading only line one counted every cold plan as "?".
+    local line
+    while IFS= read -r line; do
+        if [[ $line =~ ^backfill\ plan\ \(([0-9]+) ]]; then echo "${BASH_REMATCH[1]}"; return; fi
+        if [[ $line == "nothing to backfill"* ]]; then echo 0; return; fi
+    done < "$1"
+    echo "?"
 }
 sqlmesh_backfill_count() { # entries under "Models needing backfill", "N more" lines expanded
     if grep -q 'No changes to plan' "$1"; then echo 0; return; fi

@@ -17,6 +17,14 @@ freshet explain --against ./jaffle_shop --state ./prod-artifacts --json
 * `--state DIR` — dbt's own `--state` convention: a directory holding the `manifest.json`
   to compare against, typically production's. A path to the file works too. Without it
   there is no change to plan, so the report gives graph facts and **no pruning number**.
+* `DIR/freshet.json`, beside `dbt_project.yml`, when there is one — the warehouse's
+  functions dbt did not create (a migration's, an extension's), which the manifest
+  cannot list: `{"volatile_functions": ["analytics.draw_sample"],
+  "set_returning_functions": ["analytics.explode_items"]}`. A column calling a volatile
+  one is redrawn whenever its model rebuilds; the columns beside a call to a
+  set-returning one read what it reads. The manifest's own `functions` (dbt 1.11 and
+  later) need no entry: each is volatile unless its `volatility` is `deterministic`,
+  and returns rows when its `type` is `table`. Any other field is refused.
 
 ## What it prints
 

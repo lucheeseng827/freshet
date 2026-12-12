@@ -1,8 +1,8 @@
 //! freshet-fingerprint — AST-canonical fingerprinting for the v2 planner.
 //!
 //! The planner core's [`freshet_state::fingerprint_project`] hashes each model's own
-//! definition: **whitespace-normalized SQL text** + column-name shape + sorted
-//! dependency names. That is correct and cheap, but a purely *textual* normalization
+//! definition: **SQL text with the whitespace between its tokens collapsed** +
+//! column-name shape + sorted dependency names. That is correct and cheap, but a purely *textual* normalization
 //! re-fingerprints a model on cosmetic edits (re-indentation, a comment, lower- vs
 //! upper-case keywords, a redundant paren), triggering a needless rebuild.
 //!
@@ -27,8 +27,8 @@
 //! identifier case/quoting, projection / `GROUP BY` / `ORDER BY` order, commutative
 //! operand order, literals, grouping, and the `FROM`/`JOIN` graph. No operand
 //! reordering, no identifier folding. SQL that fails to parse — or isn't a single
-//! statement — falls back to the [`FingerprintScheme::Text`] path, which is
-//! byte-for-byte freshet-state's normalization.
+//! statement — falls back to the [`FingerprintScheme::TextV2`] path, which is
+//! byte-for-byte freshet-state's fingerprint.
 //!
 //! ## AstV2: the tree, not its spelling
 //!
@@ -55,9 +55,21 @@
 //! A [`FingerprintScheme`] tag is folded into the hash preimage *first*, so a `Text`
 //! hash and an `AstV1` hash of the same bytes can never collide — which is also what
 //! makes [`reconcile`]'s comparison across schemes safe to do at all.
+//!
+//! ## Frozen
+//!
+//! Every value this crate writes is a [`FingerprintHasher`] hash over bytes it spells
+//! itself, so neither the hash nor the encoding moves with the compiler that built
+//! Freshet or the target it runs on. `tests/frozen` pins each scheme's values and the
+//! shape digest's: a vector never changes, and what a fingerprint hashes changes only
+//! as a new scheme, which [`reconcile`] re-keys. One input is not Freshet's own, so
+//! [`FingerprintScheme::AstV2`] is watched rather than guaranteed: it hashes
+//! `sqlparser`'s tree as its derived `Debug` prints it, with `sqlparser` pinned to one
+//! release, and Rust does not promise to keep that output. The vectors catch a parser
+//! or a compiler that prints one of their trees differently, on the builds that run
+//! them; a change to a tree they do not hold would pass them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{Hash, Hasher};
 
 #[cfg(feature = "ast")]
 pub mod columns;
@@ -65,18 +77,21 @@ pub mod renames;
 #[cfg(feature = "ast")]
 pub mod sqlscan;
 
+pub use freshet_state::normalize_sql;
 pub use renames::{follow_renames, Renames};
 
 use freshet_core::{Model, Project};
-use freshet_state::{Fingerprint, StateSnapshot}; // Fingerprint == u64; reused, never redefined.
+use freshet_state::{Fingerprint, FingerprintHasher, StateSnapshot}; // Fingerprint == u64; reused, never redefined.
 
 /// Which algorithm produced a given model's fingerprint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FingerprintScheme {
-    /// freshet-state fallback: whitespace-normalized SQL text. Used when SQL fails to
-    /// parse (or isn't a single statement). Byte-for-byte compatible with
-    /// `freshet_state::fingerprint_project`'s normalization.
+    /// SQL text with every run of whitespace collapsed, inside quoted text too, so
+    /// `'a  b'` and `'a b'` hash alike: what the AST schemes fell back to before 0.4.0
+    /// for SQL that fails to parse (or isn't a single statement), with
+    /// `freshet_state::fingerprint_project_v1`'s normalization. Kept to recognise
+    /// those fingerprints; nothing writes it now.
     Text = 0,
     /// AST-canonical: hash of the re-`Display`ed `sqlparser` AST. Erases layout,
     /// comments and keyword case; keeps redundant parentheses.
@@ -84,7 +99,15 @@ pub enum FingerprintScheme {
     /// AST-structural: hash of the parsed tree with redundant parentheses removed.
     /// The default. See the crate docs for why this is the tree and not its text.
     AstV2 = 2,
+    /// SQL text with only the whitespace between its tokens collapsed
+    /// ([`normalize_sql`]): quoted text and comments are kept as written. What
+    /// [`AstFingerprinter::new`] falls back to for SQL that fails to parse, and
+    /// byte for byte `freshet_state::fingerprint_project`, whose tag it shares.
+    TextV2 = 3,
 }
+
+// The core's text fingerprint and this crate's TextV2 are one scheme, under one tag.
+const _: () = assert!(FingerprintScheme::TextV2 as u8 == freshet_state::TEXT_SCHEME);
 
 /// A model's fingerprint plus the scheme that produced it. Only `fingerprint` ever
 /// reaches the state file; `scheme` drives the one-time reconcile and observability
@@ -110,24 +133,29 @@ impl AstFingerprintReport {
         self.per_model.into_iter().map(|(k, v)| (k, v.fingerprint)).collect()
     }
 
-    /// Models that fell back to the text scheme (parser rejected their SQL) — for a
+    /// Models that fell back to a text scheme (parser rejected their SQL) — for a
     /// CLI `--explain` / daemon metric. Empty in the happy path.
     pub fn text_fallbacks(&self) -> impl Iterator<Item = &String> {
         self.per_model
             .iter()
-            .filter(|(_, v)| v.scheme == FingerprintScheme::Text)
+            .filter(|(_, v)| matches!(v.scheme, FingerprintScheme::Text | FingerprintScheme::TextV2))
             .map(|(k, _)| k)
     }
 }
 
 /// Stateless AST-canonical fingerprinter.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct AstFingerprinter {
     scheme: FingerprintScheme,
-    /// How the project's warehouse reads identifiers: AstV2 hashes the tree with each
-    /// respelled so ([`freshet_sql::Folding::fold`]), as the build reads it.
+    /// The text scheme an AST scheme hashes SQL it cannot parse under.
+    fallback: FingerprintScheme,
+    /// How the build read the project. Its folding is how the project's warehouse
+    /// reads identifiers: AstV2 hashes the tree with each respelled so
+    /// ([`freshet_sql::Folding::fold`]), as the build reads it. The functions it
+    /// declares reach no fingerprint; the column proof reads them where [`reconcile`]
+    /// pairs a rename.
     #[cfg(feature = "ast")]
-    folding: freshet_sql::Folding,
+    reading: freshet_sql::Reading,
 }
 
 impl Default for AstFingerprinter {
@@ -137,19 +165,22 @@ impl Default for AstFingerprinter {
 }
 
 impl AstFingerprinter {
-    /// The current scheme, [`FingerprintScheme::AstV2`].
+    /// The current scheme, [`FingerprintScheme::AstV2`], falling back to
+    /// [`FingerprintScheme::TextV2`] for SQL that does not parse.
     pub fn new() -> Self {
-        Self::with_scheme(FingerprintScheme::AstV2)
+        Self { fallback: FingerprintScheme::TextV2, ..Self::with_scheme(FingerprintScheme::AstV2) }
     }
 
-    /// A fingerprinter for one specific scheme — what [`reconcile`] uses to ask "what
-    /// would the old scheme have said?". `Text` never parses; the AST schemes fall
-    /// back to `Text` for SQL that does not parse, exactly as they always have.
+    /// A fingerprinter for one specific scheme as releases before 0.4.0 wrote it —
+    /// what [`reconcile`] uses to ask "what would the old scheme have said?". The text
+    /// schemes never parse; the AST schemes fall back to `Text` for SQL that does not
+    /// parse, as they did then. [`new`](Self::new) is what Freshet writes now.
     pub fn with_scheme(scheme: FingerprintScheme) -> Self {
         Self {
             scheme,
+            fallback: FingerprintScheme::Text,
             #[cfg(feature = "ast")]
-            folding: freshet_sql::Folding::AsWritten,
+            reading: freshet_sql::Reading::default(),
         }
     }
 
@@ -164,8 +195,18 @@ impl AstFingerprinter {
     /// whose spelling folding changes is re-keyed by [`reconcile`], not rebuilt, unless
     /// folding respells its output names: then it has new columns.
     #[cfg(feature = "ast")]
-    pub fn folding(self, folding: freshet_sql::Folding) -> Self {
-        Self { folding, ..self }
+    pub fn folding(mut self, folding: freshet_sql::Folding) -> Self {
+        self.reading.folding = folding;
+        self
+    }
+
+    /// This fingerprinter, reading the project as its build did: hashing each
+    /// identifier as `reading`'s folding reads it ([`AstFingerprinter::folding`]), and
+    /// giving the column proof the functions `reading` declares where [`reconcile`]
+    /// pairs a rename. A fingerprint is the same whatever functions are declared.
+    #[cfg(feature = "ast")]
+    pub fn reading(self, reading: &freshet_sql::Reading) -> Self {
+        Self { reading: reading.clone(), ..self }
     }
 
     /// Whether this fingerprinter folds names, so that its fingerprint of a model
@@ -173,7 +214,7 @@ impl AstFingerprinter {
     /// warehouse.
     fn folds(&self) -> bool {
         #[cfg(feature = "ast")]
-        return self.folding != freshet_sql::Folding::AsWritten;
+        return self.reading.folding != freshet_sql::Folding::AsWritten;
         #[cfg(not(feature = "ast"))]
         return false;
     }
@@ -233,22 +274,22 @@ impl AstFingerprinter {
     /// The half of a fingerprint `sql` decides, under this fingerprinter's scheme:
     /// the parse, for the AST schemes. [`SqlHash::finish`] adds the rest.
     pub fn hash_sql(&self, sql: &str) -> SqlHash {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FingerprintHasher::new();
         let scheme = match self.scheme {
             FingerprintScheme::AstV2 if self.hash_structure(sql, &mut h) => FingerprintScheme::AstV2,
             // Byte-for-byte the preimage this crate's default wrote before AstV2
             // existed — which is what lets `reconcile` recognise those state files.
             FingerprintScheme::AstV1 => match try_canonical_sql(sql) {
                 Some(c) => {
-                    (FingerprintScheme::AstV1 as u8).hash(&mut h);
-                    c.hash(&mut h);
+                    h.write_u8(FingerprintScheme::AstV1 as u8);
+                    h.write_str(&c);
                     FingerprintScheme::AstV1
                 }
-                None => text_preimage(sql, &mut h),
+                None => text_preimage(self.fallback, sql, &mut h),
             },
-            // AstV2 over SQL that did not parse (`hash_structure` wrote nothing), and
-            // Text itself.
-            FingerprintScheme::AstV2 | FingerprintScheme::Text => text_preimage(sql, &mut h),
+            // AstV2 over SQL that did not parse (`hash_structure` wrote nothing).
+            FingerprintScheme::AstV2 => text_preimage(self.fallback, sql, &mut h),
+            text => text_preimage(text, sql, &mut h),
         };
         SqlHash { state: h, scheme }
     }
@@ -264,7 +305,7 @@ impl AstFingerprinter {
 /// whatever its columns or dependencies have become since.
 #[derive(Clone, Debug)]
 pub struct SqlHash {
-    state: std::collections::hash_map::DefaultHasher,
+    state: FingerprintHasher,
     scheme: FingerprintScheme,
 }
 
@@ -274,8 +315,8 @@ impl SqlHash {
         ModelFingerprint { fingerprint: finish(self.state.clone(), model), scheme: self.scheme }
     }
 
-    /// The scheme the SQL was hashed under: [`FingerprintScheme::Text`] for SQL that
-    /// an AST scheme could not parse.
+    /// The scheme the SQL was hashed under: a text scheme for SQL that an AST scheme
+    /// could not parse.
     pub fn scheme(&self) -> FingerprintScheme {
         self.scheme
     }
@@ -287,32 +328,32 @@ impl SqlHash {
     pub fn of_query(query: sqlparser::ast::Query) -> SqlHash {
         let mut tree = sqlparser::ast::Statement::Query(Box::new(query));
         strip_nested(&mut tree);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FingerprintHasher::new();
         hash_tree(&tree, &mut h);
         SqlHash { state: h, scheme: FingerprintScheme::AstV2 }
     }
 }
 
 /// The half of a fingerprint after the SQL: the column shape and the dependencies.
-fn finish(h: std::collections::hash_map::DefaultHasher, model: &Model) -> Fingerprint {
+fn finish(h: FingerprintHasher, model: &Model) -> Fingerprint {
     finish_with(h, model, model.depends_on.iter().map(String::as_str))
 }
 
 /// [`finish`], with the dependencies named `deps` rather than as the model names them.
 fn finish_with<'a>(
-    mut h: std::collections::hash_map::DefaultHasher,
+    mut h: FingerprintHasher,
     model: &Model,
     deps: impl Iterator<Item = &'a str>,
 ) -> Fingerprint {
     // Column shape participates: add/remove/rename a column is a change.
     for c in &model.columns {
-        c.name.hash(&mut h);
+        h.write_str(&c.name);
     }
     // The set of upstream names (sorted) — re-pointing a dependency is a change.
     let mut deps: Vec<&str> = deps.collect();
     deps.sort();
     for up in deps {
-        up.hash(&mut h);
+        h.write_str(up);
     }
     h.finish()
 }
@@ -359,10 +400,15 @@ pub struct Reconciled {
 ///
 /// A stored fingerprint that matches today's under the current scheme is unchanged,
 /// as always. One that does not is checked against the other schemes a state file
-/// can hold — this crate's `AstV1`, `AstV2` and `Text`, and freshet-state's own untagged
-/// text fingerprint — each computed for the model as it is **today**. A match under
-/// any of them means the definition has not moved since the fingerprint was written;
-/// only its spelling did. A real edit matches under none.
+/// can hold — this crate's `AstV1`, `AstV2` (falling back to `Text`), `Text` and
+/// `TextV2`, which is freshet-state's text fingerprint, and the untagged one
+/// freshet-state wrote before 0.4.0 — each computed for the model as it is **today**.
+/// A match under any of them means the definition has not moved since the
+/// fingerprint was written; only its spelling did. A real edit matches under none,
+/// provided the old scheme could see it: the text schemes before 0.4.0 read
+/// whitespace inside quoted text as cosmetic, so a model last committed under one of
+/// them is re-keyed even if only such whitespace changed since. The commit after
+/// writes the current scheme, which does not miss it.
 ///
 /// A fingerprinter that folds names also checks its own scheme without folding, so a
 /// project that declares its warehouse re-keys a model it wrote in another case rather
@@ -389,12 +435,14 @@ pub fn reconcile_from(
 ) -> Reconciled {
     let mut changed = BTreeSet::new();
     let mut rekeyed = BTreeSet::new();
-    // freshet-state's scheme hashes whole projects; computed once, and only if needed.
+    // freshet-state's scheme before 0.4.0 hashes whole projects; computed once, and
+    // only if needed.
     let mut module57: Option<BTreeMap<String, Fingerprint>> = None;
-    let others: Vec<FingerprintScheme> = [FingerprintScheme::AstV2, FingerprintScheme::AstV1, FingerprintScheme::Text]
-        .into_iter()
-        .filter(|s| *s != fp.scheme() || fp.folds())
-        .collect();
+    let others: Vec<FingerprintScheme> =
+        [FingerprintScheme::AstV2, FingerprintScheme::AstV1, FingerprintScheme::Text, FingerprintScheme::TextV2]
+            .into_iter()
+            .filter(|s| *s != fp.scheme() || fp.folds())
+            .collect();
 
     for (name, now) in &current {
         let Some(stored) = prior.fingerprints.get(name) else {
@@ -408,7 +456,7 @@ pub fn reconcile_from(
         let same_under_another_scheme = others
             .iter()
             .any(|s| AstFingerprinter::with_scheme(*s).fingerprint_model(model).fingerprint == *stored)
-            || module57.get_or_insert_with(|| freshet_state::fingerprint_project(project)).get(name) == Some(stored);
+            || module57.get_or_insert_with(|| freshet_state::fingerprint_project_v1(project)).get(name) == Some(stored);
         if same_under_another_scheme {
             rekeyed.insert(name.clone());
         } else {
@@ -418,11 +466,16 @@ pub fn reconcile_from(
     Reconciled { current, changed, rekeyed }
 }
 
-/// Hash the Text scheme's preimage: tag, then freshet-state's whitespace normalization.
-fn text_preimage(sql: &str, h: &mut std::collections::hash_map::DefaultHasher) -> FingerprintScheme {
-    (FingerprintScheme::Text as u8).hash(h);
-    normalize_sql_fallback(sql).hash(h);
-    FingerprintScheme::Text
+/// Hash a text scheme's preimage: its tag, then the SQL as it normalizes it.
+fn text_preimage(scheme: FingerprintScheme, sql: &str, h: &mut FingerprintHasher) -> FingerprintScheme {
+    debug_assert!(matches!(scheme, FingerprintScheme::Text | FingerprintScheme::TextV2));
+    h.write_u8(scheme as u8);
+    if scheme == FingerprintScheme::TextV2 {
+        h.write_str(&normalize_sql(sql));
+    } else {
+        h.write_str(&normalize_sql_fallback(sql));
+    }
+    scheme
 }
 
 impl AstFingerprinter {
@@ -430,39 +483,38 @@ impl AstFingerprinter {
     /// structure into `h`. Returns `false` — having written nothing — when the SQL
     /// does not parse into exactly one statement, so the caller can fall back.
     #[cfg(feature = "ast")]
-    fn hash_structure(&self, sql: &str, h: &mut std::collections::hash_map::DefaultHasher) -> bool {
+    fn hash_structure(&self, sql: &str, h: &mut FingerprintHasher) -> bool {
         let Some(mut tree) = structural_tree(sql) else { return false };
         if let sqlparser::ast::Statement::Query(query) = &mut tree {
-            self.folding.fold(query);
+            self.reading.folding.fold(query);
         }
         hash_tree(&tree, h);
         true
     }
 
     #[cfg(not(feature = "ast"))]
-    fn hash_structure(&self, _sql: &str, _h: &mut std::collections::hash_map::DefaultHasher) -> bool {
+    fn hash_structure(&self, _sql: &str, _h: &mut FingerprintHasher) -> bool {
         false
     }
 }
 
 /// Stream a parenthesis-free tree's structure into `h`, tagged as AstV2.
 #[cfg(feature = "ast")]
-fn hash_tree(tree: &sqlparser::ast::Statement, h: &mut std::collections::hash_map::DefaultHasher) {
+fn hash_tree(tree: &sqlparser::ast::Statement, h: &mut FingerprintHasher) {
     use std::fmt::Write as _;
-    use std::hash::Hasher as _;
 
     /// Feeds formatted output straight into the hasher: a large model's Debug form is
     /// several times its SQL, and there is no reason to allocate it just to hash it.
-    struct Feed<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+    struct Feed<'a>(&'a mut FingerprintHasher);
     impl std::fmt::Write for Feed<'_> {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0.write(s.as_bytes());
+            self.0.write_bytes(s.as_bytes());
             Ok(())
         }
     }
-    (FingerprintScheme::AstV2 as u8).hash(h);
+    h.write_u8(FingerprintScheme::AstV2 as u8);
     let _ = write!(Feed(h), "{tree:?}");
-    // Terminate the stream the way `str::hash` terminates a string, so what follows
+    // Terminate the stream as `write_str` terminates a string, so what follows
     // (column names) can never be read as part of the tree. UTF-8 never holds 0xff.
     h.write_u8(0xff);
 }
@@ -517,7 +569,9 @@ pub fn try_canonical_sql(_sql: &str) -> Option<String> {
     None
 }
 
-/// Byte-for-byte freshet-state's `normalize_sql`: collapse runs of whitespace, trim.
+/// The [`FingerprintScheme::Text`] normalization, byte for byte freshet-state's before
+/// 0.4.0: every run of whitespace collapsed, inside quoted text too, and trimmed.
+/// [`normalize_sql`] is the one that keeps quoted text as written.
 pub fn normalize_sql_fallback(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -613,7 +667,9 @@ mod tests {
         };
         use freshet_sql::Folding;
         for folding in [Folding::AsWritten, Folding::Lower, Folding::Upper] {
-            for scheme in [FingerprintScheme::AstV2, FingerprintScheme::AstV1, FingerprintScheme::Text] {
+            for scheme in
+                [FingerprintScheme::AstV2, FingerprintScheme::AstV1, FingerprintScheme::Text, FingerprintScheme::TextV2]
+            {
                 let fp = AstFingerprinter::with_scheme(scheme).folding(folding);
                 let (project, trees, nested) = built(&|_| true, folding);
                 assert!(nested, "the parentheses really were in the trees handed over");
@@ -665,15 +721,16 @@ mod tests {
         let mut now = then.clone();
         now.columns.push(Column::new("b", vec![ColumnRef::new("u", "b")]));
         now.depends_on = vec!["u".into(), "t".into()];
-        for scheme in [FingerprintScheme::AstV2, FingerprintScheme::AstV1, FingerprintScheme::Text] {
+        use FingerprintScheme::{AstV1, AstV2, Text, TextV2};
+        for scheme in [AstV2, AstV1, Text, TextV2] {
             let fp = AstFingerprinter::with_scheme(scheme);
             let kept = fp.hash_sql(&then.sql);
             assert_eq!(kept.finish(&then), fp.fingerprint_model(&then), "{scheme:?}");
             assert_eq!(kept.finish(&now), fp.fingerprint_model(&now), "{scheme:?}");
             assert_ne!(kept.finish(&now), kept.finish(&then), "{scheme:?}: columns and deps still count");
         }
-        // SQL an AST scheme cannot parse is kept under the Text scheme it fell back to.
-        assert_eq!(AstFingerprinter::new().hash_sql("selec 1").scheme(), FingerprintScheme::Text);
+        // SQL an AST scheme cannot parse is kept under the text scheme it fell back to.
+        assert_eq!(AstFingerprinter::new().hash_sql("selec 1").scheme(), FingerprintScheme::TextV2);
     }
 
     /// The M2 exit criterion, cosmetic half: every edit here is inert, so every
@@ -742,19 +799,32 @@ mod tests {
     fn the_scheme_tag_keeps_schemes_apart_on_identical_sql() {
         let sql = "select a from t";
         let text = AstFingerprinter::with_scheme(FingerprintScheme::Text).fingerprint_model(&model("m", sql)).fingerprint;
-        assert!(v1(sql) != v2(sql) && v1(sql) != text && v2(sql) != text);
+        let text_v2 =
+            AstFingerprinter::with_scheme(FingerprintScheme::TextV2).fingerprint_model(&model("m", sql)).fingerprint;
+        let all = BTreeSet::from([v1(sql), v2(sql), text, text_v2]);
+        assert_eq!(all.len(), 4, "every scheme hashes the same SQL differently");
     }
 
     #[cfg(feature = "ast")]
     #[test]
-    fn the_default_fingerprinter_is_astv2_and_falls_back_to_text() {
+    fn the_default_fingerprinter_is_astv2_and_falls_back_to_text_v2() {
         assert_eq!(AstFingerprinter::new().scheme(), FingerprintScheme::AstV2);
         assert_eq!(fp("select a from t").scheme, FingerprintScheme::AstV2);
-        assert_eq!(fp(")) nope ((").scheme, FingerprintScheme::Text);
+        assert_eq!(fp(")) nope ((").scheme, FingerprintScheme::TextV2);
+        let broken = model("m", ")) nope ((");
         assert_eq!(
             fp(")) nope ((").fingerprint,
-            AstFingerprinter::with_scheme(FingerprintScheme::Text).fingerprint_model(&model("m", ")) nope ((")).fingerprint,
+            AstFingerprinter::with_scheme(FingerprintScheme::TextV2).fingerprint_model(&broken).fingerprint,
             "an unparseable model hashes the same under every scheme — its text is all there is"
+        );
+        assert_eq!(fp(")) nope ((").fingerprint, freshet_state::fingerprint_model(&broken), "the core's own");
+        // Before 0.4.0 the fallback was Text, which read `'a  b'` as `'a b'`.
+        assert_ne!(fp(")) 'a  b' ((").fingerprint, fp(")) 'a b' ((").fingerprint);
+        let old = AstFingerprinter::with_scheme(FingerprintScheme::AstV2);
+        assert_eq!(old.fingerprint_model(&broken).scheme, FingerprintScheme::Text);
+        assert_eq!(
+            old.fingerprint_model(&model("m", ")) 'a  b' ((")),
+            old.fingerprint_model(&model("m", ")) 'a b' (("))
         );
     }
 
@@ -777,11 +847,19 @@ mod tests {
     #[test]
     fn a_state_written_by_freshet_state_is_re_keyed_not_rebuilt() {
         let project = Project::from_models([model("a", "select a from t"), model("b", "select b from t")]);
-        let prior = state_with(freshet_state::fingerprint_project(&project));
-        let r = reconcile(&prior, &project, &AstFingerprinter::new());
-        assert!(r.changed.is_empty(), "nothing was edited: {:?}", r.changed);
-        assert_eq!(r.rekeyed, BTreeSet::from(["a".to_string(), "b".to_string()]));
-        assert_eq!(r.current, AstFingerprinter::new().fingerprint_project(&project), "the commit writes the new scheme");
+        let both = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        // Without a parser the default is the core's own scheme: nothing to re-key.
+        let now = if cfg!(feature = "ast") { both.clone() } else { BTreeSet::new() };
+        for (written_by, rekeyed) in [
+            (freshet_state::fingerprint_project_v1(&project), both.clone()),
+            (freshet_state::fingerprint_project(&project), now),
+        ] {
+            let r = reconcile(&state_with(written_by), &project, &AstFingerprinter::new());
+            assert!(r.changed.is_empty(), "nothing was edited: {:?}", r.changed);
+            assert_eq!(r.rekeyed, rekeyed);
+            let written = AstFingerprinter::new().fingerprint_project(&project);
+            assert_eq!(r.current, written, "the commit writes the new scheme");
+        }
     }
 
     #[test]
@@ -797,14 +875,36 @@ mod tests {
         let before = Project::from_models([model("a", "select a from t"), model("b", "select b from t")]);
         let after = Project::from_models([model("a", "select a from t where a > 0"), model("b", "select b from t")]);
         for written_by in [
+            freshet_state::fingerprint_project_v1(&before),
             freshet_state::fingerprint_project(&before),
             AstFingerprinter::with_scheme(FingerprintScheme::AstV1).fingerprint_project(&before),
+            AstFingerprinter::with_scheme(FingerprintScheme::AstV2).fingerprint_project(&before),
             AstFingerprinter::new().fingerprint_project(&before),
         ] {
             let r = reconcile(&state_with(written_by), &after, &AstFingerprinter::new());
             assert_eq!(r.changed, BTreeSet::from(["a".to_string()]));
             assert!(!r.rekeyed.contains("a"), "an edited model is never forgiven as a re-key");
         }
+    }
+
+    /// What a release before 0.4.0 committed — the core's untagged text, or AstV2
+    /// falling back to Text — is re-keyed, not rebuilt; once committed under TextV2,
+    /// whitespace inside a string is an edit.
+    #[test]
+    fn a_state_from_before_text_v2_is_rekeyed() {
+        let then = Project::from_models([model("parsed", "select a from t"), model("broken", ")) 'a  b' ((")]);
+        for written_by in [
+            freshet_state::fingerprint_project_v1(&then),
+            AstFingerprinter::with_scheme(FingerprintScheme::AstV2).fingerprint_project(&then),
+        ] {
+            let r = reconcile(&state_with(written_by), &then, &AstFingerprinter::new());
+            assert!(r.changed.is_empty(), "{:?}", r.changed);
+            assert!(r.rekeyed.contains("broken"));
+        }
+        let now = Project::from_models([model("parsed", "select a from t"), model("broken", ")) 'a b' ((")]);
+        let committed = state_with(AstFingerprinter::new().fingerprint_project(&then));
+        let r = reconcile(&committed, &now, &AstFingerprinter::new());
+        assert_eq!(r.changed, BTreeSet::from(["broken".to_string()]));
     }
 
     #[cfg(feature = "ast")]
@@ -835,7 +935,7 @@ mod tests {
     #[test]
     fn unparseable_sql_falls_back_to_text_without_panicking() {
         let f = fp(")) not valid sql ((");
-        assert_eq!(f.scheme, FingerprintScheme::Text);
+        assert_eq!(f.scheme, FingerprintScheme::TextV2);
     }
 
     #[test]

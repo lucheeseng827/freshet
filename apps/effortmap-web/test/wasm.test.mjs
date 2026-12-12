@@ -231,6 +231,39 @@ test("a re-cased project replans to nothing on the warehouse project.json names"
   assert.equal(runPlan(unsaid, committed).plan.models.length, request.models.length);
 });
 
+test("a function project.json declares volatile rebuilds what reads its column", async () => {
+  const { plan: runPlan } = await planner();
+  const project = (b) => ({
+    sources: { raw: ["x", "y"] },
+    models: [
+      { name: "stg", sql: `select draw(x) as a, y + ${b} as b from raw` },
+      { name: "reads_a", sql: "select a from stg" },
+      { name: "reads_b", sql: "select b from stg" },
+    ],
+  });
+  const committed = runPlan(project(1)).nextStateRaw;
+  const rebuilt = (request) => runPlan(request, committed).plan.models.map((m) => m.name).sort();
+  assert.deepEqual(rebuilt(project(2)), ["reads_b", "stg"]);
+  assert.deepEqual(rebuilt({ ...project(2), volatile_functions: ["draw"] }), ["reads_a", "reads_b", "stg"]);
+});
+
+test("a function project.json declares set-returning decides the rows beside its call", async () => {
+  const { plan: runPlan } = await planner();
+  const project = (b) => ({
+    sources: { raw: ["x", "y"] },
+    models: [
+      { name: "stg", sql: `select y, spread(x + ${b}) as p from raw` },
+      { name: "reads_y", sql: "select y from stg" },
+      { name: "reads_p", sql: "select p from stg" },
+    ],
+  });
+  const committed = runPlan(project(1)).nextStateRaw;
+  const rebuilt = (request) => runPlan(request, committed).plan.models.map((m) => m.name).sort();
+  assert.deepEqual(rebuilt(project(2)), ["reads_p", "stg"]);
+  // Declared, the call decides how many rows `y` has, so an edit to it reaches `y` too.
+  assert.deepEqual(rebuilt({ ...project(2), set_returning_functions: ["spread"] }), ["reads_p", "reads_y", "stg"]);
+});
+
 test("a warehouse the planner does not know is an error naming the ones it does", async () => {
   const { plan: runPlan } = await planner();
   const { plan: p } = runPlan({ ...JSON.parse(REQUEST), warehouse: "oracle" });

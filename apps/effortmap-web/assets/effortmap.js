@@ -197,15 +197,26 @@ export function summary(plan) {
 
 /** Why a parsed `project.json` cannot be read, or null when it can: the refusal the
  *  CLI and the daemon make (`ProjectSettings`), made when the folder loads. It names
- *  the warehouse the project runs on and nothing else, so another field is a typo,
- *  and one a lenient reader would ignore by comparing names as written. Whether the
- *  planner knows the warehouse is the planner's to say: it lists the ones it does. */
+ *  the warehouse the project runs on and the functions it declares volatile or
+ *  set-returning, and nothing else, so another field is a typo, and one a lenient
+ *  reader would ignore by comparing names as written. Whether the planner knows the
+ *  warehouse, and whether a function's name is empty, is the planner's to say. */
 export function settingsProblem(settings) {
   if (typeof settings !== "object" || settings === null || Array.isArray(settings)) return "not a JSON object";
-  const unknown = Object.keys(settings).find((key) => key !== "warehouse");
-  if (unknown !== undefined) return `unknown field \`${unknown}\`; it names only \`warehouse\``;
+  const known = ["warehouse", "volatile_functions", "set_returning_functions"];
+  const unknown = Object.keys(settings).find((key) => !known.includes(key));
+  if (unknown !== undefined) {
+    return `unknown field \`${unknown}\`; it names only ${known.map((k) => `\`${k}\``).join(", ")}`;
+  }
   if (settings.warehouse != null && typeof settings.warehouse !== "string") {
     return "`warehouse` is a name, such as \"postgres\"";
+  }
+  const lists = [["volatile_functions", "analytics.random_bucket"], ["set_returning_functions", "analytics.explode_items"]];
+  for (const [field, example] of lists) {
+    const declared = settings[field];
+    if (declared != null && !(Array.isArray(declared) && declared.every((f) => typeof f === "string"))) {
+      return `\`${field}\` is a list of function names, such as ["${example}"]`;
+    }
   }
   return null;
 }

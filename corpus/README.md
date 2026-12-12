@@ -7,8 +7,11 @@ grows.
 Each case is one edit to a small project, chosen because a planner could get it
 wrong: a misspelled reference, a renamed model or column, reordered columns, a
 widened type, `select *` taking a new column, a CTE named like a model, an
-identifier quoted or in another case, a comment, a whole row read as one value. Each
-says which models the edit really changes, and PostgreSQL checks that it says right.
+identifier quoted or in another case, a comment, a whole row read as one value, a
+model read only inside a subquery, a column a set-returning call reads, a column
+moved past a grouping key, whitespace inside a string. Each says which models the
+edit really changes,
+and PostgreSQL checks that it says right.
 
 ## A case
 
@@ -115,9 +118,30 @@ A case whose answer would differ on another warehouse says so in its reasons.
 4. Run the three planners' tests. A `GREW` is a model the planner cannot tell is
    unchanged: record it under that planner's `over`, with the reason. An `UNSOUND`
    is a planner bug.
+5. Regenerate `results/corpus-column-diff.json` (below), which counts every case:
+   `FRESHET_WRITE_RESULTS=1 cargo test -p freshet-embed --test corpus column_proof`.
 
 The three planners' tests run with every `cargo test --workspace`; the oracle runs
 wherever `FRESHET_PG_URL` is set.
+
+## What the column proof saves
+
+The funnel's corpus test also plans each edit a second way: against `before/`'s
+state with its `shapes` taken away, so that every column of a redefined model counts
+as changed. That is the plan without the column proof. Per case, the proof may only
+take models out of it, and never one in `must`. Over the corpus, the median plan and
+the total must be smaller with the proof than without it. The counts are pinned in
+`results/corpus-column-diff.json`, and
+[BENCHMARKS.md](../docs/BENCHMARKS.md#after-a-code-edit-what-the-column-proof-saves)
+prints them: the median edit plans 2 models with the proof and 3 without, and the
+rebuilds beyond what changes fall from 36 to 8.
+
+A third test plans each edit through the core's own facade, `freshet-api`'s
+`BackfillPlanner`, given the funnel's proof (`SqlColumnProof`) and not, each against
+the state that planner committed, under the same rules; its counts are pinned in
+`results/corpus-column-diff-facade.json`. With the proof it must plan exactly what the
+funnel plans. Without it, it fingerprints SQL text, follows no rename and counts every
+column of a redefined model, so it plans more, never less than `must`.
 
 ## What it does not cover
 

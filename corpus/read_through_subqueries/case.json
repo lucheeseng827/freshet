@@ -1,0 +1,7 @@
+{
+  "edit": "stg_orders divides by 10 instead of 100; three models read stg_orders only inside a subquery, and only big_spenders' reads amount",
+  "must": {
+    "stg_orders": "amount is ten times larger",
+    "big_spenders": "both customers have an order over 20 now, where neither had: its rows change"
+  }
+}

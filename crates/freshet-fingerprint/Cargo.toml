@@ -35,3 +35,5 @@ freshet-sql = { workspace = true, optional = true }
 # The planner core's parse, so a test can show that fingerprinting from it is
 # fingerprinting from scratch (`report_parsed` vs `report`). Already in the graph.
 freshet-sql = { workspace = true }
+# The frozen vectors (`tests/frozen/fingerprints.json`). Already in the graph.
+serde_json = { workspace = true }

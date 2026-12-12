@@ -25,15 +25,20 @@
 //!   below;
 //! - items in another order reach nothing by moving, since a SELECT's order is read by
 //!   position only where the proof gives up anyway (a column list renaming by
-//!   position, `GROUP BY 1`, a set operation, a whole row).
+//!   position, `GROUP BY 1`, a set operation, a whole row). What reads the model by
+//!   position is told its columns moved ([`Reach::reordered`]); and where the body's
+//!   SELECT keeps an item in the skeleton (`explode(tags) as tag`, or a column its
+//!   GROUP BY names) beside one it compares, it is told so on every edit, since moving
+//!   the compared item past the kept one shows in neither.
 //!
 //! Where a `*` decides the output columns, the digest also keeps them, so a column the
 //! `*` gained (its source grew) reaches itself, under the same rule as a new item, and
 //! one it lost gives up. A change then flows, by name, through every item that
 //! mentions it, and an item that reads a whole row (`to_json(r)`) is reached by any
 //! change at all. The proof also gives up when a reached name decides rows (a filter,
-//! join or grouping), when a whole row is read outside an item, and when the query uses
-//! anything whose row semantics the scan does not model. Following by name only
+//! join or grouping, or what an item that makes rows reads: `explode(tags)` gives each
+//! row as many rows as `tags` holds), when a whole row is read outside an item, and when
+//! the query uses anything whose row semantics the scan does not model. Following by name only
 //! over-approximates: an unrelated item that mentions a same-named column counts as
 //! reached.
 //!
@@ -63,12 +68,11 @@
 //! edit that the hashes fail to see would need two different names or expressions to
 //! share a 64-bit hash.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{Hash, Hasher};
 
 use freshet_core::{Model, Project};
-use freshet_sql::Folding;
+use freshet_sql::{Reading, SetReturning};
+use freshet_state::FingerprintHasher;
 use sqlparser::ast::Query;
 
 use crate::sqlscan::{self, Item, WHOLE_ROW};
@@ -86,12 +90,13 @@ const REMOVED: &str = "a column was removed or renamed, and a reference to its o
 
 /// What [`changed_columns`] reads of a model's last version: see the module docs.
 ///
-/// `sql` is the model's SQL, its identifiers read as `folding` reads them (the
-/// project's warehouse, as its build read them); `model` gives its output columns and
-/// dependencies. An error says why no digest can be made, and so why a later edit to
-/// this version will count every column as changed.
-pub fn digest(sql: &str, model: &Model, folding: Folding) -> Result<String, &'static str> {
-    Ok(SqlShape::of_sql(sql, folding)?.digest(model))
+/// `sql` is the model's SQL, read as `reading` reads it (as the project's build read
+/// it: its warehouse's reading of identifiers, and the functions it declares
+/// set-returning); `model` gives its output columns and dependencies. An error says
+/// why no digest can be made, and so why a later edit to this version will count every
+/// column as changed.
+pub fn digest(sql: &str, model: &Model, reading: &Reading) -> Result<String, &'static str> {
+    Ok(SqlShape::of_sql(sql, reading)?.digest(model))
 }
 
 /// The half of a [`digest`] that depends on the SQL alone, as [`crate::SqlHash`] is
@@ -102,7 +107,7 @@ pub fn digest(sql: &str, model: &Model, folding: Folding) -> Result<String, &'st
 #[derive(Clone, Debug)]
 pub struct SqlShape {
     /// The frame's hash so far: the scheme and the skeleton.
-    frame: DefaultHasher,
+    frame: FingerprintHasher,
     /// Whether a `*` decides the output columns, which the digest then keeps.
     star: bool,
     /// Per comparable item: where it sits and its name, and its expression.
@@ -112,9 +117,10 @@ pub struct SqlShape {
 impl SqlShape {
     /// The shape of `query`, the single statement a model's SQL parses to (with its
     /// identifiers folded as the build folded them), or why the proof does not read
-    /// it.
-    pub fn of_query(query: &Query) -> Result<SqlShape, &'static str> {
-        let shape = sqlscan::shape(query).ok_or(SET_OPERATION)?;
+    /// it. `rows` are the functions that make rows, as the build's reading has them
+    /// ([`SetReturning::of`]).
+    pub fn of_query(query: &Query, rows: &SetReturning) -> Result<SqlShape, &'static str> {
+        let shape = sqlscan::shape(query, rows).ok_or(SET_OPERATION)?;
         Ok(SqlShape {
             frame: skeleton(&shape.skeleton),
             star: shape.star,
@@ -122,10 +128,11 @@ impl SqlShape {
         })
     }
 
-    /// The shape of `sql`, its identifiers read as `folding` reads them, or why the
-    /// proof does not read it.
-    pub fn of_sql(sql: &str, folding: Folding) -> Result<SqlShape, &'static str> {
-        SqlShape::of_query(&sqlscan::parse_folded(sql, folding).ok_or(UNPARSED)?)
+    /// The shape of `sql`, read as `reading` reads it, or why the proof does not read
+    /// it.
+    pub fn of_sql(sql: &str, reading: &Reading) -> Result<SqlShape, &'static str> {
+        let query = sqlscan::parse_folded(sql, reading.folding).ok_or(UNPARSED)?;
+        SqlShape::of_query(&query, &SetReturning::of(reading))
     }
 
     /// The digest of `model`, which must have the SQL this is the shape of.
@@ -145,8 +152,8 @@ impl SqlShape {
     }
 }
 
-/// The output columns of `model` (whose SQL is now `sql`, its identifiers read as
-/// `folding` reads them) that an edit since the version `before` digests can reach, or
+/// The output columns of `model` (whose SQL is now `sql`, read as `reading` reads it)
+/// that an edit since the version `before` digests can reach, or
 /// why that cannot be proven. Empty when the edit only moved columns: the model itself
 /// still rebuilds, since its columns' order is part of its relation, but no column's
 /// values changed. A model that reads it by position reads other columns all the same:
@@ -155,14 +162,16 @@ impl SqlShape {
 /// A digest made with no folding and an edit read with one compare soundly: folding
 /// spells a name the way an unfolded query could, so equal spellings mean equal names
 /// whichever side was folded. Declaring a warehouse costs at most one plan in which a
-/// respelled model counts every column.
+/// respelled model counts every column. So does declaring a function set-returning, or
+/// no longer: an item that calls it moves into the skeleton or out of it, so the
+/// frames differ and every column counts.
 pub fn changed_columns(
     before: &str,
     sql: &str,
     model: &Model,
-    folding: Folding,
+    reading: &Reading,
 ) -> Result<BTreeSet<String>, &'static str> {
-    let reach = reach(before, sql, model, folding, &[])?;
+    let reach = reach(before, sql, model, reading, &[])?;
     if !reach.renamed.is_empty() {
         return Err(REMOVED);
     }
@@ -178,10 +187,12 @@ pub struct Reach {
     /// Their values are as they were, so they are not in `columns`, but whatever named
     /// one by its old name no longer reads it.
     pub renamed: BTreeMap<String, String>,
-    /// Columns kept (or renamed) are at other positions: in another order, or after a
-    /// new column. Their values are as they were, so they are not in `columns`, but a
-    /// model that reads this one by position ([`read_by_position`]) now reads other
-    /// columns where it read them.
+    /// Columns kept (or renamed) may be at other positions: in another order, or after
+    /// a new column; or, where the body's SELECT keeps an item in the skeleton beside
+    /// one it compares, wherever the edit put them, which the digest cannot tell. Their
+    /// values are as they were, so they are not in `columns`, but a model that reads
+    /// this one by position ([`read_by_position`]) now reads other columns where it
+    /// read them.
     pub reordered: bool,
 }
 
@@ -190,8 +201,8 @@ pub struct Reach {
 /// (`from stg as s(x, y)`), selects a `*`, reads a whole row (a `*` in a subquery that
 /// is compared or returns a value, `(a, b) in (select * from stg)`, is one; what
 /// `EXISTS` asks of is not), or has a query the scan does not read (a set operation, or
-/// SQL that does not parse). Names are read as `folding` reads them.
-pub fn read_by_position(project: &Project, model: &str, folding: Folding) -> BTreeSet<String> {
+/// SQL that does not parse). Each is read as `reading` reads it.
+pub fn read_by_position(project: &Project, model: &str, reading: &Reading) -> BTreeSet<String> {
     use sqlparser::ast::{TableFactor, Visit, Visitor};
     use std::ops::ControlFlow;
 
@@ -204,9 +215,12 @@ pub fn read_by_position(project: &Project, model: &str, folding: Folding) -> BTr
         }
     }
 
+    let rows = SetReturning::of(reading);
     let by_position = |name: &String| {
-        let Some(query) = project.get(name).and_then(|m| sqlscan::parse_folded(&m.sql, folding)) else { return true };
-        let Some(shape) = sqlscan::shape(&query) else { return true };
+        let Some(query) = project.get(name).and_then(|m| sqlscan::parse_folded(&m.sql, reading.folding)) else {
+            return true;
+        };
+        let Some(shape) = sqlscan::shape(&query, &rows) else { return true };
         let mut lists = ColumnLists(false);
         let _ = query.visit(&mut lists);
         lists.0
@@ -221,15 +235,15 @@ pub fn read_by_position(project: &Project, model: &str, folding: Folding) -> BTr
 /// than giving up on it. `names` are names the model's output columns may have had,
 /// besides what its items pass on: the columns of its last version, when the caller
 /// knows them.
-pub fn reach(before: &str, sql: &str, model: &Model, folding: Folding, names: &[&str]) -> Result<Reach, &'static str> {
+pub fn reach(before: &str, sql: &str, model: &Model, reading: &Reading, names: &[&str]) -> Result<Reach, &'static str> {
     let then = Digest::decode(before).ok_or(UNREAD)?;
-    let query = sqlscan::parse_folded(sql, folding).ok_or(UNPARSED)?;
+    let query = sqlscan::parse_folded(sql, reading.folding).ok_or(UNPARSED)?;
     // Only the references are read here, so no CTE needs treating as inlined.
     let rows = sqlscan::scan_rows(&query, &BTreeSet::new());
     if rows.opaque.is_some() {
         return Err("the query uses a construct whose row semantics Freshet does not model");
     }
-    let now = sqlscan::shape(&query).ok_or(SET_OPERATION)?;
+    let now = sqlscan::shape(&query, &SetReturning::of(reading)).ok_or(SET_OPERATION)?;
     if then.frame != frame(skeleton(&now.skeleton), model) {
         return Err("the edit changes the query's structure (a FROM, JOIN, WHERE, GROUP BY or CTE) \
                     or its dependencies, not just its columns");
@@ -341,6 +355,12 @@ pub fn reach(before: &str, sql: &str, model: &Model, folding: Folding, names: &[
     if rows.refs.iter().any(|r| r.path.iter().any(|part| reached.contains(&part.value))) {
         return Err("a changed column feeds a filter, join or grouping, which decides every column's rows");
     }
+    if now.makes_rows_from.iter().any(|name| name == WHOLE_ROW || reached.contains(name)) {
+        return Err("a changed column feeds a function that makes rows, which decides every column's rows");
+    }
+    // A compared item moved past a kept one moves the columns, and the digest keeps no
+    // position, so the kept item's neighbours may sit anywhere now.
+    reordered |= now.kept_beside;
     let columns: BTreeSet<String> =
         model.columns.iter().filter(|c| reached.contains(&c.name)).map(|c| c.name.clone()).collect();
     if columns.is_empty() && !reached.is_empty() {
@@ -429,26 +449,26 @@ impl Digest {
 }
 
 /// The frame's start: the scheme and the skeleton.
-fn skeleton(skeleton: &str) -> DefaultHasher {
-    let mut h = DefaultHasher::new();
-    SCHEME.hash(&mut h);
-    skeleton.hash(&mut h);
+fn skeleton(skeleton: &str) -> FingerprintHasher {
+    let mut h = FingerprintHasher::new();
+    h.write_u8(SCHEME);
+    h.write_str(skeleton);
     h
 }
 
 /// The frame: the skeleton (`h`, from [`skeleton`]), then the sorted dependencies.
 ///
-/// Each string is hashed as `str` hashes it (its bytes, then `0xff`, which UTF-8
-/// never holds), so no two lists can run into each other; and no `usize` is hashed,
-/// so a digest is the same on every target, `wasm32` included. It is `DefaultHasher`,
-/// as every fingerprint is, so a std that changed it would change both; the golden
-/// response (`apps/effortmap-web/test/golden`) pins a digest and fails if it moves.
-fn frame(mut h: DefaultHasher, model: &Model) -> u64 {
+/// Each string is its bytes, then `0xff`, which UTF-8 never holds, so no two lists
+/// can run into each other; and no `usize` is hashed, so a digest is the same on every
+/// target, `wasm32` included. It is a [`FingerprintHasher`] hash, as every fingerprint
+/// is, and as frozen: `tests/frozen` pins digests, and so does the golden response
+/// (`apps/effortmap-web/test/golden`), which the `wasm32` build is checked against.
+fn frame(mut h: FingerprintHasher, model: &Model) -> u64 {
     let mut deps: Vec<&String> = model.depends_on.iter().collect();
     deps.sort();
     deps.dedup();
     for d in deps {
-        d.hash(&mut h);
+        h.write_str(d);
     }
     h.finish()
 }
@@ -469,16 +489,16 @@ fn key(item: &Item) -> u64 {
 }
 
 fn key_of(select: usize, occurrence: usize, name: &str) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = FingerprintHasher::new();
     h.write_u64(select as u64);
     h.write_u64(occurrence as u64);
-    name.hash(&mut h);
+    h.write_str(name);
     h.finish()
 }
 
 fn hash_str(s: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    s.hash(&mut h);
+    let mut h = FingerprintHasher::new();
+    h.write_str(s);
     h.finish()
 }
 
@@ -491,15 +511,16 @@ fn push_hex(out: &mut String, v: u64) {
 mod tests {
     use super::*;
     use freshet_core::{Column, Materialization};
+    use freshet_sql::Folding;
 
-    /// A project that does not say where it runs, as every test here but the folding
-    /// one reads it.
+    /// A project that does not say where it runs and declares no function, as every
+    /// test here but the folding and declaring ones reads it.
     fn digest(sql: &str, model: &Model) -> Result<String, &'static str> {
-        super::digest(sql, model, Folding::AsWritten)
+        super::digest(sql, model, &Reading::default())
     }
 
     fn changed_columns(before: &str, sql: &str, model: &Model) -> Result<BTreeSet<String>, &'static str> {
-        super::changed_columns(before, sql, model, Folding::AsWritten)
+        super::changed_columns(before, sql, model, &Reading::default())
     }
 
     fn model(cols: &[&str], deps: &[&str]) -> Model {
@@ -599,6 +620,105 @@ mod tests {
         );
     }
 
+    /// A function the project declares set-returning makes rows, as `explode` does: an
+    /// edit to the item that calls it is no edit to one column. Undeclared, the proof
+    /// reads it as a function of one value.
+    #[test]
+    fn an_item_calling_a_declared_set_returning_function_decides_rows() {
+        let m = model(&["id", "d"], &["t"]);
+        let declared = &Reading::default().with_set_returning_functions(["analytics.draw_rows"]);
+        let prev = "select id, analytics.draw_rows(x) as d from t";
+        let cur = "select id, analytics.draw_rows(x + 1) as d from t";
+        let none = &Reading::default();
+        let undeclared = super::changed_columns(&super::digest(prev, &m, none).unwrap(), cur, &m, none);
+        assert_eq!(undeclared.unwrap(), set(&["d"]));
+        let d = super::digest(prev, &m, declared).unwrap();
+        assert!(super::changed_columns(&d, cur, &m, declared).is_err(), "every column repeats per row of d");
+        // Inside another call, in any case.
+        let nested = "select id, coalesce(DRAW_ROWS(x), 0) as d from t";
+        let d = super::digest(nested, &m, declared).unwrap();
+        assert!(super::changed_columns(&d, &nested.replace("0)", "1)"), &m, declared).is_err());
+        // An edit to another item still reaches that item alone.
+        let d = super::digest(prev, &m, declared).unwrap();
+        let other = "select id + 1 as id, analytics.draw_rows(x) as d from t";
+        assert_eq!(super::changed_columns(&d, other, &m, declared).unwrap(), set(&["id"]));
+        // Declaring it moves the item into the frame: a digest from before counts every
+        // column, and so does one from after once it is no longer declared.
+        let before = super::digest(prev, &m, none).unwrap();
+        assert!(super::changed_columns(&before, other, &m, declared).is_err());
+        let after = super::digest(prev, &m, declared).unwrap();
+        assert!(super::changed_columns(&after, other, &m, none).is_err());
+    }
+
+    /// An item that makes rows gives each input row as many as its argument holds, so
+    /// a change to what it reads changes how many rows every column has, though the
+    /// item's own text is as it was.
+    #[test]
+    fn a_change_to_what_an_item_that_makes_rows_reads_changes_every_column() {
+        let m = model(&["id", "d"], &["raw"]);
+        let declared = &Reading::default().with_set_returning_functions(["analytics.draw_rows"]);
+        let prev = "with c as (select id, n + 1 as k from raw) select id, analytics.draw_rows(k) as d from c";
+        let d = super::digest(prev, &m, declared).unwrap();
+        let cur = prev.replace("n + 1", "n + 2");
+        assert_eq!(
+            super::changed_columns(&d, &cur, &m, declared),
+            Err("a changed column feeds a function that makes rows, which decides every column's rows")
+        );
+        // A built-in one, the same.
+        let prev = "with c as (select id, tags as k from raw) select id, explode(k) as d from c";
+        let cur = prev.replace("tags as k", "other as k");
+        assert!(changed(prev, &cur, &["id", "d"]).is_err());
+        // An edit it does not read reaches its own column.
+        let prev = "with c as (select id, n + 1 as k, tags from raw) select id, k, explode(tags) as d from c";
+        let cur = prev.replace("n + 1", "n + 2");
+        assert_eq!(changed(prev, &cur, &["id", "k", "d"]).unwrap(), set(&["k"]));
+    }
+
+    /// The digest keeps where each compared item sits among the compared ones, not among
+    /// those the skeleton keeps: moving one past a kept item shows in neither, so what
+    /// reads the model by position is told its columns may have moved.
+    #[test]
+    fn a_column_that_may_have_moved_past_a_kept_one_reads_as_reordered() {
+        let declared = &Reading::default().with_set_returning_functions(["analytics.draw_rows"]);
+        let reach_of = |prev: &str, prev_cols: &[&str], cur: &str, cols: &[&str], reading: &Reading| {
+            let before = super::digest(prev, &model(prev_cols, &[]), reading).unwrap();
+            reach(&before, cur, &model(cols, &[]), reading, &[]).unwrap()
+        };
+        for (prev, prev_cols, cur, cols, reading, edited) in [
+            (
+                "select id, analytics.draw_rows(n) as d from raw",
+                &["id", "d"],
+                "select analytics.draw_rows(n) as d, id + 1 as id from raw",
+                &["d", "id"],
+                declared,
+                "id",
+            ),
+            (
+                "select k, sum(x) as total from raw group by k",
+                &["k", "total"],
+                "select sum(x * 2) as total, k from raw group by k",
+                &["total", "k"],
+                &Reading::default(),
+                "total",
+            ),
+            (
+                "select id, k from raw where k > 0",
+                &["id", "k"],
+                "select k, id + 1 as id from raw where k > 0",
+                &["k", "id"],
+                &Reading::default(),
+                "id",
+            ),
+        ] {
+            let r = reach_of(prev, prev_cols, cur, cols, reading);
+            assert_eq!((r.columns, r.reordered), (set(&[edited]), true), "{cur}");
+        }
+        // Where the body's SELECT compares every item, an edit in place moves nothing.
+        let (prev, cur) = ("select id, a + 1 as b from t", "select id, a + 2 as b from t");
+        let r = reach_of(prev, &["id", "b"], cur, &["id", "b"], &Reading::default());
+        assert_eq!((r.columns, r.reordered), (set(&["b"]), false));
+    }
+
     #[test]
     fn an_added_item_changes_only_its_own_column() {
         assert_eq!(
@@ -647,7 +767,7 @@ mod tests {
         names: &[&str],
     ) -> Result<Reach, &'static str> {
         let before = digest(prev, &model(prev_cols, &[]))?;
-        reach(&before, cur, &model(cols, &[]), Folding::AsWritten, names)
+        reach(&before, cur, &model(cols, &[]), &Reading::default(), names)
     }
 
     fn renamed(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -745,7 +865,7 @@ mod tests {
             reader("scalar", "select (select * from stg where a = 1) as x"),
             reader("deeper", "select a as x from stg where exists (select 1 from (select * from stg) d)"),
         ]);
-        let found = read_by_position(&project, "stg", Folding::AsWritten);
+        let found = read_by_position(&project, "stg", &Reading::default());
         assert_eq!(found, set(&["listed", "star", "whole", "union", "in_row", "scalar", "deeper"]));
     }
 
@@ -820,7 +940,7 @@ mod tests {
     /// that folding keeps apart is a name of its own.
     #[test]
     fn names_are_compared_as_the_warehouse_reads_them() {
-        let pg = Folding::Lower;
+        let pg = &Reading::new(Folding::Lower);
         let then = model(&["id", "b"], &["t"]);
         let d = super::digest("select id, a + 1 as b from t", &then, pg).unwrap();
         let now = |sql: &str, cols: &[&str]| super::changed_columns(&d, sql, &model(cols, &["t"]), pg);
@@ -904,7 +1024,7 @@ mod tests {
     #[test]
     fn a_shape_kept_from_a_parse_digests_as_the_sql_does() {
         let sql = "select id, a + 1 as b from t";
-        let shape = SqlShape::of_query(&sqlscan::parse_query(sql).unwrap()).unwrap();
+        let shape = SqlShape::of_query(&sqlscan::parse_query(sql).unwrap(), &SetReturning::default()).unwrap();
         for m in [model(&["id", "b"], &["t"]), model(&["id", "c"], &[])] {
             assert_eq!(shape.digest(&m), digest(sql, &m).unwrap());
         }

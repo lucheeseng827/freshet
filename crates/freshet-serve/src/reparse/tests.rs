@@ -101,6 +101,8 @@ fn check(
         strict_refs: ctx.strict,
         costs: None,
         warehouse: world.warehouse.map(str::to_string),
+        volatile_functions: Vec::new(),
+        set_returning_functions: Vec::new(),
     });
     let context = || ctx.describe(world, &models);
 
@@ -116,6 +118,8 @@ fn check(
                 warnings,
                 strict_refs,
                 warehouse,
+                volatile_functions: _,
+                set_returning_functions: _,
             },
         ) => {
             assert_eq!(strict_refs, ctx.strict, "the answer says whether it was strict\n{}", context());

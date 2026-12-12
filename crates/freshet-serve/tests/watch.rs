@@ -175,3 +175,35 @@ fn project_json_names_the_warehouse_and_is_watched() {
     }
     assert_eq!(cache.revision(), before);
 }
+
+/// `project.json`'s volatile functions are watched too: declaring one reloads with it,
+/// as a full rebuild, and the answer names it back.
+#[test]
+fn project_json_s_volatile_functions_are_watched() {
+    let d = dir("volatile");
+    let (_cache, rx, _watching) = watched(&d);
+    write(&d, "project.json", r#"{"volatile_functions": ["draw"]}"#);
+    match next(&rx) {
+        Response::Reloaded { full_rebuild_reason: Some(why), volatile_functions, .. } => {
+            assert!(why.contains("volatile"), "{why}");
+            assert_eq!(volatile_functions, ["draw"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// So are its set-returning functions: declaring one changes what the columns beside a
+/// call read, so it reloads as a full rebuild, and the answer names it back.
+#[test]
+fn project_json_s_set_returning_functions_are_watched() {
+    let d = dir("set-returning");
+    let (_cache, rx, _watching) = watched(&d);
+    write(&d, "project.json", r#"{"set_returning_functions": ["spread"]}"#);
+    match next(&rx) {
+        Response::Reloaded { full_rebuild_reason: Some(why), set_returning_functions, .. } => {
+            assert!(why.contains("set-returning"), "{why}");
+            assert_eq!(set_returning_functions, ["spread"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}

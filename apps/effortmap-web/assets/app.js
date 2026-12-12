@@ -20,6 +20,8 @@ const state = {
   materializations: {},
   costs: null,         // costs.json, parsed: what the team's runs cost, in its own unit
   warehouse: null,     // project.json's: how the planner reads the project's names
+  volatileFunctions: [], // project.json's: the project's own volatile functions
+  setReturningFunctions: [], // project.json's: its own functions that return rows
   plan: null,          // the parsed PlanResponse
   folder: null,        // a directory handle to re-read, where the browser gives one
   priorState: null,    // RAW TEXT — stored and sent as text; see planner.js
@@ -145,8 +147,8 @@ async function loadFromDirectoryHandle(handle) {
  *  it, each plan is also priced in the team's own unit. One the planner would refuse
  *  (not JSON, no unit, a negative run) refuses the folder, as it fails `freshet
  *  plan`, rather than fail every plan after it. `settingsText` is its `project.json`,
- *  which names the warehouse whose reading of names the plan uses; refused the same
- *  way. */
+ *  which names the warehouse whose reading of names the plan uses and the project's
+ *  own volatile and set-returning functions; refused the same way. */
 function applyProject(models, sourcesText, materializationsText, seen, costsText = null, settingsText = null) {
   const names = Object.keys(models);
   if (!names.length) {
@@ -168,6 +170,8 @@ function applyProject(models, sourcesText, materializationsText, seen, costsText
     }
   }
   let warehouse = null;
+  let volatileFunctions = [];
+  let setReturningFunctions = [];
   // An empty project.json is a broken one, not an absent one: parse it and refuse it.
   if (settingsText != null) {
     let problem;
@@ -175,6 +179,8 @@ function applyProject(models, sourcesText, materializationsText, seen, costsText
       const settings = parseExact(settingsText);
       problem = em.settingsProblem(settings);
       warehouse = settings.warehouse ?? null;
+      volatileFunctions = settings.volatile_functions ?? [];
+      setReturningFunctions = settings.set_returning_functions ?? [];
     } catch (e) {
       problem = e.message;
     }
@@ -186,6 +192,8 @@ function applyProject(models, sourcesText, materializationsText, seen, costsText
   state.models = models;
   state.costs = costs;
   state.warehouse = warehouse;
+  state.volatileFunctions = volatileFunctions;
+  state.setReturningFunctions = setReturningFunctions;
   if (sourcesText) $("sources").value = sourcesText.trim();
   if (materializationsText) $("materializations").value = materializationsText.trim();
 
@@ -193,6 +201,8 @@ function applyProject(models, sourcesText, materializationsText, seen, costsText
   $("project-status").textContent =
     `${names.length} model(s): ${names.slice(0, 4).join(", ")}${names.length > 4 ? "…" : ""}` +
     (warehouse ? ` · names read as ${warehouse} reads them` : "") +
+    (volatileFunctions.length ? ` · ${volatileFunctions.length} function(s) declared volatile` : "") +
+    (setReturningFunctions.length ? ` · ${setReturningFunctions.length} declared set-returning` : "") +
     (costs ? ` · costs.json: runs of ${recorded} model(s), in ${costs.unit}` : "");
   $("run").disabled = false;
   refreshRestateModels();
@@ -235,6 +245,12 @@ function buildRequest() {
   // The folder's project.json: names compared as its warehouse reads them.
   // Even an empty name goes, so the planner refuses it rather than plan as written.
   if (state.warehouse != null) request.warehouse = state.warehouse;
+  // Contract v9: its own volatile functions, so what reads a column calling one
+  // rebuilds with its model. Sent only when it declares some, like the rest.
+  if (state.volatileFunctions.length) request.volatile_functions = state.volatileFunctions;
+  // Contract v10: its own functions that return rows, so the columns beside a call to
+  // one read what it reads.
+  if (state.setReturningFunctions.length) request.set_returning_functions = state.setReturningFunctions;
   if (state.mode === "restate") {
     const partitions = $("restate-partitions").value.split("\n").map((s) => s.trim()).filter(Boolean);
     if (!partitions.length) throw new Error("a restatement needs at least one partition");

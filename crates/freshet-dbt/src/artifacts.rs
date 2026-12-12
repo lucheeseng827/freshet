@@ -13,7 +13,7 @@
 //! than a silent default: a manifest this crate cannot read correctly is reported, not
 //! planned around.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -62,6 +62,46 @@ impl Manifest {
             .as_deref()
             .and_then(freshet_sql::Folding::of_warehouse)
             .unwrap_or_default()
+    }
+
+    /// The project's own functions that can return another value when called again
+    /// (`functions`, dbt 1.11 and later), by name and by alias, the name compiled SQL
+    /// calls one by: every one whose `volatility` is not `deterministic`. A `stable`
+    /// function holds within a statement, not from one rebuild to the next, so it
+    /// counts; so does one that does not say, since the warehouse's default then
+    /// applies, and PostgreSQL's and Snowflake's is volatile.
+    pub fn volatile_functions(&self) -> BTreeSet<String> {
+        self.functions
+            .values()
+            .filter(|f| {
+                !f.config
+                    .volatility
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("deterministic"))
+            })
+            .flat_map(|f| [Some(f.name.clone()), f.alias.clone()])
+            .flatten()
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// The project's own functions that return rows, by name and by alias: every one
+    /// whose `type` is `table` (a type dbt documents for functions, 1.11 and later). A
+    /// call to one in a select list makes rows, so the columns beside it read what it
+    /// reads.
+    pub fn set_returning_functions(&self) -> BTreeSet<String> {
+        self.functions
+            .values()
+            .filter(|f| {
+                f.config
+                    .function_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("table"))
+            })
+            .flat_map(|f| [Some(f.name.clone()), f.alias.clone()])
+            .flatten()
+            .filter(|name| !name.is_empty())
+            .collect()
     }
 }
 
@@ -151,6 +191,15 @@ pub struct NodeConfig {
     pub schema: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub database: Option<String>,
+    /// A function's `volatility` (dbt 1.11 and later): `deterministic`, `stable` or
+    /// `non-deterministic`, or `null` when the project does not say and the
+    /// warehouse's default applies.
+    #[serde(deserialize_with = "nullable")]
+    pub volatility: Option<String>,
+    /// A function's `type` (dbt 1.11 and later): `scalar`, the default, `aggregate` or
+    /// `table`.
+    #[serde(rename = "type", deserialize_with = "nullable")]
+    pub function_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

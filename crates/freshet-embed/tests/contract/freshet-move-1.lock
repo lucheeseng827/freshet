@@ -1,0 +1,36 @@
+# The move contract, freshet-move/1: what `freshet move --json` writes.
+# Frozen: one line per JSON path, its type or the value an enum or a constant gives it.
+# Written by tests/contract.rs and never edited after its version ships: a new version
+# adds its own lock, holding every line of this one. See docs/API.md, "Frozen formats".
+move.contract string
+move.from string
+move.not_moved[].model string
+move.not_moved[].reason string
+move.stage string
+move.to string
+move.units[].load.atomic boolean
+move.units[].load.engine string
+move.units[].load.statements[] string
+move.units[].location string
+move.units[].model string
+move.units[].parity.source.engine string
+move.units[].parity.source.predicate null
+move.units[].parity.source.predicate string
+move.units[].parity.source.relation string
+move.units[].parity.source.schema null
+move.units[].parity.source.schema string
+move.units[].parity.source.table string
+move.units[].parity.target.engine string
+move.units[].parity.target.predicate null
+move.units[].parity.target.predicate string
+move.units[].parity.target.relation string
+move.units[].parity.target.schema null
+move.units[].parity.target.schema string
+move.units[].parity.target.table string
+move.units[].partition null
+move.units[].partition.column string
+move.units[].partition.key string
+move.units[].partition.partition_type string
+move.units[].unload.atomic boolean
+move.units[].unload.engine string
+move.units[].unload.statements[] string

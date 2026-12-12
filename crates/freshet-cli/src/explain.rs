@@ -9,7 +9,8 @@
 //!
 //! Read-only and offline: it reads the artifacts dbt already wrote
 //! (`target/manifest.json`, `target/run_results.json`, and the `--state` directory's
-//! `manifest.json`) and never runs dbt, opens a socket, or touches a warehouse. All of
+//! `manifest.json`), and a `freshet.json` beside `dbt_project.yml` when there is one,
+//! and never runs dbt, opens a socket, or touches a warehouse. All of
 //! the logic lives in `freshet-dbt`; this file is argument parsing and printing, so the
 //! report a binding or a hosted page renders is the one the CLI prints.
 
@@ -21,7 +22,9 @@ use anyhow::{Context, Result};
 pub struct ExplainArgs {
     /// The dbt project to read: its `target/manifest.json` (from `dbt parse`,
     /// `dbt compile`, `dbt run` or `dbt build`) and `target/run_results.json` when there
-    /// is one. A `target` directory itself works too.
+    /// is one. A `target` directory itself works too. A `freshet.json` beside
+    /// `dbt_project.yml` declares the warehouse's functions dbt did not create:
+    /// `{"volatile_functions": [..], "set_returning_functions": [..]}`.
     #[arg(long, value_name = "DIR")]
     against: PathBuf,
     /// The manifest to compare against, dbt's own `--state` convention: a directory

@@ -1,0 +1,7 @@
+# costs.json: what a team's runs of each model cost, in its own unit.
+# Frozen: one line per JSON path, its type or the value an enum or a constant gives it.
+# Written by tests/contract.rs and never edited after its version ships: a new version
+# adds its own lock, holding every line of this one. See docs/API.md, "Frozen formats".
+costs.models{}.full[] number
+costs.models{}.partition[] number
+costs.unit string

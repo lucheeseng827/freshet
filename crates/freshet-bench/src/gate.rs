@@ -1,4 +1,4 @@
-//! The weekly gate: what a `scripts/compare.sh --only freshet` run must show.
+//! The scheduled gate: what a `scripts/compare.sh --only freshet` run must show.
 //!
 //! Three rules, each read from the run's own [`BenchManifest`]s, so the gate judges
 //! exactly what is published and needs no stored number from another machine:

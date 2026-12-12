@@ -1,0 +1,7 @@
+# state.json: the snapshot a commit writes and the next plan reads.
+# Frozen: one line per JSON path, its type or the value an enum or a constant gives it.
+# Written by tests/contract.rs and never edited after its version ships: a new version
+# adds its own lock, holding every line of this one. See docs/API.md, "Frozen formats".
+state.fingerprints{} integer
+state.shapes{} string
+state.watermarks{} string

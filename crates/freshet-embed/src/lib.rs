@@ -29,7 +29,9 @@ use freshet_api::{
 use freshet_core::{Model, Project};
 use freshet_fingerprint::{AstFingerprinter, Renames, TreeHashes};
 use freshet_incremental::{Grain, IncrementalConfig};
-use freshet_sql::{build_project, build_project_taking, Catalog, Folding, Undeclared, UndeclaredTable, UndeclaredTables};
+use freshet_sql::{
+    build_project, build_project_taking, Catalog, Folding, Reading, Undeclared, UndeclaredTable, UndeclaredTables,
+};
 use freshet_state::{StateBackend, StateSnapshot};
 use serde::{Deserialize, Serialize};
 
@@ -52,14 +54,21 @@ use serde::{Deserialize, Serialize};
 ///   the team's own unit from the runs it records.
 /// * **8** — `warnings`: what the planner wants read before the plan runs, today a
 ///   table one edit from a model or source, planned as external.
+/// * **9** — `volatile_functions` on the request: the project's own functions whose
+///   result changes on every call, so what reads a column calling one rebuilds with it.
+/// * **10** — `set_returning_functions` on the request: the project's own functions
+///   that return rows, so a column beside a call to one reads what the call reads.
 ///
 /// Bump it with any field or variant change, in the same commit as the consumers'
 /// golden fixtures.
-pub const WIRE_CONTRACT_VERSION: &str = "planner-embed/8";
+pub const WIRE_CONTRACT_VERSION: &str = "planner-embed/10";
 
 /// A request to plan a backfill. `models` + `sources` describe the project; the
 /// caller passes prior state IN (stateless bindings have nowhere to persist it).
-#[derive(Clone, Debug, Default, Deserialize)]
+///
+/// `Serialize` too, so the contract's freeze test (`tests/contract.rs`) can write the
+/// request out and read it back: what it records is what this type reads.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PlanRequest {
     #[serde(default)]
     pub models: Vec<WireModel>,
@@ -161,20 +170,52 @@ pub struct PlanRequest {
     /// rather than how to read.
     #[serde(default)]
     pub warehouse: Option<String>,
+    /// The project's own volatile functions (contract v9): functions whose result can
+    /// change on every call, like `random()`, which SQL alone cannot tell from a
+    /// deterministic one. A rebuild of a model draws a column calling one again, so what
+    /// reads that column rebuilds with it, as for the built-in ones Freshet knows
+    /// (`random`, `gen_random_uuid`, `now`, …; `freshet_sql::is_volatile_function`).
+    ///
+    /// Each is a name as the SQL calls it, qualified or not (`analytics.random_bucket`).
+    /// A call matches by its last name, in any case, so a function of that name in
+    /// another schema counts too: a rebuild too many, never one too few. A caller that
+    /// sends none plans as before the field existed. An empty name is a `plan_error`,
+    /// since it would declare nothing.
+    #[serde(default)]
+    pub volatile_functions: Vec<String>,
+    /// The project's own set-returning functions (contract v10): table functions a
+    /// model calls in its select list, which SQL alone cannot tell from a function of
+    /// one value, as `unnest(tags)` and `generate_series(1, n)` return rows. A call to
+    /// one makes rows, so every other column of that SELECT repeats once per row it
+    /// returns, and what reads any of them rebuilds when what the call reads changes;
+    /// an edit to the call itself reaches every column. Freshet knows the built-in ones
+    /// (`freshet_sql::is_set_returning_function`).
+    ///
+    /// Names match as `volatile_functions` do, and a caller that sends none plans as
+    /// before the field existed. A function that is volatile too is named in both. An
+    /// empty name is a `plan_error`.
+    #[serde(default)]
+    pub set_returning_functions: Vec<String>,
 }
 
 /// What a project says about itself in `project.json`, beside its models.
 ///
-/// Today one thing: the warehouse it runs on, which decides how its names are read
-/// ([`PlanRequest::warehouse`]). The CLI and the daemon read it from `--project`'s
-/// directory, beside the models, and the browser from the folder it is given. A field
-/// this does not know is refused rather than ignored, so a misspelled `warehouse` is
-/// not silently a project that compares names as written.
+/// The warehouse it runs on, which decides how its names are read
+/// ([`PlanRequest::warehouse`]), and its own volatile and set-returning functions
+/// ([`PlanRequest::volatile_functions`], [`PlanRequest::set_returning_functions`]).
+/// The CLI and the daemon read it from
+/// `--project`'s directory, beside the models, and the browser from the folder it is
+/// given. A field this does not know is refused rather than ignored, so a misspelled
+/// `warehouse` is not silently a project that compares names as written.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warehouse: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volatile_functions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_returning_functions: Vec<String>,
 }
 
 impl ProjectSettings {
@@ -182,6 +223,31 @@ impl ProjectSettings {
     pub fn folding(&self) -> anyhow::Result<Folding> {
         folding_of(self.warehouse.as_deref())
     }
+
+    /// How a build reads this project: [`reading_of`] its warehouse and the functions
+    /// it declares.
+    pub fn reading(&self) -> anyhow::Result<Reading> {
+        reading_of(self.warehouse.as_deref(), &self.volatile_functions, &self.set_returning_functions)
+    }
+}
+
+/// How a build reads a project on `warehouse` ([`folding_of`]) that declares
+/// `volatile_functions` and `set_returning_functions` its own. An empty name is an
+/// error: it would declare nothing.
+pub fn reading_of(
+    warehouse: Option<&str>,
+    volatile_functions: &[String],
+    set_returning_functions: &[String],
+) -> anyhow::Result<Reading> {
+    let lists = [("volatile_functions", volatile_functions), ("set_returning_functions", set_returning_functions)];
+    for (field, names) in lists {
+        if names.iter().any(|f| f.trim().is_empty()) {
+            anyhow::bail!("an empty name in `{field}`: each names a function, as the SQL calls it");
+        }
+    }
+    Ok(Reading::new(folding_of(warehouse)?)
+        .with_volatile_functions(volatile_functions.iter().cloned())
+        .with_set_returning_functions(set_returning_functions.iter().cloned()))
 }
 
 /// How the warehouse named `warehouse` reads names; as written when there is none.
@@ -193,7 +259,7 @@ pub fn folding_of(warehouse: Option<&str>) -> anyhow::Result<Folding> {
 }
 
 /// What `PlanRequest::render` asks for.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RenderRequest {
     /// `postgres` | `snowflake` | `bigquery` | `databricks` | `redshift`.
     pub dialect: String,
@@ -208,7 +274,7 @@ pub struct RenderRequest {
 }
 
 /// One model definition on the wire.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WireModel {
     pub name: String,
     pub sql: String,
@@ -221,7 +287,7 @@ pub struct WireModel {
 }
 
 /// A data restatement request.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Restate {
     pub model: String,
     pub partitions: Vec<String>,
@@ -1080,45 +1146,91 @@ pub struct CodeChangePlan {
     pub renames: Renames,
 }
 
-/// What a redefined model's edit reaches, and the shapes a plan's state carries on.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Narrowed {
-    /// Each redefined model's output columns its edit reaches: the ones
-    /// `freshet_fingerprint::columns::changed_columns` proves against the model's shape
-    /// in the prior state, or every one, when it has none or the proof gives up.
-    pub columns: BTreeMap<String, BTreeSet<String>>,
-    /// Every model's shape, for the state the plan commits
-    /// ([`StateSnapshot::shapes`]): the prior one for a model that was not redefined,
-    /// since it still describes the version built; made afresh for every other. A model
-    /// whose query the proof does not read (a set operation) has none.
-    pub shapes: BTreeMap<String, String>,
-}
+/// What a redefined model's edit reaches, and the shapes a plan's state carries on:
+/// each redefined model's output columns that
+/// `freshet_fingerprint::columns::changed_columns` proves against its shape in the
+/// prior state (every one, when it has none or the proof gives up), and every model's
+/// shape, the prior one for a model that was not redefined. The core facade's own type,
+/// so that [`SqlColumnProof`] hands [`narrow_renamed`]'s answer to it as it is. Its
+/// `unchanged` is [`SqlColumnProof`]'s alone: [`narrow`], [`narrow_with`] and
+/// [`narrow_renamed`] leave it empty, since their callers take what is unchanged out of
+/// `redefined` first ([`freshet_fingerprint::reconcile_from`],
+/// [`freshet_fingerprint::follow_renames`]).
+pub use freshet_api::Narrowed;
 
 /// Narrow each of `redefined` to the columns its edit reaches, and carry the shapes
 /// on. The CLI, the funnel and the daemon all narrow through this, so they plan alike.
 ///
 /// A shape is made only where none can be carried, which after the first plan with a
-/// state is the redefined models alone: each one costs a parse of its SQL. Names are
-/// compared as `folding` reads them, which must be how the project was built.
-pub fn narrow(project: &Project, prior: &StateSnapshot, redefined: &BTreeSet<String>, folding: Folding) -> Narrowed {
-    narrow_with(project, prior, redefined, folding, |_, model| {
-        freshet_fingerprint::columns::digest(&model.sql, model, folding).ok()
+/// state is the redefined models alone: each one costs a parse of its SQL. Each model
+/// is read as `reading` reads it, which must be how the project was built: its names
+/// as its warehouse folds them, and the functions it declares set-returning as ones
+/// that make rows.
+pub fn narrow(project: &Project, prior: &StateSnapshot, redefined: &BTreeSet<String>, reading: &Reading) -> Narrowed {
+    narrow_with(project, prior, redefined, reading, |_, model| {
+        freshet_fingerprint::columns::digest(&model.sql, model, reading).ok()
     })
+}
+
+/// The column proof as the core facade takes it
+/// ([`freshet_api::BackfillPlanner::with_column_proof`]), reading each model as
+/// `reading` does, which must be how the project was built. An embedder of the facade
+/// then plans a code edit as [`plan_code_change`] does for the CLI, the daemon and this
+/// funnel, and commits the state the next plan proves against:
+///
+/// - each model's fingerprint is [`AstFingerprinter`]'s, so a comment, a keyword's case
+///   or a redundant parenthesis redefines nothing;
+/// - a fingerprint written under another scheme, the core's text one among them, is
+///   re-keyed where the model is as it was ([`freshet_fingerprint::reconcile_from`]),
+///   so plugging the proof into a facade that ran without it rebuilds nothing;
+/// - a renamed model or column is followed ([`freshet_fingerprint::follow_renames`]):
+///   the renamed model is built and reaches no column, and a model that reads it under
+///   its new name and is otherwise as it was is unchanged;
+/// - each redefined model counts the columns its edit reaches ([`narrow_renamed`]).
+///
+/// The facade has no parse of the project to hand over, so each plan parses every
+/// model to fingerprint it, where the funnel finishes the hashes its build made.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SqlColumnProof {
+    pub reading: Reading,
+}
+
+impl freshet_api::ColumnProof for SqlColumnProof {
+    fn fingerprint(&self, project: &Project) -> BTreeMap<String, u64> {
+        AstFingerprinter::new().reading(&self.reading).fingerprint_project(project)
+    }
+
+    fn narrow(
+        &self,
+        project: &Project,
+        prior: &StateSnapshot,
+        current: &BTreeMap<String, u64>,
+        redefined: &BTreeSet<String>,
+    ) -> Narrowed {
+        let fp = AstFingerprinter::new().reading(&self.reading);
+        let mut changed = freshet_fingerprint::reconcile_from(prior, project, &fp, current.clone()).changed;
+        let renames = freshet_fingerprint::follow_renames(prior, project, current, &mut changed, &fp);
+        let mut narrowed = narrow_renamed(project, prior, &changed, &renames, &self.reading, |_, model| {
+            freshet_fingerprint::columns::digest(&model.sql, model, &self.reading).ok()
+        });
+        narrowed.unchanged = redefined.difference(&changed).cloned().collect();
+        narrowed
+    }
 }
 
 /// [`narrow`], taking each shape it has to make from `shape_of(name, model)`: for a
 /// caller that keeps every model's
 /// [`SqlShape`](freshet_fingerprint::columns::SqlShape) across plans, as the daemon
 /// does, so that no plan parses. `shape_of` must answer what
-/// [`freshet_fingerprint::columns::digest`] would under `folding`.
+/// [`freshet_fingerprint::columns::digest`] would under `reading`.
 pub fn narrow_with(
     project: &Project,
     prior: &StateSnapshot,
     redefined: &BTreeSet<String>,
-    folding: Folding,
+    reading: &Reading,
     shape_of: impl FnMut(&str, &Model) -> Option<String>,
 ) -> Narrowed {
-    narrow_renamed(project, prior, redefined, &Renames::default(), folding, shape_of)
+    narrow_renamed(project, prior, redefined, &Renames::default(), reading, shape_of)
 }
 
 /// [`narrow_with`], once [`freshet_fingerprint::follow_renames`] has found `renames`
@@ -1133,7 +1245,7 @@ pub fn narrow_renamed(
     prior: &StateSnapshot,
     redefined: &BTreeSet<String>,
     renames: &Renames,
-    folding: Folding,
+    reading: &Reading,
     mut shape_of: impl FnMut(&str, &Model) -> Option<String>,
 ) -> Narrowed {
     let mut out = Narrowed::default();
@@ -1161,11 +1273,11 @@ pub fn narrow_renamed(
             } else {
                 // A model renamed and edited is read against the shape it had then.
                 let then = prior.shapes.get(renames.was(name).unwrap_or(name));
-                then.and_then(|then| reach(then, &model.sql, model, folding, &[]).ok())
+                then.and_then(|then| reach(then, &model.sql, model, reading, &[]).ok())
                     .filter(|r| r.renamed.is_empty() || renames.columns.contains_key(name))
             };
             if proven.as_ref().is_some_and(|r| r.reordered) {
-                by_position.extend(read_by_position(project, name, folding));
+                by_position.extend(read_by_position(project, name, reading));
             }
             out.columns.insert(name.clone(), proven.map_or_else(|| model.output_columns(), |r| r.columns));
         }
@@ -1185,14 +1297,16 @@ pub fn narrow_renamed(
 /// ([`narrow`]; all of them unless that is proven fewer), and every owed partition
 /// ([`freshet_incremental::recover_gaps`], with all of its model's columns);
 /// propagation is [`freshet_incremental::plan_incremental`], so declared grains and
-/// windows apply. With no ledger, no grains or windows, and no shapes in `prior` this
-/// is exactly freshet-api's `BackfillPlanner::plan`.
+/// windows apply. With no ledger, no grains or windows and no rename, this is what
+/// freshet-api's `BackfillPlanner::plan` plans for the same redefined models when it is
+/// given a [`SqlColumnProof`], or given none and `prior` has no shapes.
 ///
 /// `current` and `redefined` are passed in rather than computed because each caller
 /// fingerprints from the parse its project's build already made. The funnel and the
 /// CLI both fingerprint AST-canonically and forgive a scheme upgrade
-/// (`freshet_fingerprint::reconcile_from`). `folding` is how the project's warehouse
-/// reads names, as its build and fingerprints did.
+/// (`freshet_fingerprint::reconcile_from`). `reading` is how the project's build read
+/// it, as its fingerprints did: its warehouse's reading of names, and the functions it
+/// declares.
 ///
 /// A model renamed since `prior` is built under its new name, and a model that reads it
 /// under that name and is otherwise as it was is not redefined
@@ -1206,12 +1320,12 @@ pub fn plan_code_change(
     current: BTreeMap<String, u64>,
     mut redefined: BTreeSet<String>,
     cfg: &IncrementalConfig,
-    folding: Folding,
+    reading: &Reading,
 ) -> CodeChangePlan {
-    let fp = AstFingerprinter::new().folding(folding);
+    let fp = AstFingerprinter::new().reading(reading);
     let renames = freshet_fingerprint::follow_renames(prior, project, &current, &mut redefined, &fp);
-    let narrowed = narrow_renamed(project, prior, &redefined, &renames, folding, |_, model| {
-        freshet_fingerprint::columns::digest(&model.sql, model, folding).ok()
+    let narrowed = narrow_renamed(project, prior, &redefined, &renames, reading, |_, model| {
+        freshet_fingerprint::columns::digest(&model.sql, model, reading).ok()
     });
     let mut seed: BTreeMap<String, ChangeSpec> = narrowed
         .columns
@@ -1313,7 +1427,7 @@ pub fn plan(req: PlanRequest) -> anyhow::Result<PlanResponse> {
     if let Some(costs) = &req.costs {
         costs.check()?;
     }
-    let folding = folding_of(req.warehouse.as_deref())?;
+    let reading = reading_of(req.warehouse.as_deref(), &req.volatile_functions, &req.set_returning_functions)?;
     let pairs: Vec<(String, String)> = req.models.iter().map(|m| (m.name.clone(), m.sql.clone())).collect();
     let hints = materialization_hints(&req.models)?;
     // Built with the undeclared check either way: strict refuses an undeclared table,
@@ -1326,7 +1440,7 @@ pub fn plan(req: PlanRequest) -> anyhow::Result<PlanResponse> {
         &pairs,
         &req.sources,
         Some(if req.strict_refs { Undeclared::Refuse } else { Undeclared::External }),
-        folding,
+        &reading,
         |name, query| {
             if !restating {
                 trees.take(name, query)
@@ -1350,10 +1464,10 @@ pub fn plan(req: PlanRequest) -> anyhow::Result<PlanResponse> {
         // an older scheme — this funnel's own before it parsed, or freshet-api's — that
         // still matches its model is re-keyed, not rebuilt.
         let prior = req.prior_state.clone().unwrap_or_default();
-        let fp = AstFingerprinter::new().folding(folding);
+        let fp = AstFingerprinter::new().reading(&reading);
         let current = fp.report_hashed(&project, trees).into_state_map();
         let r = freshet_fingerprint::reconcile_from(&prior, &project, &fp, current);
-        let c = plan_code_change(&project, &prior, r.current, r.changed, &req.incremental, folding);
+        let c = plan_code_change(&project, &prior, r.current, r.changed, &req.incremental, &reading);
         (c.plan, Some(c.next_state), c.redefined)
     };
 
@@ -1613,23 +1727,27 @@ mod tests {
     }
 
     /// Every state this funnel committed before it parsed holds freshet-state's text
-    /// fingerprints. Planning against one rebuilds nothing that has not changed: the
-    /// models are re-keyed, and the state to commit is the one the CLI would write.
+    /// fingerprints, as releases before 0.4.0 wrote them or as it writes them now.
+    /// Planning against one rebuilds nothing that has not changed: the models are
+    /// re-keyed, and the state to commit is the one the CLI would write.
     #[test]
     fn a_state_from_the_text_scheme_is_re_keyed_not_rebuilt() {
         let pairs = |stg: &str| vec![("stg".to_string(), stg.to_string()), ("mart".into(), "select a from stg".into())];
         let sources: Catalog = [("raw".to_string(), vec!["a".to_string(), "b".to_string()])].into();
         let project = build_project(&pairs(STG), &sources).unwrap();
-        let text = StateSnapshot { fingerprints: freshet_state::fingerprint_project(&project), ..Default::default() };
+        let (v1, now) = (freshet_state::fingerprint_project_v1(&project), freshet_state::fingerprint_project(&project));
+        for fingerprints in [v1, now] {
+            let text = StateSnapshot { fingerprints, ..Default::default() };
 
-        let resp = plan(over(STG, Some(&text))).unwrap();
-        assert!(planned(&resp).is_empty(), "an unchanged project under an older scheme rebuilds nothing");
-        let rekeyed = resp.next_state.unwrap().fingerprints;
-        assert_eq!(rekeyed, AstFingerprinter::new().fingerprint_project(&project), "the CLI's fingerprints");
-        assert_ne!(rekeyed, text.fingerprints, "re-keyed, so the next plan compares like with like");
+            let resp = plan(over(STG, Some(&text))).unwrap();
+            assert!(planned(&resp).is_empty(), "an unchanged project under an older scheme rebuilds nothing");
+            let rekeyed = resp.next_state.unwrap().fingerprints;
+            assert_eq!(rekeyed, AstFingerprinter::new().fingerprint_project(&project), "the CLI's fingerprints");
+            assert_ne!(rekeyed, text.fingerprints, "re-keyed, so the next plan compares like with like");
 
-        // A real edit since that text state is still an edit.
-        assert_eq!(planned(&plan(over("select a, b from raw", Some(&text))).unwrap()), ["stg", "mart"]);
+            // A real edit since that text state is still an edit.
+            assert_eq!(planned(&plan(over("select a, b from raw", Some(&text))).unwrap()), ["stg", "mart"]);
+        }
     }
 
     /// `stg`, its SQL given, over `raw(a, b)`, and a mart for each of its columns.
@@ -1690,6 +1808,127 @@ mod tests {
         let wide = plan(split("select a, b + 3 as b from raw", Some(&stale))).unwrap();
         assert_eq!(rebuilt(&wide), BTreeSet::from(["stg", "reads_a", "reads_b"]));
     }
+
+    /// The core facade, given [`SqlColumnProof`], narrows as this funnel does, and its
+    /// snapshot keeps the shapes the funnel's does.
+    #[test]
+    fn the_core_facade_narrows_with_the_sql_column_proof() {
+        use freshet_api::{BackfillPlanner, MemoryStateBackend};
+        let project = |stg: &str| {
+            let r = split(stg, None);
+            let pairs: Vec<(String, String)> = r.models.iter().map(|m| (m.name.clone(), m.sql.clone())).collect();
+            build_project(&pairs, &r.sources).unwrap()
+        };
+        let backend = MemoryStateBackend::default();
+        let proof = SqlColumnProof::default();
+        let facade = |stg: &str| BackfillPlanner::new(project(stg), &backend).with_column_proof(proof.clone());
+        let cold = facade("select a, b + 1 as b from raw").plan().unwrap();
+        let funnel = plan(split("select a, b + 1 as b from raw", None)).unwrap().next_state.unwrap();
+        assert_eq!(cold.next_snapshot.shapes, funnel.shapes);
+        facade("select a, b + 1 as b from raw").commit(&cold.next_snapshot).unwrap();
+
+        let edited = facade("select a, b + 2 as b from raw").plan().unwrap();
+        assert_eq!(edited.plan.models, ["stg", "reads_b"]);
+        let through_funnel = plan(split("select a, b + 2 as b from raw", Some(&funnel))).unwrap();
+        assert_eq!(edited.next_snapshot.shapes, through_funnel.next_state.unwrap().shapes);
+    }
+
+    /// Through the facade, [`SqlColumnProof`] fingerprints as the funnel does: plugged
+    /// into a facade that ran without it, it rebuilds nothing; a comment or a keyword's
+    /// case redefines nothing; and a renamed model is built alone, what reads it under
+    /// its new name re-keyed.
+    #[test]
+    fn the_core_facade_with_the_sql_column_proof_re_keys_and_follows_a_rename() {
+        use freshet_api::{BackfillPlanner, MemoryStateBackend};
+        const BASE: &str = "select a, b + 1 as b from raw";
+        let build = |r: &PlanRequest| {
+            let pairs: Vec<(String, String)> = r.models.iter().map(|m| (m.name.clone(), m.sql.clone())).collect();
+            build_project(&pairs, &r.sources).unwrap()
+        };
+        let backend = MemoryStateBackend::default();
+        let proof = SqlColumnProof::default();
+        let facade = |r: &PlanRequest| BackfillPlanner::new(build(r), &backend).with_column_proof(proof.clone());
+
+        // Text fingerprints, as a facade without the proof commits them.
+        let without = BackfillPlanner::new(build(&split(BASE, None)), &backend);
+        without.commit(&without.plan().unwrap().next_snapshot).unwrap();
+        let upgraded = facade(&split(BASE, None)).plan().unwrap();
+        assert!(upgraded.plan.models.is_empty(), "re-keyed, not rebuilt: {:?}", upgraded.plan.models);
+        let funnel = plan(split(BASE, None)).unwrap().next_state.unwrap();
+        assert_eq!(upgraded.next_snapshot.fingerprints, funnel.fingerprints, "the funnel's fingerprints");
+        facade(&split(BASE, None)).commit(&upgraded.next_snapshot).unwrap();
+
+        let respelled = facade(&split("SELECT a, b + 1 AS b FROM raw -- tidied", None)).plan().unwrap();
+        assert!(respelled.plan.models.is_empty(), "{:?}", respelled.plan.models);
+
+        let mut renamed = split(BASE, None);
+        renamed.models[0].name = "staged".into();
+        renamed.models[1].sql = "select a from staged".into();
+        renamed.models[2].sql = "select b from staged".into();
+        assert_eq!(facade(&renamed).plan().unwrap().plan.models, ["staged"]);
+        renamed.prior_state = Some(funnel);
+        assert_eq!(rebuilt(&plan(renamed).unwrap()), BTreeSet::from(["staged"]));
+    }
+
+    /// `a` is drawn from `random()`. The proof narrows an edit to `b` to `b` alone, yet
+    /// `stg` is rebuilt, which redraws `a`: so `reads_a` is rebuilt too, through the
+    /// funnel and through the facade's proof alike.
+    #[test]
+    fn a_narrowed_edit_still_rebuilds_what_reads_a_volatile_column() {
+        use freshet_api::{BackfillPlanner, MemoryStateBackend};
+        const BASE: &str = "select random() as a, b + 1 as b from raw";
+        const EDITED: &str = "select random() as a, b + 2 as b from raw";
+        let state = plan(split(BASE, None)).unwrap().next_state.unwrap();
+        let edited = plan(split(EDITED, Some(&state))).unwrap();
+        assert_eq!(rebuilt(&edited), BTreeSet::from(["stg", "reads_a", "reads_b"]));
+
+        let project = |stg: &str| {
+            let r = split(stg, None);
+            let pairs: Vec<(String, String)> = r.models.iter().map(|m| (m.name.clone(), m.sql.clone())).collect();
+            build_project(&pairs, &r.sources).unwrap()
+        };
+        let backend = MemoryStateBackend::default();
+        let proof = SqlColumnProof::default();
+        let facade = |stg: &str| BackfillPlanner::new(project(stg), &backend).with_column_proof(proof.clone());
+        let cold = facade(BASE).plan().unwrap();
+        facade(BASE).commit(&cold.next_snapshot).unwrap();
+        assert_eq!(facade(EDITED).plan().unwrap().plan.models, ["stg", "reads_a", "reads_b"]);
+        // Only a rebuild redraws it: an edit to a reader leaves `stg` alone.
+        let reads_b = |r: &mut PlanRequest| r.models[2].sql = "select b * 2 as b from stg".to_string();
+        let mut request = split(BASE, Some(&state));
+        reads_b(&mut request);
+        assert_eq!(rebuilt(&plan(request).unwrap()), BTreeSet::from(["reads_b"]));
+    }
+
+    /// A function of the project's own reads as deterministic until the request
+    /// declares it volatile; then what reads its column rebuilds with the model.
+    #[test]
+    fn a_declared_volatile_function_rebuilds_what_reads_its_column() {
+        const BASE: &str = "select analytics.draw(a) as a, b + 1 as b from raw";
+        const EDITED: &str = "select analytics.draw(a) as a, b + 2 as b from raw";
+        let declaring = |stg: &str, prior: Option<&StateSnapshot>, names: &[&str]| {
+            let mut r = split(stg, prior);
+            r.volatile_functions = names.iter().map(|n| n.to_string()).collect();
+            r
+        };
+        let state = plan(split(BASE, None)).unwrap().next_state.unwrap();
+        assert_eq!(rebuilt(&plan(split(EDITED, Some(&state))).unwrap()), BTreeSet::from(["stg", "reads_b"]));
+        let edited = plan(declaring(EDITED, Some(&state), &["ANALYTICS.DRAW"])).unwrap();
+        assert_eq!(rebuilt(&edited), BTreeSet::from(["stg", "reads_a", "reads_b"]));
+        // Declaring a function rebuilds nothing by itself: no data changed.
+        assert!(rebuilt(&plan(declaring(BASE, Some(&state), &["draw"])).unwrap()).is_empty());
+
+        let v: serde_json::Value = serde_json::from_str(&plan_from_json(
+            r#"{"volatile_functions":["draw"," "],"models":[{"name":"m","sql":"select 1 as x"}]}"#,
+        ))
+        .unwrap();
+        assert_eq!(v["error"]["code"], "plan_error");
+        assert_eq!(
+            v["error"]["message"],
+            "an empty name in `volatile_functions`: each names a function, as the SQL calls it"
+        );
+    }
+
 
     /// A partition a crashed restatement still owes is owed in every column, so a
     /// narrowed edit to the same model does not narrow what the ledger recovers.
@@ -1781,7 +2020,8 @@ mod tests {
             current.iter().filter(|(n, f)| prior.fingerprints.get(*n) != Some(f)).map(|(n, _)| n.clone()).collect();
         assert_eq!(redefined, BTreeSet::from(["mart".to_string(), "stg_lines".to_string()]));
 
-        let c = plan_code_change(&after, &prior, current, redefined, &IncrementalConfig::default(), Folding::AsWritten);
+        let reading = Reading::default();
+        let c = plan_code_change(&after, &prior, current, redefined, &IncrementalConfig::default(), &reading);
         assert_eq!(c.renames.renamed, BTreeMap::from([("stg_lines".to_string(), "stg".to_string())]));
         assert_eq!(c.renames.followed, BTreeSet::from(["mart".to_string()]));
         assert_eq!(c.redefined, BTreeSet::from(["stg_lines".to_string()]));
@@ -1899,12 +2139,12 @@ mod tests {
 
         let current = fp.fingerprint_project(&after);
         let redefined = BTreeSet::from(["mart".to_string(), "stg_lines".to_string()]);
-        let c = plan_code_change(&after, &prior, current.clone(), redefined, &cfg, Folding::AsWritten);
+        let c = plan_code_change(&after, &prior, current.clone(), redefined, &cfg, &Reading::default());
         assert_eq!(c.renames.followed, BTreeSet::from(["mart".to_string()]));
         assert_eq!(c.plan.models, ["stg_lines", "mart"], "mart repays its own ledger");
 
         // Settled: the next plan owes nothing.
-        let again = plan_code_change(&after, &c.next_state, current, BTreeSet::new(), &cfg, Folding::AsWritten);
+        let again = plan_code_change(&after, &c.next_state, current, BTreeSet::new(), &cfg, &Reading::default());
         assert!(again.plan.models.is_empty(), "{:?}", again.plan.models);
     }
 
@@ -2103,6 +2343,13 @@ mod tests {
         assert_eq!(settings.folding().unwrap(), Folding::Upper);
         assert_eq!(ProjectSettings::default().folding().unwrap(), Folding::AsWritten);
         assert!(serde_json::from_str::<ProjectSettings>(r#"{"warehous":"snowflake"}"#).is_err());
+        let declared: ProjectSettings =
+            serde_json::from_str(r#"{"warehouse":"postgres","volatile_functions":["analytics.draw"]}"#).unwrap();
+        let reading = declared.reading().unwrap();
+        assert_eq!(reading.folding, Folding::Lower);
+        assert_eq!(reading.volatile_functions, BTreeSet::from(["analytics.draw".to_string()]));
+        // Nothing declared writes nothing: a file from before the field reads the same.
+        assert_eq!(serde_json::to_string(&settings).unwrap(), r#"{"warehouse":"snowflake"}"#);
     }
 
     #[test]

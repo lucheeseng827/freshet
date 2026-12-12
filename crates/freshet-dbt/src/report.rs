@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::artifacts::{Manifest, Node, RunResults};
 use crate::diff::{self, Diff};
 use crate::project::{has_compiled_sql, DbtProject, Lineage, SqlBasis};
+use crate::Declarations;
 
 /// Bumped when a field's meaning changes.
 pub const REPORT_VERSION: u32 = 1;
@@ -30,6 +31,10 @@ pub struct Artifacts {
     pub run_results: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_manifest: Option<String>,
+    /// The `freshet.json` that declared functions ([`crate::Declarations`]), when there
+    /// was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declarations: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -158,18 +163,31 @@ pub fn explain(
     run_results: Option<&RunResults>,
     artifacts: Artifacts,
 ) -> ExplainReport {
+    explain_declaring(current, state, run_results, artifacts, &Declarations::default())
+}
+
+/// [`explain`], with the functions `declared` names declared on both sides, beside
+/// each manifest's own.
+pub fn explain_declaring(
+    current: &Manifest,
+    state: Option<&Manifest>,
+    run_results: Option<&RunResults>,
+    artifacts: Artifacts,
+    declared: &Declarations,
+) -> ExplainReport {
     // With a baseline, one basis per model for both sides: compiled SQL only where both
     // manifests have it, so the two fingerprints are of comparable text. And one reading
     // of names: the adapter's, where both were compiled for it; as written otherwise.
     let (cur, prev) = match state {
         Some(prev_m) => {
             let folding = if current.folding() == prev_m.folding() { current.folding() } else { Folding::AsWritten };
+            let reading = declared.reading(folding);
             (
-                DbtProject::build_with(current, &|n| shared_basis(n, prev_m), folding),
-                Some(DbtProject::build_with(prev_m, &|n| shared_basis(n, current), folding)),
+                DbtProject::build_with(current, &|n| shared_basis(n, prev_m), &reading),
+                Some(DbtProject::build_with(prev_m, &|n| shared_basis(n, current), &reading)),
             )
         }
-        None => (DbtProject::build(current), None),
+        None => (DbtProject::build_declaring(current, declared), None),
     };
 
     let runnable: BTreeSet<String> =
@@ -496,6 +514,9 @@ impl ExplainReport {
             "  lineage: column-level for {}, model-level for {} · compiled SQL for {} of {}",
             g.column_lineage, g.model_lineage, g.compiled_sql, g.models
         );
+        if let Some(declarations) = &self.artifacts.declarations {
+            let _ = writeln!(out, "  functions declared outside dbt: {declarations}");
+        }
         let run = &self.last_run;
         let _ = match (run.source.as_str(), run.command.as_deref()) {
             ("run_results", Some(cmd)) => writeln!(out, "  last run: `dbt {cmd}` built {} model(s)", run.models),

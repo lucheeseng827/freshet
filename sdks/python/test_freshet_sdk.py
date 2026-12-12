@@ -31,6 +31,8 @@ from freshet_sdk import (
     load_costs,
     load_project,
     load_warehouse,
+    load_volatile_functions,
+    load_set_returning_functions,
 )
 
 
@@ -351,6 +353,54 @@ class ClientPlanTests(DaemonTestCase):
             self.client.reload({"a": "select 1"}, warehouse="postgres")
         self.assertIn("did not confirm warehouse 'postgres'", caught.exception.message)
 
+    def test_volatile_functions_are_sent_only_when_declared(self):
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        self.client.reload({"a": "select 1"}, volatile_functions=[])
+        self.assertNotIn("volatile_functions", self.last["body"])
+        self.server.next_response = {
+            "status": "reloaded", "revision": 1, "models": 1, "strict_refs": False,
+            "volatile_functions": ["analytics.draw"],
+        }
+        self.client.reload({"a": "select 1"}, volatile_functions=["analytics.draw"])
+        self.assertEqual(self.last["body"]["volatile_functions"], ["analytics.draw"])
+
+    def test_a_bare_string_of_volatile_functions_is_refused_before_it_is_sent(self):
+        # list("draw") is four letters the daemon would name back, unnoticed.
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        for bad in ["draw", ["draw", 5]]:
+            with self.assertRaises(ValueError):
+                self.client.reload({"a": "select 1"}, volatile_functions=bad)
+        self.server.next_response = {
+            "status": "reloaded", "revision": 1, "models": 1, "strict_refs": False,
+            "volatile_functions": ["draw"],
+        }
+        self.client.reload({"a": "select 1"}, volatile_functions=("draw",))
+        self.assertEqual(self.last["body"]["volatile_functions"], ["draw"])
+
+    def test_a_daemon_that_does_not_confirm_the_volatile_functions_is_refused(self):
+        # A daemon older than the field answers without it, every column deterministic.
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        with self.assertRaises(PlannerError) as caught:
+            self.client.reload({"a": "select 1"}, volatile_functions=["draw"])
+        self.assertIn("did not confirm volatile_functions ['draw']", caught.exception.message)
+
+    def test_set_returning_functions_are_sent_only_when_declared_and_checked(self):
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        self.client.reload({"a": "select 1"}, set_returning_functions=[])
+        self.assertNotIn("set_returning_functions", self.last["body"])
+        with self.assertRaises(ValueError):
+            self.client.reload({"a": "select 1"}, set_returning_functions="spread")
+        # A daemon older than the field answers without it, a call read as one value.
+        with self.assertRaises(PlannerError) as caught:
+            self.client.reload({"a": "select 1"}, set_returning_functions=["spread"])
+        self.assertIn("did not confirm set_returning_functions ['spread']", caught.exception.message)
+        self.server.next_response = {
+            "status": "reloaded", "revision": 1, "models": 1, "strict_refs": False,
+            "set_returning_functions": ["analytics.spread"],
+        }
+        self.client.reload({"a": "select 1"}, set_returning_functions=("analytics.spread",))
+        self.assertEqual(self.last["body"]["set_returning_functions"], ["analytics.spread"])
+
     def test_strict_refs_is_sent_only_when_asked_for(self):
         self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
         self.client.reload({"a": "select 1"})
@@ -581,6 +631,45 @@ class MeasuredCostTest(unittest.TestCase):
                     json.dump(body, fh)
                 with self.assertRaises(ValueError):
                     load_warehouse(d)
+        finally:
+            shutil.rmtree(d)
+
+    def test_load_volatile_functions_reads_project_json_beside_the_warehouse(self):
+        d = tempfile.mkdtemp()
+        try:
+            self.assertEqual(load_volatile_functions(d), [])
+            path = os.path.join(d, "project.json")
+            both = {"warehouse": "postgres", "volatile_functions": ["analytics.draw"]}
+            for body, want in [(both, ["analytics.draw"]), ({"warehouse": "postgres"}, [])]:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                self.assertEqual(load_volatile_functions(d), want)
+                self.assertEqual(load_warehouse(d), "postgres")
+            for body in [{"volatile_functions": "draw"}, {"volatile_functions": [1]},
+                         {"volatile_functions": [" "]}, {"volatile_function": ["draw"]}]:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                with self.assertRaises(ValueError):
+                    load_volatile_functions(d)
+        finally:
+            shutil.rmtree(d)
+
+    def test_load_set_returning_functions_reads_project_json_beside_the_rest(self):
+        d = tempfile.mkdtemp()
+        try:
+            self.assertEqual(load_set_returning_functions(d), [])
+            path = os.path.join(d, "project.json")
+            every = {"warehouse": "postgres", "volatile_functions": ["draw"], "set_returning_functions": ["spread"]}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(every, fh)
+            self.assertEqual(load_set_returning_functions(d), ["spread"])
+            self.assertEqual(load_volatile_functions(d), ["draw"])
+            for body in [{"set_returning_functions": "spread"}, {"set_returning_functions": [""]},
+                         {"set_returning_function": ["spread"]}]:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                with self.assertRaises(ValueError):
+                    load_set_returning_functions(d)
         finally:
             shutil.rmtree(d)
 

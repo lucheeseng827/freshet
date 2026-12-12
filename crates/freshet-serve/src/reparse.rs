@@ -31,6 +31,10 @@
 //! * the sources changed — any model may read any source;
 //! * the warehouse changed — it decides how every name is read, so every model's
 //!   lineage may move;
+//! * the functions the project declares volatile changed — they decide which columns
+//!   of any model are volatile;
+//! * the functions the project declares set-returning changed — they decide what the
+//!   columns beside a call to one read, and which items the column proof compares;
 //! * a changed model does not parse or analyze, or the edit made a cycle — the full
 //!   build is what reports those, in its own words;
 //! * a model that reads a model outside its `depends_on` could see the edit (below).
@@ -61,8 +65,8 @@ use freshet_embed::with_hints;
 use freshet_fingerprint::columns::SqlShape;
 use freshet_fingerprint::SqlHash;
 use freshet_sql::{
-    analyze_with, build_project_taking, undeclared_in, Catalog, Folding, ModelLineage, Query, Undeclared,
-    UndeclaredTable,
+    analyze_with, build_project_taking, undeclared_in, Catalog, Folding, ModelLineage, Query, Reading, SetReturning,
+    Undeclared, UndeclaredTable,
 };
 use sqlparser::ast::{visit_relations, Statement};
 use sqlparser::dialect::GenericDialect;
@@ -93,9 +97,25 @@ pub(crate) struct Built {
     /// How names were read: the warehouse's folding. Everything above depends on it,
     /// so a reload with another takes the full path.
     pub(crate) folding: Folding,
+    /// The functions the project declared volatile. Which columns are volatile depends
+    /// on them, so a reload declaring others takes the full path.
+    volatile_functions: BTreeSet<String>,
+    /// The functions the project declared set-returning. What the columns beside a call
+    /// to one read depends on them, so a reload declaring others takes the full path.
+    set_returning_functions: BTreeSet<String>,
+    /// The functions that make rows under this reading, built in or declared: what
+    /// each model's shape was made with ([`SqlShape::of_query`]).
+    pub(crate) rows: Arc<SetReturning>,
 }
 
 impl Built {
+    /// How this build read the project.
+    pub(crate) fn reading(&self) -> Reading {
+        Reading::new(self.folding)
+            .with_volatile_functions(self.volatile_functions.iter().cloned())
+            .with_set_returning_functions(self.set_returning_functions.iter().cloned())
+    }
+
     /// Every undeclared table, model by model in `models`' order: what freshet-sql's
     /// `build_project_with` reports for the same input.
     pub(crate) fn undeclared_in_order(&self, models: &[(String, String)]) -> Vec<UndeclaredTable> {
@@ -119,6 +139,8 @@ pub(crate) enum FullRebuild {
     ModelSetChanged,
     SourcesChanged,
     WarehouseChanged,
+    VolatileFunctionsChanged,
+    SetReturningFunctionsChanged,
     ReparseFailed,
     DependencyCycle,
     ReadsOutsideDependsOn,
@@ -133,6 +155,12 @@ impl FullRebuild {
             Self::ModelSetChanged => "the set of model names changed",
             Self::SourcesChanged => "the sources changed",
             Self::WarehouseChanged => "the warehouse changed, and with it how names are read",
+            Self::VolatileFunctionsChanged => {
+                "the functions declared volatile changed, and with them which columns are volatile"
+            }
+            Self::SetReturningFunctionsChanged => {
+                "the functions declared set-returning changed, and with them what the columns beside a call to one read"
+            }
             Self::ReparseFailed => "a changed model failed to parse or analyze",
             Self::DependencyCycle => "the edit introduced a dependency cycle",
             Self::ReadsOutsideDependsOn => {
@@ -167,11 +195,11 @@ pub(crate) fn reload(
     models: &[(String, String)],
     sources: &Catalog,
     hints: &BTreeMap<String, Materialization>,
-    folding: Folding,
+    reading: &Reading,
 ) -> anyhow::Result<Outcome> {
     let why = match prev {
         None => FullRebuild::FirstLoad,
-        Some(prev) => match incremental(prev, models, sources, hints, folding) {
+        Some(prev) => match incremental(prev, models, sources, hints, reading) {
             Ok((built, reparsed)) => {
                 return Ok(Outcome { built, reparsed, full_rebuild: None, sql_halves: BTreeMap::new() });
             }
@@ -183,11 +211,12 @@ pub(crate) fn reload(
     // twice, and no tree outlives its model's analysis.
     let mut reads = BTreeMap::new();
     let mut sql_halves = BTreeMap::new();
+    let rows = Arc::new(SetReturning::of(reading));
     // Undeclared tables are found, never refused, here: whether to refuse is the
     // request's, and a strict reload after a lenient one should not cost a reparse.
-    let built = build_project_taking(models, sources, Some(Undeclared::External), folding, |name, query| {
+    let built = build_project_taking(models, sources, Some(Undeclared::External), reading, |name, query| {
         reads.insert(name.to_string(), relations_of(&query));
-        let shape = SqlShape::of_query(&query).ok();
+        let shape = SqlShape::of_query(&query, &rows).ok();
         sql_halves.insert(name.to_string(), (SqlHash::of_query(query), shape));
     })?;
     let project = with_hints(built.project, hints);
@@ -198,7 +227,10 @@ pub(crate) fn reload(
             sources: sources.clone(),
             reads: Arc::new(reads),
             undeclared: Arc::new(by_model(built.undeclared)),
-            folding,
+            folding: reading.folding,
+            volatile_functions: reading.volatile_functions.clone(),
+            set_returning_functions: reading.set_returning_functions.clone(),
+            rows,
         },
         reparsed,
         full_rebuild: Some(why),
@@ -213,8 +245,9 @@ fn incremental(
     models: &[(String, String)],
     sources: &Catalog,
     hints: &BTreeMap<String, Materialization>,
-    folding: Folding,
+    reading: &Reading,
 ) -> Result<(Built, usize), FullRebuild> {
+    let folding = reading.folding;
     let old = &*prev.project;
 
     // The same names, each once. A duplicate is a build error, and the full build is
@@ -228,6 +261,12 @@ fn incremental(
     }
     if folding != prev.folding {
         return Err(FullRebuild::WarehouseChanged);
+    }
+    if reading.volatile_functions != prev.volatile_functions {
+        return Err(FullRebuild::VolatileFunctionsChanged);
+    }
+    if reading.set_returning_functions != prev.set_returning_functions {
+        return Err(FullRebuild::SetReturningFunctionsChanged);
     }
     // `reads` is keyed by model name, so equal lengths mean every model has an entry.
     if prev.reads.len() != old.len() {
@@ -260,6 +299,9 @@ fn incremental(
             reads: prev.reads.clone(),
             undeclared: prev.undeclared.clone(),
             folding,
+            volatile_functions: prev.volatile_functions.clone(),
+            set_returning_functions: prev.set_returning_functions.clone(),
+            rows: prev.rows.clone(),
         };
         return Ok((built, 0));
     }
@@ -299,7 +341,7 @@ fn incremental(
     let mut first_pass: BTreeMap<&str, ModelLineage> = BTreeMap::new();
     for &name in &dirty {
         let lineage =
-            analyze_with(sql[name], &known, &catalog, folding).map_err(|_| FullRebuild::ReparseFailed)?;
+            analyze_with(sql[name], &known, &catalog, reading).map_err(|_| FullRebuild::ReparseFailed)?;
         first_pass.insert(name, lineage);
     }
 
@@ -349,7 +391,7 @@ fn incremental(
             // Pass 1 looked up only upstreams whose columns did not move: it stands.
             Some(lineage) if unaffected_upstreams => lineage.clone(),
             _ => {
-                let lineage = analyze_with(sql[name], &known, &catalog, folding)
+                let lineage = analyze_with(sql[name], &known, &catalog, reading)
                     .map_err(|_| FullRebuild::ReparseFailed)?;
                 // `depends_on` is a function of the SQL and the model names alone, which
                 // is what made the order above valid. If it moved with the catalog, this
@@ -413,6 +455,9 @@ fn incremental(
         reads: Arc::new(reads),
         undeclared: Arc::new(undeclared),
         folding,
+        volatile_functions: prev.volatile_functions.clone(),
+        set_returning_functions: prev.set_returning_functions.clone(),
+        rows: prev.rows.clone(),
     };
     Ok((built, reparsed))
 }

@@ -3,7 +3,8 @@
 The public entry points, as built. The daemon core is an in-process request
 loop, which `freshet-serve`'s `http` feature also serves over HTTP (§1); hosted
 state is an HTTP protocol that `freshet-state-server` implements (§2a); the
-bindings are function calls. Every plan funnels through one pure-Rust entry
+bindings are function calls; and what they all read and write is frozen (§2b).
+Every plan funnels through one pure-Rust entry
 point (`freshet_embed::plan_from_json`), so every surface answers identically.
 Source of truth: [`freshet-serve/src/lib.rs`](../crates/freshet-serve/src/lib.rs)
 (`Request`/`Response`), [`freshet-embed/src/lib.rs`](../crates/freshet-embed/src/lib.rs)
@@ -29,7 +30,7 @@ Requests are tagged with `"op"`, responses with `"status"` (both `snake_case`).
 
 | `op` | Request fields | Success response |
 |---|---|---|
-| `reload` | `models: [[name, sql], …]`, `sources?: {table: [cols]}`, `materializations?: {model: "table"\|"view"\|"incremental"}`, `incremental?: {models: {model: {replace: {…}}}}`, `strict_refs?: bool`, `costs?: {unit, models}`, `warehouse?: "postgres"\|…` | `{"status":"reloaded","revision":<n>,"models":<count>,"reparsed":<k>,"full_rebuild":<bool>,"full_rebuild_reason"?:"…","warnings"?:["…"],"strict_refs":<bool>,"warehouse"?:"…"}` — reparses only the edited models and their downstream closure (a full rebuild when that could differ from one, with the reason). The revision moves only when something that affects plans changed, so an identical reload keeps outstanding tokens committable. `strict_refs` refuses a project that reads a table which is neither a model nor a declared source, as `freshet --strict-refs` does; without it such a table is planned as external, and `warnings` names each one a single edit from a model or source. `warehouse` is the plan request's: names are compared as that warehouse reads them, a change of it is a full rebuild (`full_rebuild_reason` says so), and an unknown one is an `error` that keeps the last good project serving; the answer names the warehouse it read, in lower case, and leaves the field out when the reload named none. `--project` and `--watch` read it from `project.json`. |
+| `reload` | `models: [[name, sql], …]`, `sources?: {table: [cols]}`, `materializations?: {model: "table"\|"view"\|"incremental"}`, `incremental?: {models: {model: {replace: {…}}}}`, `strict_refs?: bool`, `costs?: {unit, models}`, `warehouse?: "postgres"\|…`, `volatile_functions?: [name]`, `set_returning_functions?: [name]` | `{"status":"reloaded","revision":<n>,"models":<count>,"reparsed":<k>,"full_rebuild":<bool>,"full_rebuild_reason"?:"…","warnings"?:["…"],"strict_refs":<bool>,"warehouse"?:"…","volatile_functions"?:["…"],"set_returning_functions"?:["…"]}` — reparses only the edited models and their downstream closure (a full rebuild when that could differ from one, with the reason). The revision moves only when something that affects plans changed, so an identical reload keeps outstanding tokens committable. `strict_refs` refuses a project that reads a table which is neither a model nor a declared source, as `freshet --strict-refs` does; without it such a table is planned as external, and `warnings` names each one a single edit from a model or source. `warehouse` is the plan request's: names are compared as that warehouse reads them, a change of it is a full rebuild (`full_rebuild_reason` says so), and an unknown one is an `error` that keeps the last good project serving; the answer names the warehouse it read, in lower case, and leaves the field out when the reload named none. `volatile_functions` is the plan request's too: a change of the list is a full rebuild, an empty name is an `error`, and the answer names back the list it read, as sent, and leaves the field out when the reload declared none; `set_returning_functions` the same. `--project` and `--watch` read them from `project.json`. |
 | `plan` | `include_cost?`, `include_queue?` | `{"status":"plan","revision":<n>,"token":<t>,"plan":{…}}` — plan vs the committed state; stages the post-run snapshot under `token`. With `include_cost` and the project's `costs`, the effort map carries `cost.measured` (contract v7). |
 | `restate` | `model`, `partitions: [keys]`, `include_cost?`, `include_queue?` | `{"status":"plan","revision":<n>,"token":null,"plan":{…}}` — **no token**: restatement never advances fingerprint state. With `include_cost` and the project's `costs`, the effort map carries `cost.measured` (contract v7). |
 | `graph` | — | `{"status":"graph","revision":<n>,"order":[models…]}` (topological). |
@@ -58,7 +59,11 @@ daemon older than the field accepts `strict_refs` and ignores it, so a client th
 should check the answer says `true`; the Python SDK refuses one that does not.
 A daemon older than `warehouse` ignores it too, and compares names as written: a
 client that names one should check the answer's `warehouse` is that name in lower
-case; the Python SDK refuses one that is not.
+case; the Python SDK refuses one that is not. One older than `volatile_functions`
+ignores them and reads every column calling one as deterministic: a client that
+declares some should check the answer names the same list back, as the SDK does,
+and the same for `set_returning_functions`, which an older daemon ignores by reading
+a call to one as one value.
 
 `incremental` is held with the project rather than resent on every `plan`:
 replace declarations describe the models, so they belong to whatever `reload`
@@ -130,7 +135,11 @@ warehouse reads them, so on PostgreSQL `select ID from Orders` is the same model
 `select id from orders` and re-casing a model rebuilds nothing, while a quoted name
 stays exact. Without it names are compared as written, as before. It is independent of
 `render.dialect`, and an unknown name is a `plan_error` listing the known ones; a
-planner older than the field ignores it and compares names as written).
+planner older than the field ignores it and compares names as written),
+`volatile_functions?` (`project.json`'s: the project's own functions that can return
+another value when called again; contract v9, below), `set_returning_functions?`
+(`project.json`'s: the project's own functions that return rows; contract v10, below).
+
 
 **Response** (`PlanResponse`): `models: [{name, reason, unit, depends_on}]` in
 topological order; `next_state` (the snapshot to persist **after** a successful run —
@@ -401,7 +410,87 @@ and the DAG's doc say; the Python SDK reads it as `Plan.warnings`; the browser p
 shows it above the plan. dagron-state holds a plan with one for a person whatever the
 target's `auto_approve`, and its explanation says each before the table.
 
-`freshet_embed::WIRE_CONTRACT_VERSION` names the revision (`"planner-embed/8"`); the
+### Contract v9 — `volatile_functions`
+
+A request can name the project's own functions that can return another value when
+called again, as `project.json` declares them:
+
+```json
+{"warehouse": "postgres", "volatile_functions": ["analytics.draw_sample", "next_ticket"]}
+```
+
+The planner knows the warehouses' own (`random()`, `gen_random_uuid()`, `nextval`,
+`now()`, …): a column that calls one is redrawn whenever its model rebuilds, so what
+reads it rebuilds too, even when nothing it reads changed. A function the project
+wrote itself it cannot see into, and read it as deterministic, so a model reading
+`analytics.draw_sample(id) as bucket` kept the old draws when its model rebuilt for
+another column. Declared, such a function is volatile where its value goes, as the
+built-in ones are: in a column's value, in what decides the model's rows, and read as
+a table (`from analytics.sample_rows(10)`). A name matches a call by its last part,
+in any case, so `analytics.draw_sample` and `DRAW_SAMPLE` match a call to
+`"analytics"."draw_sample"(…)` and to `draw_sample(…)` in another schema. That can
+mark more than the function meant, which rebuilds more; it never marks less. An empty
+name is a `plan_error`.
+
+Declaring a function changes no model, so it rebuilds nothing by itself: the next
+plan that rebuilds a model calling it rebuilds what reads that column. The response
+is v8's; a planner older than the field ignores it, and plans as before.
+
+Every producer reads it: each `freshet` command that reads a project directory, from
+its `project.json`; `freshet-serve`'s `reload` (§1) and its `--project`/`--watch`
+files; the browser page, from the `project.json` it is given; and the Python SDK's
+`load_volatile_functions`.
+A dbt project's manifest `functions` (dbt 1.11 and later) are read, and each is
+volatile unless its `config.volatility` is `deterministic`, matched by name and by
+alias. A function created outside dbt is not in the manifest: a `freshet.json` beside
+`dbt_project.yml` declares it (contract v10, below).
+
+### Contract v10 — `set_returning_functions`
+
+A request can name the project's own functions that return rows, as `project.json`
+declares them:
+
+```json
+{"warehouse": "postgres", "set_returning_functions": ["analytics.explode_items"]}
+```
+
+Called in a select list, a function that returns rows decides how many rows its model
+has: `select order_id, explode_items(items) as item from orders` repeats `order_id`
+once per item, so `order_id` reads `items` too, and an edit to the call is an edit to
+every column of the model, not to `item` alone. The planner knows the warehouses' own
+(`unnest`, `generate_series`, `jsonb_array_elements`, `explode`, …). One the project
+wrote itself reads, in SQL, like a function of one value, so its sibling columns did
+not read its inputs, and an edit to `items` upstream left what reads `order_id`
+stale. Declared, it is read as the built-in ones are, in a select list at any depth
+(`coalesce(explode_items(items), 0)`) and in a CTE. Names match as
+`volatile_functions` do: by the last part, in any case; an empty name is a
+`plan_error`.
+
+Declaring one changes no model, so it rebuilds nothing by itself. It changes how a
+model calling it in its select list is read, so the next edit to that model counts
+every column of it as changed once, whether the edit is to the call or not, since its
+stored shape was read without the declaration; it never counts fewer. The response
+is v8's; a planner older than the field ignores it, and plans as before.
+
+Every producer that reads `volatile_functions` reads it too: each `freshet` command
+that reads a project directory, `freshet-serve`'s `reload` (which names the list
+back) and its `--project`/`--watch` files (a changed list is a full rebuild of the
+daemon's project), the browser page, and the Python SDK's
+`load_set_returning_functions`. In a dbt project, a function whose `config.type` is
+`table` returns rows. `freshet explain --against` also reads a `freshet.json` beside
+`dbt_project.yml`, for the functions dbt did not create:
+
+```json
+{"volatile_functions": ["analytics.draw_sample"], "set_returning_functions": ["analytics.explode_items"]}
+```
+
+It is not `project.json` because other tools keep one at a project's root (Nx does).
+It has `project.json`'s two lists and nothing else: a `warehouse` is refused, since a
+dbt project's warehouse is the adapter its manifest was compiled for, and so is any
+other field or an empty name. The report's `artifacts.declarations` names the file
+it read.
+
+`freshet_embed::WIRE_CONTRACT_VERSION` names the revision (`"planner-embed/10"`); the
 C ABI (`planner_contract_version()`), the wheel (`freshet_planner.WIRE_CONTRACT_VERSION`),
 dagron-state and freshet-airflow all stamp the same string.
 
@@ -448,6 +537,72 @@ The CLI needs neither, so a server without them still serves `freshet`:
 Flags, exit codes and the lossless-mapping details:
 [CONFIG.md](./CONFIG.md#state-a-file-or-hosted-state).
 
+## 2b. Frozen formats
+
+What another program reads from Freshet, and what a later Freshet reads from an
+earlier one, is frozen. It changes only as a new version, and a version adds; it never
+removes, renames or retypes.
+
+| Format | Version | Held by |
+|---|---|---|
+| The plan request and response (§2) | `planner-embed/10` | `crates/freshet-embed/tests/contract/planner-embed-10.lock` |
+| A rendered move (`freshet move --json`) | `freshet-move/1` | `…/contract/freshet-move-1.lock` |
+| `state.json`, and hosted state's `snapshot` (§2a) | 1 | `…/contract/state-1.lock` |
+| `costs.json` | 1 | `…/contract/costs-1.lock` |
+| `project.json` | 3 | `…/contract/project-3.lock` |
+| The fingerprints and shape digests in `state.json` | scheme `AstV2`, falling back to `TextV2`; digest scheme 2 | `crates/freshet-fingerprint/tests/frozen/fingerprints.json` |
+
+**Shapes.** A lock holds one line per JSON path: its type (`string`, `integer`,
+`number`, `boolean`, `null`), or the value an enum or a constant gives it
+(`response.models[].unit "full_model"`). `[]` stands for a list's items and `{}` for
+a map's values. `crates/freshet-embed/tests/contract.rs` builds a value of every type
+with every field filled. It uses struct literals with no `..`, and lists every enum's
+variants through a `match` with no wildcard, so a new field or variant fails to
+compile until it is recorded. The test then checks three things:
+
+- the value's shape is the newest lock's;
+- the newest plan and move locks are the versions the crate speaks;
+- every lock keeps each line of the one before.
+
+A lock records what can appear, not what must: when a field may be absent is said
+where it is documented, above. To change a shape, bump the version and add the next
+lock, holding every line of the last. In the same commit, update every consumer that
+mirrors the shape: dagron-state, `freshet-plan` and the browser page.
+
+**Fingerprints.** Each is a 64-bit SipHash-1-3 keyed with zeros, over bytes Freshet
+spells itself (`freshet_state::FingerprintHasher`). A string is its UTF-8 bytes and
+then `0xff`; an integer is its little-endian bytes at its stated width. Neither the
+algorithm nor the encoding is the standard library's, which Rust leaves free to
+change between releases, so neither moves with the compiler that built Freshet or
+the target it runs on (the browser's planner is `wasm32`). The hash is the one
+`std`'s `DefaultHasher` ran when the formats were frozen, so no fingerprint already
+written moved.
+
+`fingerprints.json` pins fifteen models' values:
+
+- each scheme's fingerprint: `Text`, `AstV1`, `AstV2` as written and folded both
+  ways, and the planner core's own as releases before 0.4.0 wrote it;
+- `TextV2`, which is the planner core's fingerprint and the one `AstV2` falls back to
+  from 0.4.0 for SQL that does not parse (before 0.4.0 it fell back to `Text`);
+- the shape digest, as written and folded.
+
+`TextV2` was the first new scheme: `Text` and the core's own fingerprint before
+0.4.0 collapsed whitespace inside quoted text, so `'a  b'` and `'a b'` hashed alike.
+Its values were added beside the others, which did not move.
+
+A vector never changes. What a fingerprint hashes changes only as a new scheme, with
+vectors of its own, and the planner re-keys a model under the old scheme rather than
+rebuild it (§2's `next_state`).
+
+One input is not Freshet's, so the `AstV2` fingerprint is watched rather than
+guaranteed. It hashes the parsed tree as `sqlparser` (pinned to 0.52.0) prints it
+through Rust's derived `Debug`, whose output Rust does not promise to keep. The other
+schemes, the core's fingerprint and the shape digests hash only text that Freshet or
+the pinned parser writes. The vectors catch a parser or a compiler that prints one
+of their fifteen trees differently, on the builds that run them: CI runs them on
+every change, on the current stable Rust. A change that touches only a tree they do
+not hold would pass them.
+
 ## 3. The language bindings (marshalling-only)
 
 All three route through `plan_from_json`; none contains planning logic.
@@ -457,7 +612,7 @@ All three route through `plan_from_json`; none contains planning logic.
 ```c
 #include "planner.h"                                 // crates/freshet-ffi/include, generated by cbindgen
 uint32_t    planner_abi_version(void);               // 1; bumped on any breaking change
-const char *planner_contract_version(void);          // "planner-embed/8"; static, never free it
+const char *planner_contract_version(void);          // "planner-embed/10"; static, never free it
 char       *planner_plan(const char *request_json);  // JSON in, JSON out
 void        planner_string_free(char *ptr);          // the ONLY way to free the result
 ```

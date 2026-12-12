@@ -160,10 +160,65 @@ freshet history --state https://state.example.com/v1/analytics      # every comm
 The protocol is three calls ([docs/API.md](docs/API.md)), so any server that speaks
 it works too.
 
-`--console apps/freshet-console` (on in the image `docker build` makes) adds a web page at `/console/`:
-every state, each one's commits with what each moved, and any kept version's snapshot,
-downloadable as the exact `state.json`. It only reads; sign in with the read token.
-`?demo` shows it on sample data with no server ([apps/freshet-console](apps/freshet-console/README.md)).
+The [console](#the-console) shows every state and commit in a browser.
+
+## The console
+
+The Freshet console is a web page that `freshet-state-server` serves at `/console/`. It
+shows every state the server keeps, each commit with the models it rebuilt and the
+partitions it moved, and the exact snapshot every plan reads. **It only reads.** Commits
+still come from `freshet plan --commit`, so a state has one write path whether or not
+anyone has the page open.
+
+```sh
+export FRESHET_STATE_SERVER_TOKEN="$(openssl rand -hex 32)"       # commits (CI)
+export FRESHET_STATE_SERVER_READ_TOKEN="$(openssl rand -hex 32)"  # reads (the console)
+freshet-state-server --dir /var/lib/freshet-state --console apps/freshet-console
+# console at http://127.0.0.1:8790/console/: paste the read token to sign in
+```
+
+The `mancube/freshet` image has it on already. `?demo` runs it on sample data with no
+server, which is what these screenshots show; select one to see it full size.
+
+| Overview: one state's version, the commits this week, the latest commits with the models each rebuilt, and the commands that reach it from CI, a dbt project or a notebook |
+|---|
+| [![The console's Overview of the analytics state at version 34: 11 commits this week, 28 models, 6 partition ledgers, the latest commits and a Connect panel](docs/images/console-overview.webp)](docs/images/console-overview.webp) |
+
+| Every state: one per project, with its version, last commit and model count | History: every commit kept, newest first, with the models it rebuilt and the command that made it |
+|---|---|
+| [![Every state: analytics, marketing and scratch, each with its version, last commit and models](docs/images/console-states.webp)](docs/images/console-states.webp) | [![History of analytics: commits 34 to 30, each naming the models it rebuilt or the partitions it moved](docs/images/console-history.webp)](docs/images/console-history.webp) |
+
+| A past version: any kept version opens to its snapshot, with the models that commit moved highlighted | Snapshot: what every plan reads now, filterable, and downloadable as the exact `state.json` |
+|---|---|
+| [![Version 33 opened from History: its 28 models with fingerprints, the two it moved highlighted, and Download as state.json](docs/images/console-version.webp)](docs/images/console-version.webp) | [![Snapshot of analytics at version 34: a filter box and each model's fingerprint and partition ledger](docs/images/console-snapshot.webp)](docs/images/console-snapshot.webp) |
+
+**What it reads.** The console is plain ES modules with no build step, and it calls four
+`GET` routes of the state server, the same API `freshet --state https://…` speaks
+([docs/API.md](docs/API.md#2a-hosted-state--what-freshet---state-https-speaks)):
+
+| Route | Answer |
+|---|---|
+| `/v1/` | every state: `{"states": [{"name", "version", "committed_at", "models"}], "access"}` |
+| `/v1/{name}/current` | the version and snapshot every plan reads now |
+| `/v1/{name}/history?limit=&before=` | the commits kept, newest first, with what each moved, a page at a time |
+| `/v1/{name}/versions/{v}` | one kept version and its snapshot, or `404` once retention (`--keep`) dropped it |
+
+A commit is `POST /v1/{name}/commit` with the commit token and the version the plan was
+computed against. If another commit landed first, the server answers `409`, nothing is
+written and `freshet` exits `3`. The console never sends one.
+
+- **Tokens.** `FRESHET_STATE_SERVER_READ_TOKEN` reads everything the console shows, and is
+  the right one for a browser. The page keeps it per tab unless you tick *Stay signed in
+  on this device*.
+- **Same origin, strict CSP.** Nothing in the page is inline, and every string from the
+  server is escaped.
+- **Exact fingerprints.** A fingerprint is a full 64-bit integer, which a JavaScript
+  number would round. The console keeps it exact, shows it as the 16-digit hex
+  `freshet fingerprint` prints, and writes it back as the same integer in the downloaded
+  `state.json`.
+
+More is in [apps/freshet-console](apps/freshet-console/README.md): every page, the
+keyboard shortcuts and the configuration.
 
 ## Layout
 

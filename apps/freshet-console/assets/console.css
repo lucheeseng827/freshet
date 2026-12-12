@@ -592,6 +592,122 @@ button { cursor: pointer; }
 
 }
 
+/* ── Classic: the plain dashboard look ────────────────────────────────────
+   An opt-in style for teams who want the console to look like every other
+   admin page they run: system fonts, neutral greys, one blue, rounded cards,
+   no grain and no glaze drips. It changes only how things look; every page,
+   control and number is the same. `data-style="classic"` turns it on: theme.js
+   sets it before first paint from the viewer's choice (the Classic button, or
+   the palette) or, failing that, from config.js `style`. Light and dark both
+   apply, so Classic follows the same theme switch. */
+:root[data-style="classic"] {
+  --ground: #f6f7f9;
+  --ground-2: #eef0f3;
+  --surface: #ffffff;
+  --rule: #e3e6ea;
+  --rule-strong: #c5cad3;
+  --field-rule: #9aa1ad;
+  --ink: #1f2328;
+  --ink-soft: #424a53;
+  --muted: #59636e;
+  --glaze: #2357d9;
+  --glaze-fill: #2357d9;
+  --glaze-fill-hover: #1b45b0;
+  --on-glaze: #fff;
+  --run: #93b0ef;
+  --wash: #edf2fd;
+  --pool: #1f2937;
+  --on-pool: #fff;
+  --term: #1f2937;
+  --term-ink: #e5e7eb;
+  --term-dim: #b3bac5;
+  --on-term-muted: #c9ced6;
+  --header: rgba(255, 255, 255, .94);
+  --shade-clay: 15, 23, 42;
+  --shade-glaze: 15, 23, 42;
+  --backdrop: rgba(15, 23, 42, .45);
+  --grain: none;
+  --display: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+:root[data-style="classic"][data-theme="dark"] {
+  --ground: #0f1216;
+  --ground-2: #151a20;
+  --surface: #1a1f26;
+  --rule: #2b323c;
+  --rule-strong: #4a5361;
+  --field-rule: #6b7585;
+  --ink: #e6e8eb;
+  --ink-soft: #c2c8d0;
+  --muted: #9aa3ae;
+  --glaze: #79a3f7;
+  --glaze-fill: #2f64e0;
+  --glaze-fill-hover: #4677ea;
+  --run: #4e6fb8;
+  --wash: #1b2638;
+  --pool: #cbd5e1;
+  --on-pool: #0f172a;
+  --term: #0b0e12;
+  --header: rgba(15, 18, 22, .94);
+  --shade-clay: 0, 0, 0;
+  --shade-glaze: 0, 0, 0;
+  --backdrop: rgba(0, 0, 0, .6);
+}
+/* Type: one sans family at ordinary weights, headings in the text colour. */
+:root[data-style="classic"] h1,
+:root[data-style="classic"] h2,
+:root[data-style="classic"] h3 { font-weight: 600; color: var(--ink); letter-spacing: -.01em; }
+:root[data-style="classic"] .page h1 { font-size: clamp(1.6rem, 1.3rem + 1vw, 2.1rem); line-height: 1.2; }
+:root[data-style="classic"] .section h2 { font-size: 1.2rem; line-height: 1.3; }
+:root[data-style="classic"] .section h2::after { display: none; }
+:root[data-style="classic"] .logo { font: 600 1.15rem/1 var(--sans); color: var(--ink); letter-spacing: 0; }
+:root[data-style="classic"] .side a { font: 500 .92rem/1.3 var(--sans); padding: .45rem .6rem; border-radius: 6px; }
+:root[data-style="classic"] .side a[aria-current="page"] { background: var(--wash); }
+:root[data-style="classic"] .side a[aria-current="page"] .side__name::after { display: none; }
+:root[data-style="classic"] .side ol { border-top: 0; }
+:root[data-style="classic"] .side li { border-bottom: 0; }
+:root[data-style="classic"] .side { background: var(--surface); }
+:root[data-style="classic"] .side__foot a { font: inherit; padding: 0; border-radius: 0; background: none; }
+:root[data-style="classic"] .log dd,
+:root[data-style="classic"] .pour__v { font-family: var(--sans); font-weight: 600; color: var(--ink); }
+:root[data-style="classic"] .log dd { font-size: 1.8rem; }
+:root[data-style="classic"] .pour__v { font-size: 1.35rem; }
+:root[data-style="classic"] .ledger__name,
+:root[data-style="classic"] .step__title,
+:root[data-style="classic"] .factrow dt { font-family: var(--sans); font-weight: 600; font-size: 1.02rem; color: var(--glaze); }
+:root[data-style="classic"] .log__title { font: 600 .8rem/1.2 var(--sans); letter-spacing: 0; color: var(--muted); }
+/* Controls: rounded, sans labels, no drip under a button. */
+:root[data-style="classic"] .btn { font: 600 .875rem/1 var(--sans); letter-spacing: 0; border-radius: 6px; box-shadow: 0 1px 2px rgba(var(--shade-glaze), .12); }
+:root[data-style="classic"] .btn--sm { font-size: .8125rem; }
+:root[data-style="classic"] .btn--quiet { box-shadow: none; }
+:root[data-style="classic"] .btn::after { display: none; }
+:root[data-style="classic"] .btn--ghost { border-color: var(--rule-strong); color: var(--ink); background: var(--surface); }
+:root[data-style="classic"] .btn--ghost:hover { border-color: var(--field-rule); background: var(--ground-2); color: var(--ink); }
+:root[data-style="classic"] .tool { font: 500 .8125rem/1 var(--sans); border-radius: 6px; }
+:root[data-style="classic"] .stamp { font: 600 .72rem/1 var(--sans); letter-spacing: 0; border-radius: 999px; padding: .28rem .55rem; }
+:root[data-style="classic"] .scope select,
+:root[data-style="classic"] .input,
+:root[data-style="classic"] .select { border-radius: 6px; }
+/* Surfaces: white cards with a soft shadow, not glazed outlines. */
+:root[data-style="classic"] .log,
+:root[data-style="classic"] .panel { border-color: var(--rule); border-radius: 8px; background: var(--surface); box-shadow: 0 1px 3px rgba(var(--shade-clay), .08); }
+:root[data-style="classic"] .ledger,
+:root[data-style="classic"] .pour { border-top: 1px solid var(--rule); }
+:root[data-style="classic"] .pour::before { background: var(--rule-strong); width: 2px; }
+:root[data-style="classic"] .pour__bead { width: 11px; height: 11px; }
+:root[data-style="classic"] .pour__row:first-child .pour__bead { width: 13px; height: 13px; }
+:root[data-style="classic"] .rec thead th { font: 600 .75rem/1.3 var(--sans); background: var(--ground-2); }
+:root[data-style="classic"] .rec details summary::before { border-radius: 2px; width: 6px; height: 6px; }
+:root[data-style="classic"] .dlg { border-top: 1px solid var(--rule); border-radius: 10px; }
+:root[data-style="classic"] .term,
+:root[data-style="classic"] .reveal { border-radius: 8px; box-shadow: 0 4px 14px -6px rgba(var(--shade-glaze), .35); }
+:root[data-style="classic"] .toast,
+:root[data-style="classic"] .note,
+:root[data-style="classic"] .asks { border-radius: 8px; }
+:root[data-style="classic"] .logo__glaze { fill: var(--glaze); }
+:root[data-style="classic"] code { border-radius: 4px; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: .01ms !important; transition-delay: 0s !important; animation-duration: .01ms !important; }
 }

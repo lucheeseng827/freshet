@@ -89,6 +89,7 @@ address and version in every command:
 - Single-key shortcuts can be switched off (WCAG 2.1.4).
 - **Focus mode** hides the sidebar and grain and narrows the page to a reading measure.
 - **Dark mode** follows the system until you pick one, and remembers your choice.
+- **Classic style** (the header's *Classic* button, or `Style: Classic` in the palette) swaps the house look for a plain dashboard, in light and dark. It changes only how the page looks.
 
 ## Tokens
 
@@ -111,6 +112,7 @@ tick *Stay signed in on this device*. A `401` ends it, and signing out forgets i
 |---|---|---|
 | `apiBase` | `""` | Where the state API answers. `""` is the page's own origin, which is right when the server serves the console. The server answers no cross-origin requests, so anything else means a proxy that puts both under one origin. |
 | `demo` | `false` | `true` runs on sample data with no server. `?demo` in the URL does the same for one visit. |
+| `style` | `"freshet"` | How the console looks until a viewer picks: `"freshet"`, the house look, or `"classic"`, a plain dashboard (system fonts, neutral greys, one blue, rounded cards). The **Classic** button in the header and the palette change it per browser. |
 
 ## API the console calls
 

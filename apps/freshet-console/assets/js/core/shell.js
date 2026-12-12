@@ -37,20 +37,36 @@ export function setFocusMode(on) {
   announce(on ? "Focus mode on: sidebar hidden, reading ruler on" : "Focus mode off");
 }
 
-/// Paint the theme and focus controls and wire them up.
+// The style: the Freshet look, or Classic (a plain dashboard). theme.js set it before
+// first paint from the viewer's pick, else config.js `style`; picking one here keeps it.
+export const STYLES = ["freshet", "classic"];
+export function styleChoice() { return document.documentElement.dataset.style === "classic" ? "classic" : "freshet"; }
+export function setStyle(style) {
+  const s = STYLES.includes(style) ? style : "freshet";
+  document.documentElement.dataset.style = s;
+  store.set("freshet.style", s);
+  $("#style-toggle")?.setAttribute("aria-pressed", String(s === "classic"));
+  announce(s === "classic" ? "Classic style on" : "Freshet style on");
+}
+
+/// Paint the theme, style and focus controls and wire them up.
 export function installPrefs() {
   applyTheme();
   $("#focus-toggle").setAttribute("aria-pressed", String(focusOn()));
+  // A console built from this core without the button still gets the style from theme.js.
+  $("#style-toggle")?.setAttribute("aria-pressed", String(styleChoice() === "classic"));
+  $("#style-toggle")?.addEventListener("click", () => setStyle(styleChoice() === "classic" ? "freshet" : "classic"));
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (themeChoice() === "system") applyTheme(); });
   $("#theme-toggle").addEventListener("click", cycleTheme);
   $("#focus-toggle").addEventListener("click", () => setFocusMode(!focusOn()));
 }
 
-/// The palette's commands every console has: focus mode and the three themes.
+/// The palette's commands every console has: focus mode, the three themes and the two styles.
 export function prefCommands() {
   return [
     { id: "focus", label: focusOn() ? "Turn focus mode off" : "Turn focus mode on", hint: ".", run: () => setFocusMode(!focusOn()) },
     ...THEMES.map((t) => ({ id: `theme-${t}`, label: `Theme: ${t}`, hint: t === themeChoice() ? "current" : "", run: () => setTheme(t) })),
+    ...STYLES.map((st) => ({ id: `style-${st}`, label: `Style: ${st === "classic" ? "Classic" : "Freshet"}`, hint: st === styleChoice() ? "current" : "", run: () => setStyle(st) })),
   ];
 }
 

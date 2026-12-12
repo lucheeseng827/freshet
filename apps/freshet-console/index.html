@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light" data-focus="off">
+<html lang="en" data-theme="light" data-focus="off" data-style="freshet">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13,10 +13,11 @@
 <link rel="preload" href="assets/fonts/antonio-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="assets/fonts/figtree-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="assets/console.css">
-<!-- Blocking on purpose: it sets the firing (light/dark) and focus mode before first paint. -->
-<script src="assets/theme.js"></script>
-<!-- Deployment settings (API base, demo). Replaced per install; see README. -->
+<!-- Deployment settings (API base, demo, style). Replaced per install; see README.
+     First, so theme.js can read the install default style. -->
 <script src="config.js"></script>
+<!-- Blocking on purpose: it sets the firing (light/dark), focus mode and style before first paint. -->
+<script src="assets/theme.js"></script>
 <script type="module" src="assets/js/app.js"></script>
 </head>
 <body>
@@ -42,6 +43,7 @@ one thing: how far a commit reached.
     <div class="top__tools">
       <button class="tool" type="button" id="open-palette" aria-keyshortcuts="Control+K Meta+K"><span class="tool__label">Go to</span> <kbd>⌘K</kbd></button>
       <button class="tool" type="button" id="theme-toggle" aria-label="Theme: system"><span class="tool__dot" aria-hidden="true"></span><span class="tool__label" id="theme-label">System</span></button>
+      <button class="tool" type="button" id="style-toggle" aria-pressed="false"><span class="tool__label">Classic</span><span class="vh"> style</span></button>
       <button class="tool" type="button" id="focus-toggle" aria-pressed="false" aria-keyshortcuts="."><span class="tool__label">Focus</span><span class="vh"> mode</span></button>
       <button class="tool" type="button" id="account" hidden></button>
     </div>

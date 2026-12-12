@@ -10,4 +10,8 @@ window.FRESHET_CONSOLE = {
   // true runs the console on built-in sample data with no server at all. A URL with
   // ?demo does the same for one visit.
   demo: false,
+  // How the console looks until a viewer picks for themselves: "freshet" (the house
+  // look) or "classic" (a plain dashboard: system fonts, neutral greys, one blue).
+  // The Classic button in the header, and the palette, change it per browser.
+  style: "freshet",
 };

@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-15
+
+A plan of a large project is as fast as 0.3.1's again. Nothing else changes: plans,
+committed state and every frozen format are byte for byte as 0.4.0's.
+
+**Upgrading from 0.4.0.** Nothing rebuilds because of the upgrade. A `state.json` that
+0.4.0 committed plans as "nothing to backfill", and committing it again writes the
+bytes a fresh commit writes. That was checked on a generated project of 100,000 models
+and on each of the corpus's 36 projects. The Python packages need no change together:
+`freshet-airflow` and `freshet-dagster` 0.4 accept `freshet-plan` 0.4.1.
+
+### Fixed
+- **A plan of a large project is as fast as 0.3.1's again.** 0.4.0's slowdown was
+  not the work of marking volatile columns but how each column's references were
+  stored afterwards. They were collected through a filter, so every column's vector
+  grew from four and kept the spare room, and at 100,000 models the allocator's extra
+  work made a plan 22–31% slower than 0.3.1's, depending on the host. The references
+  are collected at their size again. The CLI also leaves the loaded project to the OS
+  when it exits, instead of freeing it one allocation at a time. On one host, in
+  rotated rounds, a one-model edit at 100,000 models plans in 5.58 s, where 0.4.0
+  took 7.76 s and 0.3.1 5.95 s (medians of twenty). Plans and committed state are
+  byte for byte as 0.4.0's, and the plan-quality sweep is unchanged.
+
 ## [0.4.0] — 2026-12-12
 
 Fewer rebuilds after a code edit, and none missed. The column proof narrows an edited

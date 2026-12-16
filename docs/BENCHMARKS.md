@@ -221,8 +221,13 @@ weeks to 2026-12-06 took 4.8–6.9 s, each week on a different CPU. On 2026-12-1
 0.4.0 code took 6.37 s (MAD 30 ms) on a Xeon Platinum 8573C and passed every rule.
 That code is slower than 0.3.1's: on one 2.3 GHz host, in rotated rounds, the edit
 plans in 6.86 s where 0.3.1's took 5.62 s (medians of five). All of it came with the
-commit that marks volatile columns (5.64 s before it, 6.67 s with it), most of it in
-loading the project, whose analysis carries a volatile marker through every query.
+commit that marks volatile columns (5.64 s before it, 6.67 s with it). A profile put
+it in how that commit stored each column's references: collected through a filter,
+every vector grew from four and kept the spare room. At 10,240 models that costs
+about 1% more instructions, but at 100,000 the allocator's work shows. 0.4.1
+collects them at their size again, and its CLI leaves the loaded project to the OS
+at exit. On one 2.3 GHz host, in rotated rounds, the edit plans in 5.58 s on 0.4.1's
+code, where 0.4.0 takes 7.76 s and 0.3.1's code 5.95 s (medians of twenty).
 The run's manifest is kept with the job. Tests hold the committed runs C and D, and run B's two rungs, to the same
 rules, and the kept-trees run and run E's CLI rows to failing them. Plan *quality* is not timed, so it is not in the scheduled job: the quality
 sweep above is a test on every change.

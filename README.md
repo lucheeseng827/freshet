@@ -10,7 +10,7 @@ and prices the plan. It never runs a query: your orchestrator does that.
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/lucheeseng827/freshet?sort=semver)](https://github.com/lucheeseng827/freshet/releases)
 
-**Status: released.** The current release is **0.4.0**, with its notes on the
+**Status: released.** The current release is **0.4.1**, with its notes on the
 [release page](https://github.com/lucheeseng827/freshet/releases) and in
 [`CHANGELOG.md`](CHANGELOG.md). Every release from 0.3.1 on is on crates.io, PyPI and
 Docker Hub ([Install](#install)); 0.3.0 and earlier build from their tagged source.
@@ -27,6 +27,12 @@ Get started at **[freshet.mancube.net/docs](https://freshet.mancube.net/docs/)**
   1.039 s, against 80.322 s for `dbt ls` (dbt-core), 12.865 s for dbt v2 and 486.657 s
   for SQLMesh, with every tool selecting the same 80 models. One machine's medians,
   commit and host recorded: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## New in 0.4.1
+
+A plan of a large project is as fast as 0.3.1's again. On one host, a one-model edit
+at 100,000 models plans in 5.58 s, where 0.4.0 took 7.76 s and 0.3.1 5.95 s. Nothing
+else changes, and nothing rebuilds on the upgrade from 0.4.0.
 
 ## New in 0.4.0
 

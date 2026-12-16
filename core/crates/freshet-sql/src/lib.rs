@@ -1344,15 +1344,19 @@ impl LCol {
     /// lost to uncertainty lost that marker with them, so it is volatile when
     /// `query_volatile`: the query calls a volatile function anywhere.
     fn into_column(self, query_volatile: bool) -> Column {
-        let volatile = match &self.refs {
-            Some(refs) => refs.iter().any(is_volatile_marker),
-            None => query_volatile,
+        let Some(mut refs) = self.refs else {
+            return Column::new(self.name, Vec::new()).with_volatile(query_volatile);
         };
-        let upstream = self
-            .refs
-            .map(|r| r.into_iter().filter(|r| !is_volatile_marker(r)).collect())
-            .unwrap_or_default();
-        Column::new(self.name, upstream).with_volatile(volatile)
+        // The marker names no table and no column, so it sorts first. Taking it off
+        // the front leaves an iterator of known length, and `collect` allocates the
+        // column's refs once, at their size. A filtered collect grows each vector from
+        // four and leaves it over-allocated: that was most of 0.4.0's slowdown at
+        // 100,000 models.
+        let volatile = refs.first().is_some_and(is_volatile_marker);
+        if volatile {
+            refs.pop_first();
+        }
+        Column::new(self.name, refs.into_iter().collect()).with_volatile(volatile)
     }
 }
 

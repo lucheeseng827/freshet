@@ -40,6 +40,7 @@ mod hosted;
 mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -1185,7 +1186,7 @@ fn load(dir: &Path, mut trees: Option<&mut TreeHashes>) -> Result<Loaded> {
     }
     let project = with_hints(built.project, &hints);
     let incremental = read_incremental(&dir.join("incremental.json"))?;
-    Ok(Loaded { project, incremental, warnings, reading })
+    Ok(Loaded { project: ManuallyDrop::new(project), incremental, warnings, reading })
 }
 
 /// How a build reads the project `project.json` describes: its warehouse's reading of
@@ -1205,7 +1206,10 @@ fn read_reading(path: &Path) -> Result<Reading> {
 /// consumed by `with_hints` and were already discarded at every
 /// call site when this returned a tuple.
 struct Loaded {
-    project: Project,
+    /// Never dropped: each command loads one project and the process ends with it, so
+    /// freeing it a node at a time is work the OS does at once. At 100,000 models the
+    /// free is about a tenth of a plan's time.
+    project: ManuallyDrop<Project>,
     incremental: IncrementalConfig,
     /// Contract v8's `warnings`: each undeclared table one edit from a model or
     /// source, which every plan of this project carries.

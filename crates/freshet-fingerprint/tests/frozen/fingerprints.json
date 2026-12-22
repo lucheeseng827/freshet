@@ -14,6 +14,9 @@
         "ast_v2": 4154801633178912565,
         "ast_v2_lower": 4154801633178912565,
         "ast_v2_upper": 9148474231969620513,
+        "ast_v3": 9702448387042569911,
+        "ast_v3_lower": 9702448387042569911,
+        "ast_v3_upper": 1162886641042923559,
         "core": 9069664278112353321,
         "text": 2407549428212676656,
         "text_v2": 9145475256288889840
@@ -21,6 +24,10 @@
       "shapes": {
         "as_written": "9fed629fc9b57ac50000000000000000d018b4fae5a461cd5fbb623dbb0d1dfa8cf721af4c3b21dca456dbc6cc8cc8cb",
         "lower": "9fed629fc9b57ac50000000000000000d018b4fae5a461cd5fbb623dbb0d1dfa8cf721af4c3b21dca456dbc6cc8cc8cb"
+      },
+      "shape_names": {
+        "as_written": "#",
+        "lower": "#"
       }
     },
     {
@@ -36,6 +43,9 @@
         "ast_v2": 4154801633178912565,
         "ast_v2_lower": 4154801633178912565,
         "ast_v2_upper": 9148474231969620513,
+        "ast_v3": 9702448387042569911,
+        "ast_v3_lower": 9702448387042569911,
+        "ast_v3_upper": 1162886641042923559,
         "core": 9177335642481767593,
         "text": 2042174723350826315,
         "text_v2": 13020590675858645787
@@ -43,6 +53,10 @@
       "shapes": {
         "as_written": "9fed629fc9b57ac50000000000000000d018b4fae5a461cd5fbb623dbb0d1dfa8cf721af4c3b21dca456dbc6cc8cc8cb",
         "lower": "9fed629fc9b57ac50000000000000000d018b4fae5a461cd5fbb623dbb0d1dfa8cf721af4c3b21dca456dbc6cc8cc8cb"
+      },
+      "shape_names": {
+        "as_written": "#",
+        "lower": "#"
       }
     },
     {
@@ -60,6 +74,9 @@
         "ast_v2": 8144635307534699373,
         "ast_v2_lower": 8144635307534699373,
         "ast_v2_upper": 1260332760609873014,
+        "ast_v3": 1539650152011518071,
+        "ast_v3_lower": 1539650152011518071,
+        "ast_v3_upper": 9108601527172831940,
         "core": 11339037196234473740,
         "text": 1625279835138510064,
         "text_v2": 16369524478647061259
@@ -67,6 +84,10 @@
       "shapes": {
         "as_written": "982c4ae24b3cb822000000000000000018d45924811337b97d4623f9928fac92981b96aa7ea4aba3130aa3149914c630",
         "lower": "982c4ae24b3cb822000000000000000018d45924811337b97d4623f9928fac92981b96aa7ea4aba3130aa3149914c630"
+      },
+      "shape_names": {
+        "as_written": "#1:x1:y",
+        "lower": "#1:x1:y"
       }
     },
     {
@@ -88,6 +109,9 @@
         "ast_v2": 11400050193472808603,
         "ast_v2_lower": 11400050193472808603,
         "ast_v2_upper": 10897306623416898368,
+        "ast_v3": 11873186749530284636,
+        "ast_v3_lower": 11873186749530284636,
+        "ast_v3_upper": 1322996857231507669,
         "core": 17556725359786300026,
         "text": 2651496553619234815,
         "text_v2": 53769899595562207
@@ -95,6 +119,10 @@
       "shapes": {
         "as_written": "87ef88d2f28cd94100000000000000005ad5b699780d43beac1250d392b63801d25a51b1c35bf79dad4c4ea0fe57b2cbffbca76f17eeef391a0570e4e81da499c6842b98e023e5f45fb901c821bdbf7fedc865dd92cc8559a456dbc6cc8cc8cb",
         "lower": "87ef88d2f28cd94100000000000000005ad5b699780d43beac1250d392b63801d25a51b1c35bf79dad4c4ea0fe57b2cbffbca76f17eeef391a0570e4e81da499c6842b98e023e5f45fb901c821bdbf7fedc865dd92cc8559a456dbc6cc8cc8cb"
+      },
+      "shape_names": {
+        "as_written": "#",
+        "lower": "#"
       }
     },
     {
@@ -118,6 +146,9 @@
         "ast_v2": 10332976007770716215,
         "ast_v2_lower": 10332976007770716215,
         "ast_v2_upper": 11560625000799325853,
+        "ast_v3": 4783839624703300429,
+        "ast_v3_lower": 4783839624703300429,
+        "ast_v3_upper": 7495366840834799125,
         "core": 13768922711403651699,
         "text": 18091305447839411795,
         "text_v2": 7715793364076243092
@@ -125,6 +156,10 @@
       "shapes": {
         "as_written": "a3c0347eebadbe5400000000000000008cf721af4c3b21dcadf60fcf19fb761a9e06dfe87a390453070cf6510e68b4e611a824bb5252c19a21ecd8b7ef8bb170dc831454fbd6022b204879162dc9215abcf731b453d22000fe66feca080fb7436ded969df479fbb661ede70869a72909a144925b36151fccab295c1a93636d5f7256565ce7ed820a3b4e4d616c5c7977",
         "lower": "a3c0347eebadbe5400000000000000008cf721af4c3b21dcadf60fcf19fb761a9e06dfe87a390453070cf6510e68b4e611a824bb5252c19a21ecd8b7ef8bb170dc831454fbd6022b204879162dc9215abcf731b453d22000fe66feca080fb7436ded969df479fbb661ede70869a72909a144925b36151fccab295c1a93636d5f7256565ce7ed820a3b4e4d616c5c7977"
+      },
+      "shape_names": {
+        "as_written": "#6:amount1:f1:n1:b1:z1:d3:raw4:note",
+        "lower": "#6:amount1:f1:n1:b1:z1:d3:raw4:note"
       }
     },
     {
@@ -146,6 +181,9 @@
         "ast_v2": 6459386459398172809,
         "ast_v2_lower": 6459386459398172809,
         "ast_v2_upper": 4855791975316376473,
+        "ast_v3": 17168033421073151609,
+        "ast_v3_lower": 17168033421073151609,
+        "ast_v3_upper": 17407071682381764354,
         "core": 10999013109095843090,
         "text": 5007873695384449955,
         "text_v2": 10523492619936771497
@@ -153,6 +191,10 @@
       "shapes": {
         "as_written": "a5ef33933468b6100000000000000000cd8a5a1b24142098c46e077f962fd5dd57d8908301b473b305ab834370a440094d1a470dc92e3af33c8ccf937929060ae507340bf2366897320b833b615bb29ac71b2427a30548acd3f2030206cabed6aae5ae8b90444cdd9a73e1e9ca797f24",
         "lower": "a5ef33933468b6100000000000000000cd8a5a1b24142098c46e077f962fd5dd57d8908301b473b305ab834370a440094d1a470dc92e3af33c8ccf937929060ae507340bf2366897320b833b615bb29ac71b2427a30548acd3f2030206cabed6aae5ae8b90444cdd9a73e1e9ca797f24"
+      },
+      "shape_names": {
+        "as_written": "#5:label6:accent6:spaced6:quoted4:name6:joined",
+        "lower": "#5:label6:accent6:spaced6:quoted4:name6:joined"
       }
     },
     {
@@ -171,6 +213,9 @@
         "ast_v2": 17565583801543751318,
         "ast_v2_lower": 4207147595606913677,
         "ast_v2_upper": 8344399710372443240,
+        "ast_v3": 12311506169391863755,
+        "ast_v3_lower": 5122127178308623388,
+        "ast_v3_upper": 15438022926349367118,
         "core": 4742920179928253251,
         "text": 15681014743131097450,
         "text_v2": 6190818163153404863
@@ -178,6 +223,10 @@
       "shapes": {
         "as_written": "a9c5562f0f4958c70000000000000000b09646459b725ebd4a64563f70014c9c98b95dbc94b316420cd640eadd5d205db68ed71e51f5fcb0da2da3ef08620a03",
         "lower": "a9c5562f0f4958c70000000000000000b09646459b725ebd4a64563f70014c9c8cf721af4c3b21dca456dbc6cc8cc8cb2418fc444c59f27fff5aff66d5b9dd2f"
+      },
+      "shape_names": {
+        "as_written": "#7:Doubled",
+        "lower": "#7:doubled"
       }
     },
     {
@@ -195,6 +244,9 @@
         "ast_v2": 14905623371663430935,
         "ast_v2_lower": 14905623371663430935,
         "ast_v2_upper": 5955582943972221142,
+        "ast_v3": 1500586721931397068,
+        "ast_v3_lower": 1500586721931397068,
+        "ast_v3_upper": 7991424833934377863,
         "core": 13289192642027938421,
         "text": 15033898927373045845,
         "text_v2": 4979293472489583304
@@ -202,6 +254,10 @@
       "shapes": {
         "as_written": "b59e2e7c64f9444b0000000000000002619224e95216d831a456dbc6cc8cc8cb",
         "lower": "b59e2e7c64f9444b0000000000000002619224e95216d831a456dbc6cc8cc8cb"
+      },
+      "shape_names": {
+        "as_written": "#",
+        "lower": "#"
       }
     },
     {
@@ -219,6 +275,9 @@
         "ast_v2": 9261003917996262911,
         "ast_v2_lower": 9261003917996262911,
         "ast_v2_upper": 12988890957311368555,
+        "ast_v3": 603747210973945430,
+        "ast_v3_lower": 603747210973945430,
+        "ast_v3_upper": 1223740851437132864,
         "core": 7633146778752368969,
         "text": 2020671420119505976,
         "text_v2": 6926963739429922823
@@ -226,6 +285,10 @@
       "shapes": {
         "as_written": "unshaped: the query uses a set operation, which Freshet compares as a whole",
         "lower": "unshaped: the query uses a set operation, which Freshet compares as a whole"
+      },
+      "shape_names": {
+        "as_written": "",
+        "lower": ""
       }
     },
     {
@@ -245,6 +308,9 @@
         "ast_v2": 5923351564564844254,
         "ast_v2_lower": 5923351564564844254,
         "ast_v2_upper": 15143857109500750642,
+        "ast_v3": 2091143875493633497,
+        "ast_v3_lower": 2091143875493633497,
+        "ast_v3_upper": 17669368226916945762,
         "core": 17963500068302909385,
         "text": 4563665758511614365,
         "text_v2": 13708346809822924315
@@ -252,6 +318,10 @@
       "shapes": {
         "as_written": "e534f0a8b0af81440000000000000000",
         "lower": "e534f0a8b0af81440000000000000000"
+      },
+      "shape_names": {
+        "as_written": "#",
+        "lower": "#"
       }
     },
     {
@@ -266,6 +336,9 @@
         "ast_v2": 6987626965580617863,
         "ast_v2_lower": 6987626965580617863,
         "ast_v2_upper": 6987626965580617863,
+        "ast_v3": 14820126887791711187,
+        "ast_v3_lower": 14820126887791711187,
+        "ast_v3_upper": 14820126887791711187,
         "core": 14888906441736886524,
         "text": 6987626965580617863,
         "text_v2": 14820126887791711187
@@ -273,6 +346,10 @@
       "shapes": {
         "as_written": "unshaped: its SQL could not be parsed",
         "lower": "unshaped: its SQL could not be parsed"
+      },
+      "shape_names": {
+        "as_written": "",
+        "lower": ""
       }
     },
     {
@@ -287,6 +364,9 @@
         "ast_v2": 16429913663821498914,
         "ast_v2_lower": 16429913663821498914,
         "ast_v2_upper": 16429913663821498914,
+        "ast_v3": 13851916292103112500,
+        "ast_v3_lower": 13851916292103112500,
+        "ast_v3_upper": 13851916292103112500,
         "core": 6020657445464849329,
         "text": 16429913663821498914,
         "text_v2": 13851916292103112500
@@ -294,6 +374,10 @@
       "shapes": {
         "as_written": "unshaped: its SQL could not be parsed",
         "lower": "unshaped: its SQL could not be parsed"
+      },
+      "shape_names": {
+        "as_written": "",
+        "lower": ""
       }
     },
     {
@@ -306,6 +390,9 @@
         "ast_v2": 15733103089836330399,
         "ast_v2_lower": 15733103089836330399,
         "ast_v2_upper": 15733103089836330399,
+        "ast_v3": 2975166958583244172,
+        "ast_v3_lower": 2975166958583244172,
+        "ast_v3_upper": 2975166958583244172,
         "core": 3476900567878811119,
         "text": 15733103089836330399,
         "text_v2": 2975166958583244172
@@ -313,6 +400,10 @@
       "shapes": {
         "as_written": "unshaped: its SQL could not be parsed",
         "lower": "unshaped: its SQL could not be parsed"
+      },
+      "shape_names": {
+        "as_written": "",
+        "lower": ""
       }
     },
     {
@@ -327,6 +418,9 @@
         "ast_v2": 17671997395133242833,
         "ast_v2_lower": 17671997395133242833,
         "ast_v2_upper": 17671997395133242833,
+        "ast_v3": 15494350172670316098,
+        "ast_v3_lower": 15494350172670316098,
+        "ast_v3_upper": 15494350172670316098,
         "core": 12992229871510963722,
         "text": 17671997395133242833,
         "text_v2": 15494350172670316098
@@ -334,6 +428,10 @@
       "shapes": {
         "as_written": "unshaped: its SQL could not be parsed",
         "lower": "unshaped: its SQL could not be parsed"
+      },
+      "shape_names": {
+        "as_written": "",
+        "lower": ""
       }
     },
     {
@@ -352,6 +450,9 @@
         "ast_v2": 2688694875338083493,
         "ast_v2_lower": 2688694875338083493,
         "ast_v2_upper": 2688694875338083493,
+        "ast_v3": 16465347041429854798,
+        "ast_v3_lower": 16465347041429854798,
+        "ast_v3_upper": 16465347041429854798,
         "core": 12478747124375245900,
         "text": 2688694875338083493,
         "text_v2": 16465347041429854798
@@ -359,6 +460,40 @@
       "shapes": {
         "as_written": "unshaped: its SQL could not be parsed",
         "lower": "unshaped: its SQL could not be parsed"
+      },
+      "shape_names": {
+        "as_written": "",
+        "lower": ""
+      }
+    },
+    {
+      "name": "dml_body",
+      "sql": "with src as (select id from orders) insert into archive select id from src",
+      "columns": [
+        "id"
+      ],
+      "depends_on": [
+        "orders"
+      ],
+      "fingerprints": {
+        "ast_v1": 16721833256923661610,
+        "ast_v2": 5500680283355894887,
+        "ast_v2_lower": 5500680283355894887,
+        "ast_v2_upper": 2874501241949956704,
+        "ast_v3": 3449719573058654528,
+        "ast_v3_lower": 3449719573058654528,
+        "ast_v3_upper": 3449719573058654528,
+        "core": 15876244065683126545,
+        "text": 5827660321431013419,
+        "text_v2": 3449719573058654528
+      },
+      "shapes": {
+        "as_written": "unshaped: the query uses a set operation, which Freshet compares as a whole",
+        "lower": "unshaped: the query uses a set operation, which Freshet compares as a whole"
+      },
+      "shape_names": {
+        "as_written": "",
+        "lower": ""
       }
     }
   ]

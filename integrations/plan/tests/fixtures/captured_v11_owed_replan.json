@@ -1,0 +1,45 @@
+{
+  "models": [
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": {
+        "partitions": [
+          "2026-06-20"
+        ]
+      },
+      "depends_on": [],
+      "changed_columns": [
+        "dt",
+        "n"
+      ],
+      "owed": true
+    },
+    {
+      "name": "rolling",
+      "reason": {
+        "downstream": {
+          "because_of": "events",
+          "via_columns": [
+            "dt",
+            "n"
+          ]
+        }
+      },
+      "unit": {
+        "partitions": [
+          "2026-06-20",
+          "2026-06-21"
+        ]
+      },
+      "depends_on": [
+        "events"
+      ],
+      "changed_columns": [
+        "dt",
+        "n"
+      ],
+      "owed": true
+    }
+  ]
+}

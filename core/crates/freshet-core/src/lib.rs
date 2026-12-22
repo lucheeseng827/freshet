@@ -261,6 +261,12 @@ pub struct BackfillPlan {
     pub models: Vec<String>,
     pub reasons: BTreeMap<String, BackfillReason>,
     pub unit: BTreeMap<String, BackfillUnit>,
+    /// Every column of each planned model the plan moves: what changed in a model
+    /// that changed itself, what every upstream change reaches in the rest, and the
+    /// volatile columns any rebuild redraws. A [`BackfillReason`] names one cause; a
+    /// model two changes reach is moved by both, and this is the union. Empty for a
+    /// model with no known columns, and for a plan built by hand.
+    pub columns: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl BackfillPlan {
@@ -499,8 +505,7 @@ pub fn estimate_unpruned(project: &Project, plan: &BackfillPlan, cost: &CostMode
     }
     let whole = BackfillPlan {
         models: reach.into_iter().collect(),
-        reasons: BTreeMap::new(),
-        unit: BTreeMap::new(),
+        ..BackfillPlan::default()
     };
     estimate_compute_units(project, &whole, cost)
 }
@@ -511,6 +516,70 @@ pub fn avoided_compute_units(project: &Project, plan: &BackfillPlan, cost: &Cost
     let unpruned = estimate_unpruned(project, plan, cost).total;
     let planned = estimate_compute_units(project, plan, cost).total;
     ComputeUnits(unpruned.0.saturating_sub(planned.0))
+}
+
+/// The columns of `downstream` that a change to `changed` columns of `upstream`
+/// reaches, by the rules the planner propagates with; `None` when it reaches none
+/// and `downstream` is not rebuilt for it.
+///
+/// An upstream with no known columns counts every reference to it as a reference to a
+/// changed column, and a downstream with no known columns that reads `upstream` is
+/// reached in all of its outputs (none, when it has no known columns either).
+pub fn columns_reached(
+    project: &Project,
+    upstream: &str,
+    changed: &BTreeSet<String>,
+    downstream: &str,
+) -> Option<BTreeSet<String>> {
+    let opaque = project.get(upstream).is_some_and(|m| m.columns.is_empty());
+    reached(project.get(downstream)?, upstream, changed, opaque)
+}
+
+/// [`columns_reached`] for a model already looked up, the planner's inner step.
+fn reached(
+    model: &Model,
+    current: &str,
+    cur_changed: &BTreeSet<String>,
+    cur_opaque: bool,
+) -> Option<BTreeSet<String>> {
+    // Which of the model's output columns are impacted by current's changed columns?
+    let mut impacted_outputs: BTreeSet<String> = BTreeSet::new();
+    // A downstream with no known output columns reads an unknown subset of what it
+    // depends on — the same conservative answer as an empty `upstream`. The column loop
+    // below cannot reach that conclusion for it: it has no columns to loop over, and
+    // used to skip the model silently.
+    let reads_current = model.depends_on.iter().any(|u| u == current);
+    let unknown_lineage_dependent = model.columns.is_empty() && reads_current;
+    for col in &model.columns {
+        if col.upstream.is_empty() {
+            // Empty upstream means "may depend on anything this model reads": this
+            // column changed, whatever else did. Leaving it out because a sibling
+            // column was hit would stop the change here for every downstream that
+            // reads only this column.
+            if reads_current {
+                impacted_outputs.insert(col.name.clone());
+            }
+            continue;
+        }
+        let hit = col
+            .upstream
+            .iter()
+            .any(|r| r.model == current && (cur_opaque || cur_changed.contains(&r.column)));
+        if hit {
+            impacted_outputs.insert(col.name.clone());
+        }
+    }
+
+    if impacted_outputs.is_empty() && !unknown_lineage_dependent {
+        return None;
+    }
+    Some(
+        if unknown_lineage_dependent && impacted_outputs.is_empty() {
+            model.output_columns()
+        } else {
+            impacted_outputs
+        },
+    )
 }
 
 fn is_partition_scopable(model: &Model) -> bool {
@@ -700,42 +769,8 @@ pub fn plan_backfill_scoped_with(
                 Some(m) => m,
                 None => continue,
             };
-            // Which of d's output columns are impacted by current's changed columns?
-            let mut impacted_outputs: BTreeSet<String> = BTreeSet::new();
-            // A downstream with no known output columns reads an unknown subset of what
-            // it depends on — the same conservative answer as an empty `upstream`. The
-            // column loop below cannot reach that conclusion for it: it has no columns
-            // to loop over, and used to skip the model silently.
-            let reads_current = model.depends_on.iter().any(|u| u == &current);
-            let unknown_lineage_dependent = model.columns.is_empty() && reads_current;
-            for col in &model.columns {
-                if col.upstream.is_empty() {
-                    // Empty upstream means "may depend on anything this model reads":
-                    // this column changed, whatever else did. Leaving it out because a
-                    // sibling column was hit would stop the change here for every
-                    // downstream that reads only this column.
-                    if reads_current {
-                        impacted_outputs.insert(col.name.clone());
-                    }
-                    continue;
-                }
-                let hit = col
-                    .upstream
-                    .iter()
-                    .any(|r| r.model == current && (cur_opaque || cur_changed.contains(&r.column)));
-                if hit {
-                    impacted_outputs.insert(col.name.clone());
-                }
-            }
-
-            if impacted_outputs.is_empty() && !unknown_lineage_dependent {
+            let Some(new_changed) = reached(model, &current, &cur_changed, cur_opaque) else {
                 continue;
-            }
-
-            let new_changed = if unknown_lineage_dependent && impacted_outputs.is_empty() {
-                model.output_columns()
-            } else {
-                impacted_outputs
             };
 
             // Partition contribution: mapped when d is scopable, else Full.
@@ -803,6 +838,7 @@ pub fn plan_backfill_scoped_with(
         models,
         reasons,
         unit,
+        columns: changed_cols,
     }
 }
 

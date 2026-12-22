@@ -339,7 +339,7 @@ mod rewrite {
     };
 
     use crate::sqlscan::{self, WHOLE_ROW};
-    use crate::{finish_with, hash_tree, structural_tree, AstFingerprinter, FingerprintScheme};
+    use crate::{finish_with, structural_tree, tree_half, AstFingerprinter, FingerprintScheme};
 
     /// Whether `tree`, as `{tree:?}` prints it, holds an identifier `name`.
     fn uses(tree: &str, name: &str) -> bool {
@@ -353,7 +353,8 @@ mod rewrite {
         /// exactly when the model is its stored self, its renamed upstreams aside.
         ///
         /// `None` when it cannot say: the model reads no renamed model, its SQL does not
-        /// parse as one query, this is not [`FingerprintScheme::AstV2`], or a name does
+        /// parse as one query, this is not a tree scheme ([`FingerprintScheme::AstV3`],
+        /// [`FingerprintScheme::AstV2`]), or a name does
         /// not read back as a renaming (see the [module docs](crate::renames)).
         ///
         /// The two maps differ only where the SQL spells a relation other than by its
@@ -364,7 +365,8 @@ mod rewrite {
             relations: &BTreeMap<String, String>,
             models: &BTreeMap<String, String>,
         ) -> Option<Fingerprint> {
-            if self.scheme != FingerprintScheme::AstV2 || !model.depends_on.iter().any(|d| models.contains_key(d)) {
+            let tree_scheme = matches!(self.scheme, FingerprintScheme::AstV2 | FingerprintScheme::AstV3);
+            if !tree_scheme || !model.depends_on.iter().any(|d| models.contains_key(d)) {
                 return None;
             }
             let mut tree = structural_tree(&model.sql)?;
@@ -392,8 +394,7 @@ mod rewrite {
                 return None;
             }
 
-            let mut h = freshet_state::FingerprintHasher::new();
-            hash_tree(&tree, &mut h);
+            let h = tree_half(self.scheme, &tree)?;
             let deps = model.depends_on.iter().map(|d| models.get(d).unwrap_or(d).as_str());
             Some(finish_with(h, model, deps))
         }
@@ -452,7 +453,8 @@ mod rewrite {
             relations: &BTreeMap<String, String>,
         ) -> bool {
             let Some(stored) = stored.get(&reader.name) else { return false };
-            if self.scheme != FingerprintScheme::AstV2 || reader.materialization == Materialization::View {
+            let tree_scheme = matches!(self.scheme, FingerprintScheme::AstV2 | FingerprintScheme::AstV3);
+            if !tree_scheme || reader.materialization == Materialization::View {
                 return false;
             }
             let Some(mut tree) = structural_tree(&reader.sql) else { return false };
@@ -478,8 +480,7 @@ mod rewrite {
             if spellings.iter().any(|(now, _)| uses(&format!("{tree:?}"), now)) {
                 return false;
             }
-            let mut h = freshet_state::FingerprintHasher::new();
-            hash_tree(&tree, &mut h);
+            let Some(h) = tree_half(self.scheme, &tree) else { return false };
             finish_with(h, reader, reader.depends_on.iter().map(String::as_str)) == *stored
         }
     }

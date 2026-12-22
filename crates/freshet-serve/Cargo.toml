@@ -19,7 +19,10 @@ default = []
 watch = ["dep:notify"]
 # `http` is the shipped transport (M4): an axum router over the same
 # `ProjectCache::handle_json` the in-process lane calls, so the two can never drift.
-http = ["dep:tokio", "dep:axum", "dep:clap"]
+http = ["dep:tokio", "dep:axum", "dep:clap", "hosted"]
+# `hosted`: start from and commit to hosted state (`freshet-serve --state URL`), through
+# the client freshet-state-server ships for the CLI. The daemon binary always has it.
+hosted = ["dep:freshet-state-server"]
 
 # The daemon binary. Needs the transport, a signal handler for graceful shutdown,
 # and argument parsing — none of which the library lane should pull in.
@@ -28,11 +31,15 @@ name = "freshet-serve"
 path = "src/main.rs"
 required-features = ["http"]
 
+# Drives the daemon binary, so it needs what the binary needs.
+[[test]]
+name = "hosted"
+required-features = ["http"]
+
 [dependencies]
 freshet-core = { workspace = true }
 freshet-sql = { workspace = true }
 freshet-state = { workspace = true }
-freshet-api = { workspace = true }
 freshet-embed = { workspace = true }
 freshet-fingerprint = { workspace = true }
 freshet-incremental = { workspace = true }
@@ -52,6 +59,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 # major across the tree keeps a future shared middleware layer possible.
 axum = { version = "0.8", optional = true }
 clap = { workspace = true, optional = true }
+# The hosted-state client only (no server, no async runtime): the one `freshet --state`
+# speaks, so the CLI and the daemon cannot read the protocol differently.
+freshet-state-server = { workspace = true, features = ["client"], optional = true }
 
 # Tests drive the real transport over a real socket. The client is hand-rolled on a
 # TcpStream in `tests/http.rs` (about twenty lines) rather than pulled in as an HTTP
@@ -59,3 +69,6 @@ clap = { workspace = true, optional = true }
 # actual bytes off the wire is both the stronger assertion and the smaller dependency.
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+# A real state server in-process, for `tests/hosted.rs`: the daemon's `--state` path
+# against the server it is meant for, not only a fake store.
+freshet-state-server = { workspace = true, features = ["server", "client"] }

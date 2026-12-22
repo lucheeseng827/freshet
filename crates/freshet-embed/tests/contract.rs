@@ -118,13 +118,21 @@ fn request() -> PlanRequest {
         strict_refs: true,
         costs: Some(costs()),
         warehouse: Some(free()),
+        schema: Some(free()),
         volatile_functions: vec![free()],
         set_returning_functions: vec![free()],
+        scalar_functions: vec![free()],
     }
 }
 
 fn project() -> ProjectSettings {
-    ProjectSettings { warehouse: Some(free()), volatile_functions: vec![free()], set_returning_functions: vec![free()] }
+    ProjectSettings {
+        warehouse: Some(free()),
+        schema: Some(free()),
+        volatile_functions: vec![free()],
+        set_returning_functions: vec![free()],
+        scalar_functions: vec![free()],
+    }
 }
 
 fn response() -> PlanResponse {
@@ -190,6 +198,8 @@ fn response() -> PlanResponse {
                 widened: Some(pick(&widenings, i)),
             }),
             sql: Some(WireSql { dialect: free(), statements: vec![free()], atomic: true }),
+            changed_columns: vec![free()],
+            owed: true,
         })
         .collect();
     PlanResponse {
@@ -229,12 +239,15 @@ fn response() -> PlanResponse {
         }),
         headroom: Some(WireHeadroom { cap_millicu: 1, used_millicu: 1, remaining_millicu: 1, exceeded: true }),
         cold: true,
+        // Every kind's fields at once: `undeclared_table`'s table and candidates, and
+        // `unknown_function`'s function (left out when empty).
         warnings: vec![WireWarning {
             code: free(),
             message: free(),
             model: free(),
             table: free(),
             candidates: vec![free()],
+            function: free(),
         }],
     }
 }

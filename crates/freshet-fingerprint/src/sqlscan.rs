@@ -20,7 +20,8 @@
 //! Both are conservative the same way the rest of the crate is: a construct whose row
 //! semantics they do not model (a cross join, `NATURAL JOIN`, a table function, a
 //! positional column rename) is *reported*, and the caller falls back to model-level
-//! lineage rather than trusting a partial answer.
+//! lineage rather than trusting a partial answer. The column proof's own scan reads a
+//! positional rename that maps to a SELECT's items, since [`shape`] names them by it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -168,15 +169,44 @@ pub struct RowScan {
 /// model compiles into its consumers as `__dbt__cte__<alias>`. Their output names are
 /// that model's own columns, which lineage already knows, so they are not derived names.
 pub fn scan_rows(query: &Query, inlined: &BTreeSet<String>) -> RowScan {
-    let mut scanner = RowScanner { out: RowScan::default(), seen_root: false, inlined, output_bodies: Vec::new() };
+    scan(query, inlined, false)
+}
+
+/// [`scan_rows`] as the column proof reads a query: a column list over a CTE or a
+/// derived table that [`maps_by_position`] is not a construct it reports, since
+/// [`shape`] names the items under it by the list. What it reports then is only what
+/// neither models. The names in its references are as the query spells them, the list's
+/// included, and nothing is recorded as derived: the proof reads no `derived`.
+pub(crate) fn scan_rows_for_proof(query: &Query) -> RowScan {
+    scan(query, &BTreeSet::new(), true)
+}
+
+fn scan(query: &Query, inlined: &BTreeSet<String>, maps_lists: bool) -> RowScan {
+    let mut scanner =
+        RowScanner { out: RowScan::default(), seen_root: false, inlined, output_bodies: Vec::new(), maps_lists };
     let _ = query.visit(&mut scanner);
     scanner.out
+}
+
+/// Whether a column list of `names` names over `query` maps to its items by position:
+/// its body is one SELECT, with no `*` (whose columns the text does not give), and at
+/// least as many items as the list has names. A shorter list renames the first items
+/// and leaves the rest their names, as PostgreSQL does, and as freshet-sql's lineage
+/// reads it.
+pub fn maps_by_position(query: &Query, names: usize) -> bool {
+    let star = |item: &SelectItem| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
+    match query.body.as_ref() {
+        SetExpr::Select(select) => select.projection.len() >= names && !select.projection.iter().any(star),
+        _ => false,
+    }
 }
 
 struct RowScanner<'a> {
     out: RowScan,
     seen_root: bool,
     inlined: &'a BTreeSet<String>,
+    /// Whether a column list [`maps_by_position`] is read rather than reported.
+    maps_lists: bool,
     /// Bodies of `inlined` CTEs seen so far, by address: the AST is not moved while it
     /// is visited, and a CTE's body is visited after the query that declares it.
     output_bodies: Vec<*const Query>,
@@ -268,7 +298,11 @@ impl RowScanner<'_> {
             if with.recursive {
                 self.opaque("a recursive CTE");
             }
-            if with.cte_tables.iter().any(|cte| !cte.alias.columns.is_empty()) {
+            let unmapped = |cte: &&sqlparser::ast::Cte| {
+                !cte.alias.columns.is_empty()
+                    && !(self.maps_lists && maps_by_position(&cte.query, cte.alias.columns.len()))
+            };
+            if with.cte_tables.iter().any(|cte| unmapped(&cte)) {
                 self.opaque("a CTE that renames its columns by position");
             }
         }
@@ -446,11 +480,14 @@ impl RowScanner<'_> {
         match tf {
             TableFactor::Table { args: Some(_), .. } => self.opaque("a table-valued function"),
             TableFactor::Table { alias, .. } => self.alias(alias),
-            TableFactor::Derived { lateral, alias, .. } => {
+            TableFactor::Derived { lateral, subquery, alias } => {
                 if *lateral {
                     self.opaque("a LATERAL subquery");
                 }
-                self.alias(alias);
+                let names = alias.as_ref().map_or(0, |a| a.columns.len());
+                if !(self.maps_lists && maps_by_position(subquery, names)) {
+                    self.alias(alias);
+                }
             }
             TableFactor::NestedJoin { table_with_joins, alias } => {
                 for join in &table_with_joins.joins {
@@ -590,6 +627,10 @@ pub struct Shape {
     /// Moving the compared one past it moves where the output columns sit, which
     /// neither the skeleton nor the items show.
     pub kept_beside: bool,
+    /// A column list over a CTE or a derived table names the items of the SELECT under
+    /// it, by position ([`maps_by_position`]): each such item is named by the list, as
+    /// what reads the relation sees it, and flows under its own name too.
+    pub positional: bool,
 }
 
 /// Lay out `query`'s projection, or `None` for a query the column diff does not reason
@@ -622,6 +663,8 @@ pub fn shape(query: &Query, rows: &freshet_sql::SetReturning) -> Option<Shape> {
         whole_rows: 0,
         makes_rows_from: BTreeSet::new(),
         unsupported: false,
+        lists: Vec::new(),
+        positional: false,
     };
     let _ = VisitMut::visit(&mut masked, &mut masker);
     if masker.unsupported {
@@ -641,6 +684,7 @@ pub fn shape(query: &Query, rows: &freshet_sql::SetReturning) -> Option<Shape> {
         selects: masker.selects,
         makes_rows_from: masker.makes_rows_from,
         kept_beside,
+        positional: masker.positional,
     })
 }
 
@@ -782,6 +826,13 @@ struct Masker<'a> {
     whole_rows: usize,
     makes_rows_from: BTreeSet<String>,
     unsupported: bool,
+    /// The queries under a column list that [`maps_by_position`], by address, and the
+    /// list. Sound as [`Reads::exists`] is: the walk is over one tree, and masking a
+    /// SELECT's items moves no CTE or FROM item, so an address names one query
+    /// throughout; the pointers are only compared, never read through.
+    lists: Vec<(*const Query, Vec<String>)>,
+    /// Whether a list named any item.
+    positional: bool,
 }
 
 impl VisitorMut for Masker<'_> {
@@ -798,15 +849,34 @@ impl VisitorMut for Masker<'_> {
     }
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        for cte in query.with.iter().flat_map(|w| &w.cte_tables) {
+            self.list(&cte.query, &cte.alias.columns);
+        }
         if self.depth == 0 {
             self.value_query(query);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Derived { subquery, alias: Some(alias), .. } = factor {
+            self.list(subquery, &alias.columns);
         }
         ControlFlow::Continue(())
     }
 }
 
 impl Masker<'_> {
+    /// Record `names` as the column list over `query`, if it [`maps_by_position`].
+    /// One that does not is left to the row scan, which reports it.
+    fn list(&mut self, query: &Query, names: &[Ident]) {
+        if !names.is_empty() && maps_by_position(query, names.len()) {
+            self.lists.push((query, names.iter().map(|n| n.value.clone()).collect()));
+        }
+    }
+
     fn value_query(&mut self, query: &mut Query) {
+        let list = self.lists.iter().find(|(q, _)| std::ptr::eq(*q, query)).map(|(_, names)| names.clone());
         // A query-level ORDER BY / LIMIT can name the body's output columns.
         let mut outer_names = BTreeSet::new();
         let mut positional = false;
@@ -817,14 +887,16 @@ impl Masker<'_> {
             }
         }
         match query.body.as_mut() {
-            SetExpr::Select(select) => self.select(select, &outer_names, positional),
+            SetExpr::Select(select) => self.select(select, &outer_names, positional, list.as_deref().unwrap_or(&[])),
             // A parenthesized query is visited on its own.
             SetExpr::Query(_) => {}
             _ => self.unsupported = true,
         }
     }
 
-    fn select(&mut self, select: &mut Select, outer_names: &BTreeSet<String>, positional: bool) {
+    /// `list` names the first items, by position, where a column list over this SELECT
+    /// [`maps_by_position`]: see [`Shape::positional`].
+    fn select(&mut self, select: &mut Select, outer_names: &BTreeSet<String>, positional: bool, list: &[String]) {
         let index = self.selects;
         self.selects += 1;
         let mut row_names = outer_names.clone();
@@ -853,10 +925,14 @@ impl Masker<'_> {
         let mut keep = Vec::with_capacity(select.projection.len());
         for (idx, item) in select.projection.iter().enumerate() {
             keep.push(true);
-            let Some(name) = item_name(item, idx) else {
+            let Some(own) = item_name(item, idx) else {
                 self.star = true;
                 continue;
             };
+            // What reads the relation sees the list's name; this SELECT's own clauses,
+            // and an item that names another (a lateral alias), its own.
+            let name = list.get(idx).cloned().unwrap_or_else(|| own.clone());
+            self.positional |= name != own;
             let expr = match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
                 _ => continue,
@@ -875,9 +951,14 @@ impl Masker<'_> {
             if makes_rows {
                 self.makes_rows_from.extend(names.iter().cloned());
             }
-            self.flows.push((name.clone(), names));
+            if name != own {
+                // Either name reached reaches the other.
+                self.flows.push((name.clone(), BTreeSet::from([own.clone()])));
+                names.insert(name.clone());
+            }
+            self.flows.push((own.clone(), names));
             let decides_rows = makes_rows || (!grouped && calls(expr, freshet_sql::is_aggregate_function));
-            if frozen || decides_rows || row_names.contains(&name) {
+            if frozen || decides_rows || row_names.contains(&own) {
                 continue;
             }
             let occurrence = seen.entry(name.clone()).or_default();

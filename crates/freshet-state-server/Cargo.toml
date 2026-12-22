@@ -15,6 +15,19 @@ path = "src/lib.rs"
 [[bin]]
 name = "freshet-state-server"
 path = "src/main.rs"
+required-features = ["server"]
+
+[[test]]
+name = "http"
+required-features = ["server"]
+
+[features]
+default = ["server"]
+# The server: its routes, the console it serves, and the binary.
+server = ["dep:tokio", "dep:axum", "dep:clap"]
+# The client of the same protocol, which `freshet --state https://…` and
+# `freshet-serve --state https://…` speak it with: no server, no async runtime.
+client = ["dep:ureq"]
 
 [dependencies]
 # The snapshot type itself, so what is stored is exactly what a state file holds.
@@ -22,11 +35,12 @@ freshet-state = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, optional = true }
 # The same axum and tokio freshet-serve uses, so the workspace carries one of each.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
-axum = { version = "0.8" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"], optional = true }
+axum = { version = "0.8", optional = true }
+ureq = { version = "3", optional = true }
 
-# The client freshet-cli speaks hosted state with, so these tests send what it sends.
+# The tests also speak HTTP by hand, to send what a client never would.
 [dev-dependencies]
 ureq = { version = "3" }

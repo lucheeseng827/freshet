@@ -35,9 +35,10 @@
 mod submit;
 mod explain;
 mod migrate;
-#[cfg(feature = "hosted")]
-mod hosted;
 mod state;
+/// The hosted-state client, which freshet-serve --state speaks the protocol with too.
+#[cfg(feature = "hosted")]
+use freshet_state_server::client as hosted;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::ManuallyDrop;
@@ -103,11 +104,13 @@ struct RenderArgs {
     #[arg(long = "sql", value_name = "DIALECT")]
     dialect: Option<String>,
     /// Qualify every target relation with this schema (`analytics`, `proj.analytics`).
+    /// Needs `--sql`.
     #[arg(long, value_name = "SCHEMA", requires = "dialect")]
     schema: Option<String>,
     /// Recreate these models from their SQL even though their definition did not
     /// change — for a relation someone altered by hand. Models whose definition did
-    /// change are recreated without being named.
+    /// change are recreated without being named. Needs `--sql`: recreating is part of
+    /// the SQL it renders.
     #[arg(long, value_name = "MODEL,...", value_delimiter = ',', requires = "dialect")]
     recreate: Vec<String>,
 }
@@ -177,7 +180,10 @@ enum Cmd {
         project: PathBuf,
         #[arg(long)]
         model: String,
-        #[arg(long, value_delimiter = ',')]
+        /// The partitions to rewrite. `YYYY-MM-DD..YYYY-MM-DD` is every day from the
+        /// first to the last, both included. A model that declares a grain takes only
+        /// keys of that grain.
+        #[arg(long, value_name = "KEY,...", value_delimiter = ',', required = true)]
         partitions: Vec<String>,
         #[arg(long)]
         json: bool,
@@ -290,6 +296,17 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    // Rust starts every program with SIGPIPE ignored, so a write to a pipe whose reader
+    // has gone (`freshet plan | head`) fails with EPIPE, and `println!` panics on it
+    // (exit 101). Restore the default every Unix tool has: the process ends quietly
+    // when its reader does. It ends by signal, not with 0, so a `--commit` cut short
+    // that way never reads as a success under `set -o pipefail`.
+    #[cfg(unix)]
+    // SAFETY: called first, before any thread or I/O exists; SIG_DFL is a valid
+    // disposition for SIGPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let _ = UNDECLARED.set(if cli.strict_refs { Undeclared::Refuse } else { Undeclared::External });
     let result = match cli.cmd {
@@ -460,7 +477,7 @@ fn cmd_plan(
     let (Loaded { project, incremental, warnings, reading }, trees) = load_project_hashed(project_dir)?;
     let location = StateLocation::parse(state_arg)?;
     let prior = load_state(&location, expect)?;
-    let freshet_embed::CodeChangePlan { plan, redefined, next_state, .. } =
+    let freshet_embed::CodeChangePlan { plan, redefined, next_state, owed, .. } =
         diff_against_state(&project, trees, &incremental, &reading, &prior.snapshot);
 
     let budget_millicu = budget.map(budget_to_millicu).transpose()?;
@@ -481,6 +498,8 @@ fn cmd_plan(
     resp.cold = prior.snapshot.fingerprints.is_empty();
     // Contract v8: the near misses the build warned of on stderr, on the plan too.
     resp.warnings = warnings;
+    // Contract v11: which models the ledger owes, edited or not.
+    freshet_embed::mark_owed(&mut resp, &owed);
     let headroom = resp.headroom.clone();
     let over_budget = headroom.as_ref().is_some_and(|h| h.exceeded);
 
@@ -488,7 +507,7 @@ fn cmd_plan(
     // not a plan that looks runnable. A refused plan is not rendered — the same rule
     // the wire applies — and a render failure never commits.
     if !over_budget {
-        if let Some(opts) = render.options(redefined)? {
+        if let Some(opts) = render.options(redefined.clone())? {
             if let Err(e) = freshet_embed::attach_sql(&mut resp, &project, &plan, &incremental, &opts) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -509,7 +528,8 @@ fn cmd_plan(
                 location.describe()
             );
         }
-        print_plan_human(&project, &plan, &incremental, read_costs(project_dir)?.as_ref());
+        let owing = Owing { owed: Some(&owed), redefined: Some(&redefined) };
+        print_plan_human(&project, &plan, &incremental, read_costs(project_dir)?.as_ref(), owing);
         if let Some(h) = &headroom {
             print_headroom(h);
         }
@@ -670,14 +690,25 @@ fn cmd_submit(args: SubmitArgs<'_>) -> Result<()> {
     let (Loaded { project, incremental, warnings, reading }, trees) = load_project_hashed(args.project_dir)?;
     let location = StateLocation::parse(args.state)?;
     let prior = load_state(&location, None)?;
-    let freshet_embed::CodeChangePlan { plan, redefined, next_state, .. } =
+    let freshet_embed::CodeChangePlan { plan, redefined, next_state, owed, .. } =
         diff_against_state(&project, trees, &incremental, &reading, &prior.snapshot);
 
+    // A plan that rebuilds nothing can still change fingerprints: it re-keys models an
+    // older scheme wrote. A consumer that holds each commit to a plan it approved
+    // (`--with-next-state`) has to be sent that plan, or the commit that writes them
+    // is refused and the state never moves on.
+    let rekeys = args.with_next_state
+        && next_state.fingerprints.iter().any(|(model, fp)| prior.snapshot.fingerprints.get(model) != Some(fp));
     // An empty plan opens no socket. But `--dry-run` promises the request body on
     // stdout, and the README pipes that straight into `dagron-state explain -`, so
     // it must stay JSON even when there is nothing to rebuild — prose there is a
     // parse error for whoever is downstream. The human note goes to stderr instead.
-    if plan.is_empty() {
+    if plan.is_empty() && rekeys {
+        eprintln!(
+            "note: nothing to backfill, but the commit re-keys fingerprints, which a consumer that \
+             reviews plans approves first: submitting a plan of 0 models"
+        );
+    } else if plan.is_empty() {
         if !args.dry_run {
             println!("nothing to backfill — state is up to date. Submitted nothing.");
             return write_links(args.links, &submit::Links::default());
@@ -694,6 +725,8 @@ fn cmd_submit(args: SubmitArgs<'_>) -> Result<()> {
     wire.cold = prior.snapshot.fingerprints.is_empty();
     // Contract v8, as `plan` carries them.
     wire.warnings = warnings;
+    // Contract v11, as `plan` marks them.
+    freshet_embed::mark_owed(&mut wire, &owed);
     // Contract v7: the same effort map in the team's own unit, when it records what
     // its runs cost, so a consumer that meters a plan can read what it is likely to
     // cost rather than only the rate card.
@@ -776,6 +809,8 @@ fn cmd_restate(
     // Parsed before planning, so a bad URL or a missing token fails before the plan
     // is printed as though it will be recorded.
     let location = state_arg.map(StateLocation::parse).transpose()?;
+    // The same spelling `freshet move` takes: `a..b` is every day from a to b.
+    let partitions = migrate::expand_partitions(&partitions)?;
     let partition_count = partitions.len();
     // Honours declared grains and lookback windows (freshet-incremental); with none
     // declared it is the planner core's identity-mapped restatement exactly.
@@ -795,7 +830,7 @@ fn cmd_restate(
     if json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
-        print_plan_human(&project, &plan, &incremental, read_costs(project_dir)?.as_ref());
+        print_plan_human(&project, &plan, &incremental, read_costs(project_dir)?.as_ref(), Owing::default());
         print_sql_human(&resp);
     }
 
@@ -866,7 +901,11 @@ fn cmd_fingerprint(project_dir: &Path) -> Result<()> {
     }
     let fallbacks: Vec<&String> = report.text_fallbacks().collect();
     if !fallbacks.is_empty() {
-        eprintln!("\n{} model(s) fell back to the text scheme (SQL did not parse):", fallbacks.len());
+        eprintln!(
+            "\n{} model(s) fell back to the text scheme (SQL that is not one query, or that the tree's \
+             encoding refuses):",
+            fallbacks.len()
+        );
         for f in fallbacks {
             eprintln!("  - {f}");
         }
@@ -1043,11 +1082,20 @@ fn describe_commit(summary: &serde_json::Value) -> String {
     line
 }
 
+/// What the ledger owes, for [`print_plan_human`]: the models it owes partitions, and
+/// those whose own definition changed. Empty for a plan that reads no ledger.
+#[derive(Default, Clone, Copy)]
+struct Owing<'a> {
+    owed: Option<&'a BTreeSet<String>>,
+    redefined: Option<&'a BTreeSet<String>>,
+}
+
 fn print_plan_human(
     project: &Project,
     plan: &freshet_core::BackfillPlan,
     cfg: &IncrementalConfig,
     costs: Option<&freshet_embed::measured::Costs>,
+    owing: Owing<'_>,
 ) {
     if plan.is_empty() {
         println!("nothing to backfill — state is up to date.");
@@ -1060,13 +1108,23 @@ fn print_plan_human(
             Some(freshet_core::BackfillUnit::Partitions(ps)) => format!("partitions[{}]", ps.join(",")),
             _ => "full".to_string(),
         };
-        let why = match plan.reasons.get(name) {
+        let owed = owing.owed.is_some_and(|o| o.contains(name));
+        let redefined = owing.redefined.is_some_and(|r| r.contains(name));
+        let mut why = match plan.reasons.get(name) {
+            // Seeded by the ledger alone, with nothing in the plan upstream of it: the
+            // restatement's own model, or one whose upstream it already rewrote.
+            Some(freshet_core::BackfillReason::DirectlyChanged) if owed && !redefined => {
+                "owed: an unsettled restatement".to_string()
+            }
             Some(freshet_core::BackfillReason::DirectlyChanged) => "directly changed".to_string(),
             Some(freshet_core::BackfillReason::Downstream { because_of, via_columns }) => {
                 format!("downstream of {because_of} via [{}]", via_columns.join(","))
             }
             None => "selected".to_string(),
         };
+        if owed && !why.starts_with("owed") {
+            why.push_str("; owed");
+        }
         println!("  {name:<24} {unit:<28} ({why})");
         if let Some(op) = replace.get(name) {
             println!("  {:<24} └─ writes: {}", "", describe_replace(op));
@@ -1179,8 +1237,11 @@ fn load(dir: &Path, mut trees: Option<&mut TreeHashes>) -> Result<Loaded> {
     // Without --strict-refs an undeclared table is planned as external, as it
     // always was. One spelled a single edit from a model or source is most likely
     // a typo, so it is named, on stderr and on the plan (contract v8), in the one
-    // wording freshet-embed gives it; the rest are tables read on purpose.
-    let warnings = freshet_embed::undeclared_warnings(&built.undeclared);
+    // wording freshet-embed gives it; the rest are tables read on purpose. So is a
+    // call in a select list to a function Freshet does not know (contract v12), which
+    // --strict-refs never refuses: it may return rows, and only a declaration says.
+    let mut warnings = freshet_embed::undeclared_warnings(&built.undeclared);
+    warnings.extend(freshet_embed::unknown_function_warnings(&built.unknown_functions));
     for w in &warnings {
         eprintln!("warning: {}", w.message);
     }
@@ -1190,8 +1251,8 @@ fn load(dir: &Path, mut trees: Option<&mut TreeHashes>) -> Result<Loaded> {
 }
 
 /// How a build reads the project `project.json` describes: its warehouse's reading of
-/// names, as written without the file or without a warehouse in it, and the volatile
-/// and set-returning functions it declares. An unknown warehouse or field, or an empty
+/// names, as written without the file or without a warehouse in it, and the volatile,
+/// set-returning and scalar functions it declares. An unknown warehouse or field, or an empty
 /// function name, is an error.
 fn read_reading(path: &Path) -> Result<Reading> {
     let settings: freshet_embed::ProjectSettings = read_json_map(path)?.unwrap_or_default();
@@ -1212,7 +1273,8 @@ struct Loaded {
     project: ManuallyDrop<Project>,
     incremental: IncrementalConfig,
     /// Contract v8's `warnings`: each undeclared table one edit from a model or
-    /// source, which every plan of this project carries.
+    /// source, and (v12) each call to a function Freshet does not know, which every
+    /// plan of this project carries.
     warnings: Vec<freshet_embed::WireWarning>,
     /// How the build read the project, as `project.json` says: its warehouse's reading
     /// of names and the functions it declares. What the fingerprints and the column

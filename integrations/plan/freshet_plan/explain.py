@@ -47,12 +47,14 @@ def summary(tasks: Sequence[Task], graph: Optional[Mapping[str, Sequence[str]]] 
 
 
 def why(model: PlanModel) -> str:
-    """Why the model is in the plan."""
+    """Why the model is in the plan, and that the ledger owes it, when it does."""
     if model.because_of is None:
-        return "directly changed"
-    if not model.via_columns:
-        return f"downstream of `{model.because_of}`"
-    return f"downstream of `{model.because_of}` via {ticked(model.via_columns)}"
+        said = "directly changed"
+    elif not model.via_columns:
+        said = f"downstream of `{model.because_of}`"
+    else:
+        said = f"downstream of `{model.because_of}` via {ticked(model.via_columns)}"
+    return f"{said}; owed: an unsettled restatement" if model.owed else said
 
 
 def unit_words(model: PlanModel) -> str:

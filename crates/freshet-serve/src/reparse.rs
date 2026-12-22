@@ -30,11 +30,14 @@
 //!   change;
 //! * the sources changed — any model may read any source;
 //! * the warehouse changed — it decides how every name is read, so every model's
-//!   lineage may move;
+//!   lineage may move, and which functions are built in, so which calls are to a
+//!   function Freshet does not know;
 //! * the functions the project declares volatile changed — they decide which columns
 //!   of any model are volatile;
 //! * the functions the project declares set-returning changed — they decide what the
 //!   columns beside a call to one read, and which items the column proof compares;
+//! * the functions the project declares scalar changed — they decide which calls are
+//!   to a function Freshet does not know, for every model at once;
 //! * a changed model does not parse or analyze, or the edit made a cycle — the full
 //!   build is what reports those, in its own words;
 //! * a model that reads a model outside its `depends_on` could see the edit (below).
@@ -65,8 +68,8 @@ use freshet_embed::with_hints;
 use freshet_fingerprint::columns::SqlShape;
 use freshet_fingerprint::SqlHash;
 use freshet_sql::{
-    analyze_with, build_project_taking, undeclared_in, Catalog, Folding, ModelLineage, Query, Reading, SetReturning,
-    Undeclared, UndeclaredTable,
+    analyze_with, build_project_taking, undeclared_in, unknown_functions_in, Catalog, Folding, ModelLineage, Query,
+    Reading, SetReturning, Undeclared, UndeclaredTable, UnknownFunction, Warehouse,
 };
 use sqlparser::ast::{visit_relations, Statement};
 use sqlparser::dialect::GenericDialect;
@@ -94,15 +97,30 @@ pub(crate) struct Built {
     /// while the last two stand, so it finds the dirty models' entries and keeps the
     /// rest.
     undeclared: Arc<BTreeMap<String, Vec<UndeclaredTable>>>,
+    /// Per model with any, the calls in its select lists to a function the reading
+    /// neither has built in nor declares, as freshet-sql finds them. A model's entry
+    /// depends on its SQL and the reading alone, so the incremental path, which runs
+    /// only while the reading stands, finds the dirty models' entries and keeps the rest.
+    unknown: Arc<BTreeMap<String, Vec<UnknownFunction>>>,
     /// How names were read: the warehouse's folding. Everything above depends on it,
     /// so a reload with another takes the full path.
     pub(crate) folding: Folding,
+    /// The warehouse the project said it runs on, if it did. Which calls are to a
+    /// function Freshet does not know depends on it, and two warehouses can fold alike
+    /// (BigQuery and Databricks), so a reload naming another takes the full path too.
+    warehouse: Option<Warehouse>,
     /// The functions the project declared volatile. Which columns are volatile depends
     /// on them, so a reload declaring others takes the full path.
     volatile_functions: BTreeSet<String>,
     /// The functions the project declared set-returning. What the columns beside a call
     /// to one read depends on them, so a reload declaring others takes the full path.
     set_returning_functions: BTreeSet<String>,
+    /// The functions the project declared scalar. Which calls are to a function Freshet
+    /// does not know depends on them, so a reload declaring others takes the full path.
+    scalar_functions: BTreeSet<String>,
+    /// The schema the project's models are built in. Which tables are models depends on
+    /// it, so a reload naming another takes the full path.
+    schema: Option<String>,
     /// The functions that make rows under this reading, built in or declared: what
     /// each model's shape was made with ([`SqlShape::of_query`]).
     pub(crate) rows: Arc<SetReturning>,
@@ -111,15 +129,26 @@ pub(crate) struct Built {
 impl Built {
     /// How this build read the project.
     pub(crate) fn reading(&self) -> Reading {
-        Reading::new(self.folding)
+        let reading = Reading { warehouse: self.warehouse, ..Reading::new(self.folding) }
             .with_volatile_functions(self.volatile_functions.iter().cloned())
             .with_set_returning_functions(self.set_returning_functions.iter().cloned())
+            .with_scalar_functions(self.scalar_functions.iter().cloned());
+        match &self.schema {
+            Some(schema) => reading.with_schema(schema.clone()),
+            None => reading,
+        }
     }
 
     /// Every undeclared table, model by model in `models`' order: what freshet-sql's
     /// `build_project_with` reports for the same input.
     pub(crate) fn undeclared_in_order(&self, models: &[(String, String)]) -> Vec<UndeclaredTable> {
         models.iter().filter_map(|(name, _)| self.undeclared.get(name)).flatten().cloned().collect()
+    }
+
+    /// Every call to a function Freshet does not know, model by model in `models`'
+    /// order: what freshet-sql's `build_project_taking` reports for the same input.
+    pub(crate) fn unknown_in_order(&self, models: &[(String, String)]) -> Vec<UnknownFunction> {
+        models.iter().filter_map(|(name, _)| self.unknown.get(name)).flatten().cloned().collect()
     }
 }
 
@@ -128,6 +157,15 @@ fn by_model(found: Vec<UndeclaredTable>) -> BTreeMap<String, Vec<UndeclaredTable
     let mut grouped: BTreeMap<String, Vec<UndeclaredTable>> = BTreeMap::new();
     for table in found {
         grouped.entry(table.model.clone()).or_default().push(table);
+    }
+    grouped
+}
+
+/// Unknown function calls grouped by model, keeping each model's own order.
+fn unknown_by_model(found: Vec<UnknownFunction>) -> BTreeMap<String, Vec<UnknownFunction>> {
+    let mut grouped: BTreeMap<String, Vec<UnknownFunction>> = BTreeMap::new();
+    for call in found {
+        grouped.entry(call.model.clone()).or_default().push(call);
     }
     grouped
 }
@@ -141,6 +179,8 @@ pub(crate) enum FullRebuild {
     WarehouseChanged,
     VolatileFunctionsChanged,
     SetReturningFunctionsChanged,
+    ScalarFunctionsChanged,
+    SchemaChanged,
     ReparseFailed,
     DependencyCycle,
     ReadsOutsideDependsOn,
@@ -154,13 +194,20 @@ impl FullRebuild {
             Self::FirstLoad => "first load: there is no previous build to reparse against",
             Self::ModelSetChanged => "the set of model names changed",
             Self::SourcesChanged => "the sources changed",
-            Self::WarehouseChanged => "the warehouse changed, and with it how names are read",
+            Self::WarehouseChanged => {
+                "the warehouse changed, and with it how names are read and which functions are built in"
+            }
             Self::VolatileFunctionsChanged => {
                 "the functions declared volatile changed, and with them which columns are volatile"
             }
             Self::SetReturningFunctionsChanged => {
                 "the functions declared set-returning changed, and with them what the columns beside a call to one read"
             }
+            Self::ScalarFunctionsChanged => {
+                "the functions declared scalar changed, and with them which calls are to a function Freshet does \
+                 not know"
+            }
+            Self::SchemaChanged => "the models' schema changed, and with it which tables are models",
             Self::ReparseFailed => "a changed model failed to parse or analyze",
             Self::DependencyCycle => "the edit introduced a dependency cycle",
             Self::ReadsOutsideDependsOn => {
@@ -215,9 +262,12 @@ pub(crate) fn reload(
     // Undeclared tables are found, never refused, here: whether to refuse is the
     // request's, and a strict reload after a lenient one should not cost a reparse.
     let built = build_project_taking(models, sources, Some(Undeclared::External), reading, |name, query| {
-        reads.insert(name.to_string(), relations_of(&query));
+        reads.insert(name.to_string(), relations_of(&query, reading));
         let shape = SqlShape::of_query(&query, &rows).ok();
-        sql_halves.insert(name.to_string(), (SqlHash::of_query(query), shape));
+        // A query the encoding refuses is left to the cache, which hashes its SQL.
+        if let Some(hash) = SqlHash::of_query(query) {
+            sql_halves.insert(name.to_string(), (hash, shape));
+        }
     })?;
     let project = with_hints(built.project, hints);
     let reparsed = project.len();
@@ -227,9 +277,13 @@ pub(crate) fn reload(
             sources: sources.clone(),
             reads: Arc::new(reads),
             undeclared: Arc::new(by_model(built.undeclared)),
+            unknown: Arc::new(unknown_by_model(built.unknown_functions)),
             folding: reading.folding,
+            warehouse: reading.warehouse,
             volatile_functions: reading.volatile_functions.clone(),
             set_returning_functions: reading.set_returning_functions.clone(),
+            scalar_functions: reading.scalar_functions.clone(),
+            schema: reading.schema.clone(),
             rows,
         },
         reparsed,
@@ -259,7 +313,7 @@ fn incremental(
     if *sources != prev.sources {
         return Err(FullRebuild::SourcesChanged);
     }
-    if folding != prev.folding {
+    if folding != prev.folding || reading.warehouse != prev.warehouse {
         return Err(FullRebuild::WarehouseChanged);
     }
     if reading.volatile_functions != prev.volatile_functions {
@@ -267,6 +321,12 @@ fn incremental(
     }
     if reading.set_returning_functions != prev.set_returning_functions {
         return Err(FullRebuild::SetReturningFunctionsChanged);
+    }
+    if reading.scalar_functions != prev.scalar_functions {
+        return Err(FullRebuild::ScalarFunctionsChanged);
+    }
+    if reading.schema != prev.schema {
+        return Err(FullRebuild::SchemaChanged);
     }
     // `reads` is keyed by model name, so equal lengths mean every model has an entry.
     if prev.reads.len() != old.len() {
@@ -298,9 +358,13 @@ fn incremental(
             sources: prev.sources.clone(),
             reads: prev.reads.clone(),
             undeclared: prev.undeclared.clone(),
+            unknown: prev.unknown.clone(),
             folding,
+            warehouse: prev.warehouse,
             volatile_functions: prev.volatile_functions.clone(),
             set_returning_functions: prev.set_returning_functions.clone(),
+            scalar_functions: prev.scalar_functions.clone(),
+            schema: prev.schema.clone(),
             rows: prev.rows.clone(),
         };
         return Ok((built, 0));
@@ -309,7 +373,7 @@ fn incremental(
     // What each dirty model reads now. One that does not parse fails `analyze` too.
     let mut fresh_reads: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for &name in &dirty {
-        fresh_reads.insert(name, tables_read(sql[name], folding).ok_or(FullRebuild::ReparseFailed)?);
+        fresh_reads.insert(name, tables_read(sql[name], reading).ok_or(FullRebuild::ReparseFailed)?);
     }
 
     // Dirty plus downstream closure, over the previous build's edges. That is the new
@@ -442,21 +506,34 @@ fn incremental(
     );
     let checked: Vec<(&str, &str)> = dirty.iter().map(|&name| (name, sql[name])).collect();
     let fresh_undeclared =
-        undeclared_in(&checked, &known, sources, folding).map_err(|_| FullRebuild::ReparseFailed)?;
+        undeclared_in(&checked, &known, sources, reading).map_err(|_| FullRebuild::ReparseFailed)?;
     let mut undeclared = (*prev.undeclared).clone();
     for name in &dirty {
         undeclared.remove(*name);
     }
     undeclared.extend(by_model(fresh_undeclared));
 
+    // The dirty models' unknown function calls; every other model's stand, since its
+    // SQL and the reading did.
+    let fresh_unknown = unknown_functions_in(&checked, reading).map_err(|_| FullRebuild::ReparseFailed)?;
+    let mut unknown = (*prev.unknown).clone();
+    for name in &dirty {
+        unknown.remove(*name);
+    }
+    unknown.extend(unknown_by_model(fresh_unknown));
+
     let built = Built {
         project: Arc::new(project),
         sources: sources.clone(),
         reads: Arc::new(reads),
         undeclared: Arc::new(undeclared),
+        unknown: Arc::new(unknown),
         folding,
+        warehouse: prev.warehouse,
         volatile_functions: prev.volatile_functions.clone(),
         set_returning_functions: prev.set_returning_functions.clone(),
+        scalar_functions: prev.scalar_functions.clone(),
+        schema: prev.schema.clone(),
         rows: prev.rows.clone(),
     };
     Ok((built, reparsed))
@@ -508,9 +585,9 @@ fn topo_order<'a>(nodes: &BTreeSet<&'a str>, edges: &[(&'a str, &'a str)]) -> Op
 /// reads outside its dependencies. It is an over-approximation — a top-level CTE named
 /// like a model is flagged even where every reference to it resolves to the CTE — and
 /// the cost of that is only a full rebuild. `None` when `sql` is not exactly one query,
-/// which freshet-sql rejects too. Names are read as `folding` reads them, as the build
-/// reads them.
-fn tables_read(sql: &str, folding: Folding) -> Option<BTreeSet<String>> {
+/// which freshet-sql rejects too. Names are read as `reading` reads them, as the build
+/// reads them: folded, and a table in another schema than the models' is none of them.
+fn tables_read(sql: &str, reading: &Reading) -> Option<BTreeSet<String>> {
     let mut statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
     if statements.len() != 1 {
         return None;
@@ -518,15 +595,18 @@ fn tables_read(sql: &str, folding: Folding) -> Option<BTreeSet<String>> {
     let Some(Statement::Query(mut query)) = statements.pop() else {
         return None;
     };
-    folding.fold(&mut query);
-    Some(relations_of(&query))
+    reading.folding.fold(&mut query);
+    Some(relations_of(&query, reading))
 }
 
-/// Every table name a parsed query reads, by its last part.
-fn relations_of(query: &Query) -> BTreeSet<String> {
+/// Every table name a parsed query reads, by its last part, but one in another schema
+/// than the models' ([`Reading::in_another_schema`]).
+fn relations_of(query: &Query, reading: &Reading) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let _ = visit_relations(query, |relation| {
-        names.insert(relation.0.last().map(|ident| ident.value.clone()).unwrap_or_default());
+        if !reading.in_another_schema(relation) {
+            names.insert(relation.0.last().map(|ident| ident.value.clone()).unwrap_or_default());
+        }
         ControlFlow::<()>::Continue(())
     });
     names

@@ -79,10 +79,13 @@ fn check(
         parse_materializations(world.hints.clone()).expect("the generator writes valid materializations");
     // What the daemon must answer: the full build's project, or its error; and under
     // `strict_refs` the strict build's refusal, worded as the strict build words it.
-    // Names read as the world's warehouse reads them.
-    let folding = freshet_embed::folding_of(world.warehouse).expect("the generator names known warehouses");
-    let built = build_project_taking(&models, &world.sources, Some(Undeclared::External), folding, |_, _| {});
+    // Names, and built-in functions, read as the world's warehouse reads them.
+    let reading =
+        freshet_embed::reading_of(world.warehouse, &[], &[], &[], None).expect("the generator names known warehouses");
+    let folding = reading.folding;
+    let built = build_project_taking(&models, &world.sources, Some(Undeclared::External), &reading, |_, _| {});
     let undeclared = built.as_ref().map(|built| built.undeclared.clone()).unwrap_or_default();
+    let unknown = built.as_ref().map(|built| built.unknown_functions.clone()).unwrap_or_default();
     let expected = match built {
         Ok(_) if ctx.strict && !undeclared.is_empty() => {
             Err(format!("build_project: {}", UndeclaredTables(undeclared.clone())))
@@ -103,6 +106,8 @@ fn check(
         warehouse: world.warehouse.map(str::to_string),
         volatile_functions: Vec::new(),
         set_returning_functions: Vec::new(),
+        scalar_functions: Vec::new(),
+        schema: None,
     });
     let context = || ctx.describe(world, &models);
 
@@ -120,6 +125,8 @@ fn check(
                 warehouse,
                 volatile_functions: _,
                 set_returning_functions: _,
+                scalar_functions: _,
+                schema: _,
             },
         ) => {
             assert_eq!(strict_refs, ctx.strict, "the answer says whether it was strict\n{}", context());
@@ -133,6 +140,8 @@ fn check(
             // warns about the near misses, as the CLI does.
             let kept = cache.inner.read().unwrap().built.as_ref().expect("a reload succeeded").undeclared_in_order(&models);
             assert_eq!(kept, undeclared, "undeclared tables != full build\n{}", context());
+            let built = cache.inner.read().unwrap().built.clone().expect("a reload succeeded");
+            assert_eq!(built.unknown_in_order(&models), unknown, "unknown function calls != full build\n{}", context());
             let near: Vec<&UndeclaredTable> = undeclared.iter().filter(|t| !t.candidates.is_empty()).collect();
             assert_eq!(warnings.len(), near.len(), "{warnings:?}\n{}", context());
             for (warning, table) in warnings.iter().zip(near) {

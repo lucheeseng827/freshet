@@ -1,0 +1,49 @@
+# Functions of the PostgreSQL extensions a warehouse most often has installed, which
+# live outside pg_catalog and so are not in postgres.names: PostGIS, pgcrypto,
+# uuid-ossp, pg_trgm, fuzzystrmatch, hstore, citext and ltree. Each returns one value.
+# PostgreSQL's alone, and known under any schema, since an extension's functions are in
+# the schema it was installed in. Names separated by whitespace; `#` starts a comment.
+
+# PostGIS
+st_addpoint st_area st_asbinary st_asewkb st_asewkt st_asgeojson st_asgml st_askml
+st_asmvt st_asmvtgeom st_assvg st_astext st_astwkb st_aswkb st_azimuth st_boundary
+st_buffer st_buildarea st_centroid st_closestpoint st_collect st_concavehull
+st_contains st_containsproperly st_convexhull st_coorddim st_coveredby st_covers
+st_crosses st_difference st_dimension st_disjoint st_distance st_distancesphere
+st_distancespheroid st_dwithin st_endpoint st_envelope st_equals st_expand
+st_extent st_exteriorring st_flipcoordinates st_force2d st_geogfromtext
+st_geogfromwkb st_geographyfromtext st_geohash st_geometryfromtext st_geometryn
+st_geometrytype st_geomfromewkb st_geomfromewkt st_geomfromgeohash st_geomfromgeojson
+st_geomfromtext st_geomfromwkb st_hausdorffdistance st_interiorringn st_intersection
+st_intersects st_isclosed st_isempty st_isring st_issimple st_isvalid st_length
+st_lineinterpolatepoint st_linelocatepoint st_linemerge st_linesubstring
+st_longestline st_m st_makebox2d st_makeenvelope st_makeline st_makepoint
+st_makepointm st_makepolygon st_makevalid st_maxdistance st_memunion st_multi
+st_npoints st_nrings st_numgeometries st_numinteriorrings st_numpoints st_orderingequals
+st_overlaps st_perimeter st_point st_pointn st_pointonsurface st_polygon
+st_polygonize st_project st_reduceprecision st_relate st_removepoint st_reverse
+st_rotate st_scale st_segmentize st_setpoint st_setsrid st_shortestline st_simplify
+st_simplifypreservetopology st_snap st_snaptogrid st_split st_srid st_startpoint
+st_subdivide st_summary st_symdifference st_tileenvelope st_touches st_transform
+st_translate st_union st_within st_x st_xmax st_xmin st_y st_ymax st_ymin st_z
+geography geometry geometrytype postgis_version box2d box3d
+
+# pgcrypto
+armor crypt dearmor decrypt decrypt_iv digest encrypt encrypt_iv gen_random_bytes
+gen_salt hmac pgp_key_id pgp_pub_decrypt pgp_pub_decrypt_bytea pgp_pub_encrypt
+pgp_pub_encrypt_bytea pgp_sym_decrypt pgp_sym_decrypt_bytea pgp_sym_encrypt
+pgp_sym_encrypt_bytea
+
+# uuid-ossp
+uuid_generate_v1 uuid_generate_v1mc uuid_generate_v3 uuid_generate_v4
+uuid_generate_v5 uuid_nil uuid_ns_dns uuid_ns_oid uuid_ns_url uuid_ns_x500
+
+# pg_trgm, fuzzystrmatch
+similarity show_trgm strict_word_similarity word_similarity
+daitch_mokotoff difference dmetaphone dmetaphone_alt levenshtein
+levenshtein_less_equal metaphone soundex text_soundex
+
+# hstore, citext, ltree
+akeys avals defined delete exist exists_all exists_any hstore hstore_to_array
+hstore_to_json hstore_to_jsonb hstore_to_matrix isdefined isexists slice slice_array
+citext index lca lquery ltree ltree2text nlevel subltree subpath text2ltree

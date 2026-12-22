@@ -23,8 +23,10 @@
 //! next plan proves against. The proof may fingerprint the project too, and say which
 //! models changed only their fingerprint: a parse sees that a comment is not an edit,
 //! and that a model reading a renamed one under its new name is the one built.
-//! `freshet-embed`'s `SqlColumnProof` is the proof Freshet's own CLI, daemon and
-//! bindings plan with.
+//! `freshet-embed`'s `SqlColumnProof` is that proof over real SQL, for an embedder
+//! who plans through this facade. Freshet's own CLI, daemon and bindings do not: they
+//! call `freshet-embed`'s funnel (`plan_code_change`, and `narrow_renamed` beside
+//! `plan_backfill`), which proves against the same column digests without the trait.
 //!
 //! ## Where dagron fits
 //!
@@ -406,6 +408,9 @@ impl<B: StateBackend> BackfillPlanner<B> {
     /// not read or advance fingerprint state — there is nothing to commit. The
     /// restated partitions are treated as touching *all* of the model's columns
     /// (its data changed); downstream column pruning still applies.
+    ///
+    /// Naming no partitions is an error: such a plan would rewrite the model while
+    /// pricing it as zero partitions.
     pub fn plan_restatement(
         &self,
         model: &str,
@@ -416,9 +421,14 @@ impl<B: StateBackend> BackfillPlanner<B> {
             .get(model)
             .map(|m| m.output_columns())
             .ok_or_else(|| anyhow::anyhow!("unknown model for restatement: {model}"))?;
+        let partitions: std::collections::BTreeSet<String> = partitions.into_iter().collect();
+        anyhow::ensure!(
+            !partitions.is_empty(),
+            "restating `{model}` needs the partitions to rewrite, and none were given"
+        );
         let spec = ChangeSpec {
             columns,
-            partitions: PartitionChange::Partitions(partitions.into_iter().collect()),
+            partitions: PartitionChange::Partitions(partitions),
         };
         Ok(plan_backfill_scoped(
             &self.project,
@@ -533,6 +543,11 @@ mod tests {
         assert!(planner
             .plan_restatement("nope", ["2026-06-01".to_string()])
             .is_err());
+        // So does a restatement of nothing, which would price a rewrite at zero.
+        let none = planner
+            .plan_restatement("stg", Vec::<String>::new())
+            .unwrap_err();
+        assert!(none.to_string().contains("none were given"), "{none}");
     }
 
     #[test]

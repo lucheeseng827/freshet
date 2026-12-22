@@ -15,6 +15,11 @@
 //! because a watched edit is a reload, and a plan staged before it can no longer commit.
 //!
 //! Set `FRESHET_SERVE_TOKEN` and `/rpc` requires `Authorization: Bearer <token>`.
+//!
+//! Committed state lives in the daemon's memory unless `--state URL` names hosted
+//! state (`freshet-state-server`), which it then starts from and commits to, with the
+//! token in `FRESHET_STATE_TOKEN`: a restarted daemon plans warm, and two daemons, or a
+//! daemon and `freshet --state` in CI, plan against one state.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -77,8 +82,10 @@ struct Cli {
     /// Reload from disk whenever `--project`'s `.sql` files and `project.json` (or the
     /// `--sources`, `--materializations`, `--incremental`, `--costs` files) change,
     /// once they are quiet, so a run `freshet cost record` writes prices the next
-    /// plan. A plan staged before an edit a plan would see can then no longer commit:
-    /// the stale guard rejects it, as it would after any reload.
+    /// plan. A folder mounted from a Kubernetes ConfigMap reloads on each update too:
+    /// the kubelet swaps its `..data` link, and the files are read through their links.
+    /// A plan staged before an edit a plan would see can then no longer commit: the
+    /// stale guard rejects it, as it would after any reload.
     #[cfg(feature = "watch")]
     #[arg(long, requires = "project")]
     watch: bool,
@@ -92,6 +99,17 @@ struct Cli {
     #[arg(long)]
     strict_refs: bool,
 
+    /// Start from and commit to hosted state (`freshet-state-server`'s
+    /// `https://host/v1/<name>`, the URL `freshet --state` takes), with the bearer
+    /// token in `FRESHET_STATE_TOKEN`. Without it the committed state lives in this
+    /// process and a restart plans cold. With it, each plan first catches up with
+    /// any commit another writer made, and a commit lands only if the state is still
+    /// where its plan started; otherwise it is refused and the client re-plans. The
+    /// daemon exits at startup if the state cannot be read.
+    #[arg(long, value_name = "URL")]
+    state: Option<String>,
+
+    /// The port to listen on. `0` takes a free one, which the startup line names.
     #[arg(long, default_value_t = 8788)]
     port: u16,
 
@@ -117,7 +135,19 @@ fn main() -> anyhow::Result<()> {
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => anyhow::bail!("{}: {e}", http::TOKEN_ENV),
     };
-    let cache = Arc::new(ProjectCache::new().with_strict_refs(cli.strict_refs));
+    let mut cache = ProjectCache::new().with_strict_refs(cli.strict_refs);
+    if let Some(url) = &cli.state {
+        let store = freshet_serve::hosted::HostedState::from_url(url)?;
+        cache = cache.with_store(Arc::new(store)).map_err(|e| anyhow::anyhow!("--state {url}: {e:#}"))?;
+        match cache.state_version() {
+            Some(version) => eprintln!(
+                "state: {url} at version {version}, {} model(s) committed",
+                cache.committed_models()
+            ),
+            None => eprintln!("state: {url} has no commit yet; the first plan is cold"),
+        }
+    }
+    let cache = Arc::new(cache);
 
     let files = cli.project.as_ref().map(|dir| ProjectFiles {
         dir: dir.clone(),
@@ -183,12 +213,15 @@ fn main() -> anyhow::Result<()> {
 
     let addr = SocketAddr::new(cli.host, cli.port);
     http::warn_if_exposed(addr, token.is_some());
+    // Bound before it is announced, so `--port 0` announces the port the system chose.
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
     let auth = if token.is_some() { " (/rpc requires the bearer token)" } else { "" };
-    eprintln!("freshet-serve listening on http://{addr}{auth}");
+    eprintln!("freshet-serve listening on http://{}{auth}", listener.local_addr()?);
 
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(http::serve(cache, addr, token))?;
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        http::serve_on_with(cache, listener, token).await
+    })?;
     Ok(())
 }

@@ -1,0 +1,37 @@
+{
+  "models": [
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [],
+      "changed_columns": [
+        "id",
+        "tags"
+      ]
+    },
+    {
+      "name": "tags",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [
+        "events"
+      ],
+      "changed_columns": [
+        "id",
+        "tag"
+      ]
+    }
+  ],
+  "cold": true,
+  "warnings": [
+    {
+      "code": "unknown_function",
+      "message": "model `tags` calls `explode_tags` in a select list, a function Freshet does not know, and reads it as returning one value. If it returns rows, declare it in set_returning_functions, or the plan can leave out a model whose rows it changes; if it returns one value, declare it in scalar_functions.",
+      "model": "tags",
+      "table": "",
+      "candidates": [],
+      "function": "explode_tags"
+    }
+  ]
+}

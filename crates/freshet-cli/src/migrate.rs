@@ -124,7 +124,7 @@ pub fn run(args: &MoveArgs) -> Result<()> {
 }
 
 /// `--partitions`, with every `A..B` day range spelled out.
-fn expand_partitions(raw: &[String]) -> Result<Vec<String>> {
+pub(crate) fn expand_partitions(raw: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for token in raw.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
         let Some((from, to)) = token.split_once("..") else {

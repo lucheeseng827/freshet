@@ -10,7 +10,7 @@ and prices the plan. It never runs a query: your orchestrator does that.
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/lucheeseng827/freshet?sort=semver)](https://github.com/lucheeseng827/freshet/releases)
 
-**Status: released.** The current release is **0.4.1**, with its notes on the
+**Status: released.** The current release is **0.5.0**, with its notes on the
 [release page](https://github.com/lucheeseng827/freshet/releases) and in
 [`CHANGELOG.md`](CHANGELOG.md). Every release from 0.3.1 on is on crates.io, PyPI and
 Docker Hub ([Install](#install)); 0.3.0 and earlier build from their tagged source.
@@ -28,37 +28,32 @@ Get started at **[freshet.mancube.net/docs](https://freshet.mancube.net/docs/)**
   for SQLMesh, with every tool selecting the same 80 models. One machine's medians,
   commit and host recorded: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-## New in 0.4.1
+## New in 0.5.0
 
-A plan of a large project is as fast as 0.3.1's again. On one host, a one-model edit
-at 100,000 models plans in 5.58 s, where 0.4.0 took 7.76 s and 0.3.1 5.95 s. Nothing
-else changes, and nothing rebuilds on the upgrade from 0.4.0.
+A fingerprint Freshet writes itself, and fewer rebuilds after an edit. The full list,
+and what to know before upgrading, is in [`CHANGELOG.md`](CHANGELOG.md): nothing
+rebuilds on the upgrade from 0.4, and a plan committed under 0.5 is what lets 0.6 read
+your state.
 
-## New in 0.4.0
-
-Fewer rebuilds after a code edit, and none missed. The full list, and what to know
-before upgrading, is in [`CHANGELOG.md`](CHANGELOG.md).
-
-- **An edit rebuilds what it reaches, in every planner.** The column proof counts only
-  the columns an edit changes, in the core's `freshet-api` facade as in the CLI. On
-  the [adversarial corpus](corpus/README.md), 36 edits whose right plans PostgreSQL
-  confirms, the facade plans 70 models with the proof and 113 without, for 62 that
-  must rebuild.
-- **A subquery is read in its own scope.** `where id in (select customer_id from
-  stg_orders where status = 'paid')` no longer rebuilds when `stg_orders` changes only
-  its `amount`.
-- **A volatile column rebuilds what reads it.** A rebuild redraws `random()`, `now()`,
-  `gen_random_uuid()` and strings such as `'today'`, so what reads such a column
-  rebuilds with it.
-- **A project declares its own functions.** `project.json` names the functions only it
-  knows, `{"volatile_functions": [...], "set_returning_functions": [...]}`, and a dbt
-  project reads them from its manifest, or from a `freshet.json` beside it
-  ([CONFIG.md](docs/CONFIG.md#project-directory-inputs)).
-- **The formats are frozen.** The plan contract (`planner-embed/10`), `state.json`,
-  `costs.json` and `project.json` change only by adding, and a fingerprint is
-  Freshet's own hash, not the standard library's, pinned by a test.
-- **Whitespace inside a string counts.** Fixing `'partly  refunded'` to `'partly
-  refunded'` rebuilds where the text fingerprint used to miss it.
+- **Fingerprints in Freshet's own bytes.** A model's fingerprint hashes its parsed
+  query in an encoding Freshet writes (`AstV3`), not the parser's debug output, so
+  upgrading the parser cannot make every model look edited. Its values over every
+  query the tests use are pinned by a test.
+- **A plan names a function Freshet does not know.** A call in a select list to a
+  function that is neither a built-in of the project's warehouse nor declared is a
+  warning (`unknown_function`). Declare it in `set_returning_functions` if it returns
+  rows, or in the new `scalar_functions` if it returns one value.
+- **`project.json` can name the models' schema.** With `"schema": "analytics"`,
+  `elsewhere.stg_orders` is another schema's table, not the model `stg_orders`.
+- **Fewer over-rebuilds.** The column proof reads a derived table's column list and a
+  computed column under a new name. On the [adversarial corpus](corpus/README.md), 37
+  edits whose right plans PostgreSQL confirms, every planner plans 70 models for the
+  66 that must rebuild, and none leaves one out.
+- **The daemon on hosted state.** `freshet-serve --state URL` starts from and commits
+  to a `freshet-state-server` state, by compare-and-swap, so a restarted daemon plans
+  warm and never writes over another writer's commit.
+- **Each planned model names every column the plan moves** (`changed_columns`), and in
+  a notebook a `freshet-plan` `Plan` shows itself as a table.
 
 ## Install
 
@@ -132,6 +127,12 @@ rebuild work: 1.200 CU planned, 1.800 CU (60%) avoided — rebuilding everything
 Add `--json` for the wire `PlanResponse` every binding returns, and `--sql postgres`
 (or `snowflake`, `bigquery`, `databricks`, `redshift`) for the statements a runner
 executes. One CU is one full rebuild of one table model; a partition is 0.1.
+
+| `--sql` | checked by |
+|---|---|
+| `postgres` | live: CI runs the statements on PostgreSQL and checks the rows they leave |
+| `redshift` | live on PostgreSQL: the statements use only forms the two share |
+| `snowflake`, `bigquery`, `databricks` | parse-only: the parser's dialect for each reads every statement, but for a few vendor forms it does not implement, which the test lists; no warehouse of theirs has run them yet |
 
 ## What else is here
 

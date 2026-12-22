@@ -136,7 +136,7 @@ pub fn analyze_with(
         &Fold::scan(folding),
         catalog,
         &Fold::scan(folding),
-        &Declared::of(&reading),
+        &Declared::of(&reading).with_sources(catalog),
     )
 }
 
@@ -158,7 +158,12 @@ fn lineage_of(
         declared,
     };
     let rel = analyze_query(query, &cx, &Locals::new(), None)?;
-    let depends_on = referenced_models_in(query, known_models, models_folded);
+    let depends_on = referenced_models_in(
+        query,
+        known_models,
+        models_folded,
+        declared.schema.as_deref(),
+    );
     // Scanned only when a column needs it: one whose refs analysis could not prove.
     let query_volatile =
         rel.cols.iter().any(|c| c.refs.is_none()) && calls_volatile(query, declared);
@@ -197,12 +202,18 @@ pub enum Undeclared {
     Refuse,
 }
 
-/// A project, and the tables its models read that it does not declare.
+/// A project, the tables its models read that it does not declare, and the
+/// functions they call that Freshet does not know.
 #[derive(Debug)]
 pub struct Built {
     pub project: Project,
     /// Model by model, in the order the models were given.
     pub undeclared: Vec<UndeclaredTable>,
+    /// Each call in a select list to a function that is neither built in nor declared
+    /// ([`UnknownFunction`]), model by model in the order the models were given.
+    /// Reported only when the build looks for undeclared tables, and never refused:
+    /// most such functions are a project's own scalar ones.
+    pub unknown_functions: Vec<UnknownFunction>,
 }
 
 /// A table a model reads that is neither a model nor a declared source.
@@ -283,7 +294,8 @@ pub fn build_project_with(
 /// SQL again as a tree (the AST fingerprint, what a model reads), so it need not
 /// parse every model a second time. At 100,000 models that second parse was 2 of
 /// the 10 seconds a plan took. `undeclared: None` skips looking for undeclared
-/// tables, as [`build_project`] does, and leaves [`Built::undeclared`] empty.
+/// tables, as [`build_project`] does, and leaves [`Built::undeclared`] and
+/// [`Built::unknown_functions`] empty.
 ///
 /// Each query is handed over by value, and right after its own model is analyzed,
 /// so `take` decides how long it lives: keeping the trees past the build cost more,
@@ -312,12 +324,18 @@ pub fn build_project_taking(
 /// model names and the sources, so it is the build's answer for that model, in the
 /// order `checked` gives. A model that does not parse is an error, as it is to the
 /// build.
+///
+/// `reading` is the project's: how it folds names, and its models' schema
+/// ([`Reading::schema`]). A [`Folding`] alone reads as a project that declares no schema.
 pub fn undeclared_in(
     checked: &[(&str, &str)],
     models: &BTreeSet<String>,
     sources: &Catalog,
-    folding: Folding,
+    reading: impl Into<Reading>,
 ) -> Result<Vec<UndeclaredTable>> {
+    let reading = reading.into();
+    let folding = reading.folding;
+    let declared = Declared::of(&reading).with_sources(sources);
     let mut unread = Vec::new();
     for &(name, sql) in checked {
         let mut q = parse_single_query(sql).with_context(|| format!("parsing model `{name}`"))?;
@@ -330,15 +348,37 @@ pub fn undeclared_in(
             &Fold::scan(folding),
             sources,
             &Fold::scan(folding),
+            &declared,
             &mut unread,
         );
     }
     Ok(with_candidates(unread, models, sources))
 }
 
+/// What [`build_project_taking`] reports in [`Built::unknown_functions`] for some of a
+/// project's models: each call in a select list to a function `reading` neither has
+/// built in nor declares. A model's answer depends on its own SQL and the reading
+/// alone, so it is the build's answer for that model, in the order `checked` gives.
+/// For the daemon's incremental reparse, as [`undeclared_in`] is. A model that does
+/// not parse is an error, as it is to the build.
+pub fn unknown_functions_in(
+    checked: &[(&str, &str)],
+    reading: &Reading,
+) -> Result<Vec<UnknownFunction>> {
+    let declared = Declared::of(reading);
+    let mut found = Vec::new();
+    for &(name, sql) in checked {
+        let mut q = parse_single_query(sql).with_context(|| format!("parsing model `{name}`"))?;
+        reading.folding.fold(&mut q);
+        unknown_calls_in(name, &q, &declared, &mut found);
+    }
+    Ok(found)
+}
+
 /// Each table `query`, model `name`'s, reads that resolves to neither a model nor a
 /// declared source, as `(model, table as written, its last part)`. The one check
 /// [`build_project_with`] and [`undeclared_in`] both make.
+#[allow(clippy::too_many_arguments)]
 fn unread_in<'n>(
     name: &'n str,
     query: &Query,
@@ -346,13 +386,18 @@ fn unread_in<'n>(
     models_folded: &Fold,
     sources: &Catalog,
     catalog_folded: &Fold,
+    declared: &Declared,
     unread: &mut Vec<(&'n str, String, String)>,
 ) {
     for table in tables_read(query) {
         let Some(last) = table.0.last() else { continue };
-        if models_folded.resolve(known, last).is_empty()
-            && catalog_folded.resolve(sources, last).is_empty()
-        {
+        // A table in another schema is no model, but may be a source declared by its
+        // last name or under its schema.
+        let declared_source = match declared.elsewhere(&table) {
+            true => declared.qualified_source(&table).is_some(),
+            false => !models_folded.resolve(known, last).is_empty(),
+        };
+        if !declared_source && catalog_folded.resolve(sources, last).is_empty() {
             unread.push((name, table.to_string(), last.value.clone()));
         }
     }
@@ -368,7 +413,7 @@ fn build(
     take: &mut dyn FnMut(&str, Query),
 ) -> Result<Built> {
     let folding = reading.folding;
-    let declared = Declared::of(reading);
+    let declared = Declared::of(reading).with_sources(sources);
     let mut known: BTreeSet<String> = BTreeSet::new();
     for (name, _) in models {
         if !known.insert(name.clone()) {
@@ -383,12 +428,13 @@ fn build(
     let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut parsed: BTreeMap<String, (Query, &String)> = BTreeMap::new();
     let mut unread: Vec<(&str, String, String)> = Vec::new();
+    let mut unknown_functions: Vec<UnknownFunction> = Vec::new();
     for (name, sql) in models {
         let mut q = parse_single_query(sql).with_context(|| format!("parsing model `{name}`"))?;
         folding.fold(&mut q);
         deps.insert(
             name.clone(),
-            referenced_models_in(&q, &known, &models_folded),
+            referenced_models_in(&q, &known, &models_folded, declared.schema.as_deref()),
         );
         if check.is_some() {
             unread_in(
@@ -398,8 +444,10 @@ fn build(
                 &models_folded,
                 sources,
                 &catalog_folded,
+                &declared,
                 &mut unread,
             );
+            unknown_calls_in(name, &q, &declared, &mut unknown_functions);
         }
         parsed.insert(name.clone(), (q, sql));
     }
@@ -443,6 +491,7 @@ fn build(
     Ok(Built {
         project: Project::from_models(built),
         undeclared,
+        unknown_functions,
     })
 }
 
@@ -486,12 +535,7 @@ impl Folding {
     /// How the warehouse named `name` (`--sql`'s name for it, which is also its dbt
     /// adapter's) reads identifiers, or `None` for a name this crate does not know.
     pub fn of_warehouse(name: &str) -> Option<Folding> {
-        match name.to_ascii_lowercase().as_str() {
-            "postgres" | "redshift" => Some(Folding::Lower),
-            "snowflake" => Some(Folding::Upper),
-            "bigquery" | "databricks" => Some(Folding::AsWritten),
-            _ => None,
-        }
+        Warehouse::named(name).map(Warehouse::folding)
     }
 
     /// Respell `ident` as the name this warehouse stores for it, so that two
@@ -563,12 +607,69 @@ impl Folding {
     }
 }
 
-/// How a build reads a project beyond its SQL: how its warehouse reads names, and which
-/// of its own functions are volatile or return rows. Made from a [`Folding`] alone, so
-/// a caller with no function to declare passes its folding as before.
+/// A warehouse Freshet reads SQL for: how it reads names ([`Warehouse::folding`]) and
+/// which functions it has built in ([`Warehouse::is_builtin_function`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Warehouse {
+    Postgres,
+    Redshift,
+    Snowflake,
+    BigQuery,
+    Databricks,
+}
+
+impl Warehouse {
+    /// Every warehouse, in [`Folding::WAREHOUSES`]' order.
+    pub const ALL: [Warehouse; 5] = [
+        Warehouse::Postgres,
+        Warehouse::Redshift,
+        Warehouse::Snowflake,
+        Warehouse::BigQuery,
+        Warehouse::Databricks,
+    ];
+
+    /// The warehouse named `name` in any case (`--sql`'s name for it, which is also its
+    /// dbt adapter's), or `None` for a name this crate does not know.
+    pub fn named(name: &str) -> Option<Warehouse> {
+        Warehouse::ALL
+            .into_iter()
+            .find(|w| w.name().eq_ignore_ascii_case(name))
+    }
+
+    /// `--sql`'s name for it: one of [`Folding::WAREHOUSES`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Warehouse::Postgres => "postgres",
+            Warehouse::Redshift => "redshift",
+            Warehouse::Snowflake => "snowflake",
+            Warehouse::BigQuery => "bigquery",
+            Warehouse::Databricks => "databricks",
+        }
+    }
+
+    /// How it reads an identifier.
+    pub fn folding(self) -> Folding {
+        match self {
+            Warehouse::Postgres | Warehouse::Redshift => Folding::Lower,
+            Warehouse::Snowflake => Folding::Upper,
+            Warehouse::BigQuery | Warehouse::Databricks => Folding::AsWritten,
+        }
+    }
+}
+
+/// How a build reads a project beyond its SQL: how its warehouse reads names and which
+/// functions it has built in, and which of the project's own functions are volatile or
+/// return rows. Made from a [`Folding`] alone, so a caller with no function to declare
+/// passes its folding as before.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reading {
     pub folding: Folding,
+    /// The warehouse the project runs on, when it says ([`Reading::of_warehouse`]):
+    /// which functions are built in. A call in a select list is then to a built-in only
+    /// if that warehouse has one of its name, and a call qualified by a schema only if
+    /// the schema is where it keeps them ([`UnknownFunction`]). With none, a function
+    /// any warehouse Freshet reads has built in counts.
+    pub warehouse: Option<Warehouse>,
     /// Functions the project declares volatile, beside [`is_volatile_function`]'s list:
     /// its own, which SQL alone cannot tell from a deterministic one. A column that calls
     /// one is [`volatile`](freshet_core::Column::volatile) as if it called `random()`.
@@ -585,15 +686,43 @@ pub struct Reading {
     /// proof keeps an edit to it from narrowing to its own column. Names match as
     /// [`Reading::volatile_functions`] do.
     pub set_returning_functions: BTreeSet<String>,
+    /// Functions the project declares return one value, beside the warehouses' own
+    /// ([`is_builtin_function`]): its scalar and aggregate functions. Declaring one
+    /// changes no plan; it says the function returns no rows, so a call to it in a
+    /// select list is not [`Built::unknown_functions`]'. Names match as
+    /// [`Reading::volatile_functions`] do.
+    pub scalar_functions: BTreeSet<String>,
+    /// The schema the project's models are built in (`analytics`), when it says. A
+    /// table named with a schema (`elsewhere.stg_orders`, `db.elsewhere.stg_orders`)
+    /// whose schema is another is then no model, whatever its last name: it resolves
+    /// as a source, or as a table outside the project. A name without a schema, and
+    /// every name in a project that declares none, resolves by its last name, as a
+    /// warehouse's search path may find a model under it. Schemas compare in any case,
+    /// so only one that is surely another counts: `Analytics.stg_orders` is still the
+    /// model. An empty name declares nothing.
+    pub schema: Option<String>,
 }
 
 impl Reading {
-    /// Names read as `folding` reads them, with no function declared volatile.
+    /// Names read as `folding` reads them, with no warehouse said and no function
+    /// declared.
     pub fn new(folding: Folding) -> Self {
         Reading {
             folding,
+            warehouse: None,
             volatile_functions: BTreeSet::new(),
             set_returning_functions: BTreeSet::new(),
+            scalar_functions: BTreeSet::new(),
+            schema: None,
+        }
+    }
+
+    /// Names and built-in functions read as `warehouse` reads them
+    /// ([`Reading::warehouse`]), with no function declared.
+    pub fn of_warehouse(warehouse: Warehouse) -> Self {
+        Reading {
+            warehouse: Some(warehouse),
+            ..Reading::new(warehouse.folding())
         }
     }
 
@@ -618,6 +747,41 @@ impl Reading {
             .extend(names.into_iter().map(Into::into));
         self
     }
+
+    /// The same reading, with `names` declared to return one value too
+    /// ([`Reading::scalar_functions`]).
+    pub fn with_scalar_functions<S: Into<String>>(
+        mut self,
+        names: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.scalar_functions
+            .extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// The same reading, with its models built in `schema` ([`Reading::schema`]).
+    pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
+        self.schema = Some(schema.into());
+        self
+    }
+
+    /// Whether `name` names a schema, and one other than the models' (see
+    /// [`Reading::schema`]): then it is no model.
+    pub fn in_another_schema(&self, name: &ObjectName) -> bool {
+        in_another_schema(name, self.schema.as_deref())
+    }
+}
+
+/// [`Reading::in_another_schema`], for a declared `schema`.
+fn in_another_schema(name: &ObjectName, schema: Option<&str>) -> bool {
+    let schema = match schema.map(str::trim) {
+        Some(schema) if !schema.is_empty() => schema,
+        _ => return false,
+    };
+    match name.0.as_slice() {
+        [.., qualifier, _] => qualifier.value.to_lowercase() != schema.to_lowercase(),
+        _ => false,
+    }
 }
 
 impl From<Folding> for Reading {
@@ -636,22 +800,83 @@ impl From<&Reading> for Reading {
 /// lowercased.
 #[derive(Default)]
 struct Declared {
+    /// The project's warehouse ([`Reading::warehouse`]): which functions are built in.
+    warehouse: Option<Warehouse>,
     volatile: BTreeSet<String>,
     rows: SetReturning,
+    scalar: BTreeSet<String>,
+    /// The models' schema ([`Reading::schema`]).
+    schema: Option<String>,
+    /// The sources declared under a schema (`elsewhere.stg_orders`), by that name in
+    /// lower case. Only a table in another schema than the models' is looked up here.
+    qualified: BTreeMap<String, String>,
 }
 
 impl Declared {
     fn of(reading: &Reading) -> Self {
         Declared {
+            warehouse: reading.warehouse,
             volatile: last_names(&reading.volatile_functions),
             rows: SetReturning::of(reading),
+            scalar: last_names(&reading.scalar_functions),
+            schema: reading.schema.clone(),
+            qualified: BTreeMap::new(),
         }
+    }
+
+    /// The same, with `sources`' names that carry a schema. Kept only when a schema is
+    /// declared, since nothing else looks them up.
+    fn with_sources(mut self, sources: &Catalog) -> Self {
+        if self.schema.is_some() {
+            self.qualified = sources
+                .keys()
+                .filter(|name| name.contains('.'))
+                .map(|name| (name.to_lowercase(), name.clone()))
+                .collect();
+        }
+        self
+    }
+
+    /// Whether `name` is in a schema other than the models': [`Reading::schema`].
+    fn elsewhere(&self, name: &ObjectName) -> bool {
+        in_another_schema(name, self.schema.as_deref())
+    }
+
+    /// The source declared as `name`'s schema and last name (`elsewhere.stg_orders`),
+    /// compared in any case: a table in another schema may be declared so, where a
+    /// model takes its last name.
+    fn qualified_source(&self, name: &ObjectName) -> Option<&String> {
+        let [.., schema, table] = name.0.as_slice() else {
+            return None;
+        };
+        if self.qualified.is_empty() {
+            return None;
+        }
+        self.qualified
+            .get(&format!("{}.{}", schema.value, table.value).to_lowercase())
     }
 
     /// Whether a function whose last name is `name` is one the project declared
     /// volatile.
     fn volatile(&self, name: &str) -> bool {
         !self.volatile.is_empty() && self.volatile.contains(&name.to_lowercase())
+    }
+
+    /// Whether Freshet knows whether a call to `name` returns rows: it is to a built-in
+    /// of the project's warehouse ([`is_builtin_call`]), set-returning (built in or
+    /// declared, under any schema), Oracle's `DBMS_RANDOM`, or declared scalar.
+    /// Declaring it volatile says nothing about its rows.
+    fn knows(&self, name: &ObjectName) -> bool {
+        let Some(last) = name.0.last() else {
+            return true;
+        };
+        is_builtin_call(name, self.warehouse)
+            || self.rows.contains(&last.value)
+            || (!self.scalar.is_empty() && self.scalar.contains(&last.value.to_lowercase()))
+            || name
+                .0
+                .iter()
+                .any(|part| part.value.eq_ignore_ascii_case("dbms_random"))
     }
 }
 
@@ -907,13 +1132,16 @@ fn parse_single_query(sql: &str) -> Result<Query> {
 /// rebuild).
 #[cfg(test)]
 fn referenced_models(query: &Query, known_models: &BTreeSet<String>) -> Vec<String> {
-    referenced_models_in(query, known_models, &Fold::scan(Folding::AsWritten))
+    referenced_models_in(query, known_models, &Fold::scan(Folding::AsWritten), None)
 }
 
+/// The models `query` reads: each table named by a model's name, but one a CTE shadows
+/// or, where the project declares its models' `schema`, one in another schema.
 fn referenced_models_in(
     query: &Query,
     known_models: &BTreeSet<String>,
     folded: &Fold,
+    schema: Option<&str>,
 ) -> Vec<String> {
     let mut found: BTreeSet<String> = BTreeSet::new();
     let mut visit = |node: &dyn VisitRelations, shadow: &[&Ident]| {
@@ -922,6 +1150,9 @@ fn referenced_models_in(
                 if shadow.iter().any(|cte| same_ident(cte, single)) {
                     return;
                 }
+            }
+            if in_another_schema(name, schema) {
+                return;
             }
             if let Some(last) = name.0.last() {
                 found.extend(folded.resolve(known_models, last));
@@ -2106,16 +2337,31 @@ fn add_table_factor<'q>(
                     None => rel,
                 }),
                 None => {
-                    let models = cx.models_folded.resolve(cx.models, last);
-                    let tables = cx.catalog_folded.resolve(cx.catalog, last);
+                    // In another schema than the models' it is no model: a source, or a
+                    // table outside the project, named as written so that no model's
+                    // name stands for it.
+                    let elsewhere = cx.declared.elsewhere(name);
+                    let models = match elsewhere {
+                        true => Vec::new(),
+                        false => cx.models_folded.resolve(cx.models, last),
+                    };
+                    let mut tables = cx.catalog_folded.resolve(cx.catalog, last);
+                    if elsewhere {
+                        tables.retain(|t| !cx.models.contains(t));
+                        if let Some(source) = cx.declared.qualified_source(name) {
+                            tables = vec![source.clone()];
+                        }
+                    }
                     // Two models that differ only in case, both matching an unquoted
                     // name: whichever it reads, lineage cannot say.
                     let ambiguous = models.len() > 1 || (models.is_empty() && tables.len() > 1);
-                    let name = models
-                        .first()
-                        .or(tables.first())
-                        .cloned()
-                        .unwrap_or_else(|| last.value.clone());
+                    let name =
+                        models.first().or(tables.first()).cloned().unwrap_or_else(
+                            || match elsewhere {
+                                true => name.to_string(),
+                                false => last.value.clone(),
+                            },
+                        );
                     // An empty list declares a *source* without its columns. A model's
                     // list is the planner's own reading, and an empty one (a VALUES body)
                     // is known to be empty, as it always was.
@@ -2529,6 +2775,67 @@ const SET_RETURNING: &[&str] = &[
     "json_to_recordset",
     "jsonb_to_recordset",
     "jsonb_path_query",
+    "jsonb_path_query_tz",
+    // PostgreSQL's text search parsers and its catalog's and server's own: every
+    // function `pg_proc` says returns a set is here (the live oracle checks).
+    "ts_debug",
+    "ts_parse",
+    "ts_stat",
+    "ts_token_type",
+    "aclexplode",
+    "txid_snapshot_xip",
+    "pg_available_extension_versions",
+    "pg_available_extensions",
+    "pg_config",
+    "pg_cursor",
+    "pg_event_trigger_ddl_commands",
+    "pg_event_trigger_dropped_objects",
+    "pg_extension_update_paths",
+    "pg_get_backend_memory_contexts",
+    "pg_get_catalog_foreign_keys",
+    "pg_get_keywords",
+    "pg_get_multixact_members",
+    "pg_get_publication_tables",
+    "pg_get_replication_slots",
+    "pg_get_shmem_allocations",
+    "pg_get_wal_resource_managers",
+    "pg_hba_file_rules",
+    "pg_ident_file_mappings",
+    "pg_listening_channels",
+    "pg_lock_status",
+    "pg_logical_slot_get_binary_changes",
+    "pg_logical_slot_get_changes",
+    "pg_logical_slot_peek_binary_changes",
+    "pg_logical_slot_peek_changes",
+    "pg_ls_archive_statusdir",
+    "pg_ls_dir",
+    "pg_ls_logdir",
+    "pg_ls_logicalmapdir",
+    "pg_ls_logicalsnapdir",
+    "pg_ls_replslotdir",
+    "pg_ls_tmpdir",
+    "pg_ls_waldir",
+    "pg_mcv_list_items",
+    "pg_options_to_table",
+    "pg_partition_ancestors",
+    "pg_partition_tree",
+    "pg_prepared_statement",
+    "pg_prepared_xact",
+    "pg_show_all_file_settings",
+    "pg_show_all_settings",
+    "pg_show_replication_origin_status",
+    "pg_snapshot_xip",
+    "pg_stat_get_activity",
+    "pg_stat_get_backend_idset",
+    "pg_stat_get_io",
+    "pg_stat_get_progress_info",
+    "pg_stat_get_recovery_prefetch",
+    "pg_stat_get_slru",
+    "pg_stat_get_subscription",
+    "pg_stat_get_wal_senders",
+    "pg_tablespace_databases",
+    "pg_timezone_abbrevs",
+    "pg_timezone_names",
     "explode",
     "explode_outer",
     "posexplode",
@@ -2603,6 +2910,324 @@ const AGGREGATES: &[&str] = &[
 /// Whether `name` (a function's last identifier, any case) is a known aggregate.
 pub fn is_aggregate_function(name: &str) -> bool {
     AGGREGATES.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// Built-in functions that return one value (scalar, aggregate, window), as lists of
+/// whitespace-separated names, `#` to the end of a line a comment. SQL's own syntax
+/// the parser reads as calls, which every warehouse has.
+const SQL_NAMES: &str = include_str!("functions/sql.names");
+/// PostgreSQL's: `pg_proc`'s, which the live oracle checks. The others are from each
+/// warehouse's reference.
+const POSTGRES_NAMES: &str = include_str!("functions/postgres.names");
+/// The functions of PostgreSQL's common extensions, which live in whichever schema an
+/// extension was installed in.
+const POSTGRES_EXTENSION_NAMES: &str = include_str!("functions/postgres_extensions.names");
+/// Redshift's beyond PostgreSQL's.
+const REDSHIFT_NAMES: &str = include_str!("functions/redshift.names");
+const SNOWFLAKE_NAMES: &str = include_str!("functions/snowflake.names");
+const BIGQUERY_NAMES: &str = include_str!("functions/bigquery.names");
+const DATABRICKS_NAMES: &str = include_str!("functions/databricks.names");
+
+/// BigQuery's function namespaces: `SAFE.` before any function, and the families
+/// called by a dotted name (`NET.HOST`, `HLL_COUNT.MERGE`, `KEYS.NEW_KEYSET`,
+/// `AEAD.DECRYPT_STRING`).
+const BIGQUERY_NAMESPACES: &[&str] = &["safe", "net", "hll_count", "keys", "aead"];
+
+impl Warehouse {
+    /// The lists of its built-in functions that return one value, beside SQL's own:
+    /// Redshift has PostgreSQL's and the ones it adds; PostgreSQL its common
+    /// extensions'.
+    fn lists(self) -> &'static [&'static str] {
+        match self {
+            Warehouse::Postgres => &[POSTGRES_NAMES, POSTGRES_EXTENSION_NAMES],
+            Warehouse::Redshift => &[POSTGRES_NAMES, REDSHIFT_NAMES],
+            Warehouse::Snowflake => &[SNOWFLAKE_NAMES],
+            Warehouse::BigQuery => &[BIGQUERY_NAMES],
+            Warehouse::Databricks => &[DATABRICKS_NAMES],
+        }
+    }
+
+    /// Whether `name` (a function's last identifier, any case) is a function this
+    /// warehouse has built in, or SQL's own syntax for one: in its lists, or in the
+    /// set-returning, aggregate and volatile ones, which every warehouse shares since
+    /// each is short and spells the warehouses' names alike. A call to any other in a
+    /// select list is one Freshet reads as returning one value without knowing it does
+    /// ([`UnknownFunction`]).
+    pub fn is_builtin_function(self, name: &str) -> bool {
+        contains_name(builtin_names(Some(self)), name)
+    }
+
+    /// Whether a call qualified by `qualifiers` (every part of its name but the last)
+    /// can be to one of its built-ins: whether they name where it keeps them.
+    /// PostgreSQL's and Redshift's are in `pg_catalog` (in any database, which can only
+    /// be the one connected to), Snowflake's under its `SNOWFLAKE` database
+    /// (`SNOWFLAKE.CORTEX.COMPLETE`), which no account can make. Elsewhere the whole name
+    /// must be the system's, since a project can name its own schema alike: BigQuery's
+    /// are under its namespaces alone ([`BIGQUERY_NAMESPACES`]: `NET.HOST`,
+    /// `SAFE.NET.HOST`), where `myproject.net.lower` is a UDF in a dataset named `net`;
+    /// Databricks' are in `system.builtin`, where `main.builtin.abs` is a catalog's own
+    /// schema. Any other schema is one a project made, and a function in it is the
+    /// project's, whatever its name.
+    fn keeps_builtins_under(self, qualifiers: &[Ident]) -> bool {
+        let is =
+            |part: &Ident, names: &[&str]| names.iter().any(|n| part.value.eq_ignore_ascii_case(n));
+        match (self, qualifiers) {
+            (Warehouse::Postgres | Warehouse::Redshift, [.., schema]) => {
+                is(schema, &["pg_catalog"])
+            }
+            (Warehouse::Snowflake, [database, ..]) => is(database, &["snowflake"]),
+            (Warehouse::BigQuery, [_, ..]) => qualifiers.iter().all(|q| is(q, BIGQUERY_NAMESPACES)),
+            (Warehouse::Databricks, [catalog, schema]) => {
+                is(catalog, &["system"]) && is(schema, &["builtin"])
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The names `lists` hold, in the lists' syntax.
+fn listed(lists: &[&'static str]) -> Vec<&'static str> {
+    lists
+        .iter()
+        .flat_map(|list| {
+            list.lines()
+                .flat_map(|line| line.split('#').next().unwrap_or("").split_whitespace())
+        })
+        .collect()
+}
+
+/// Every built-in name of `warehouse`, or of every warehouse Freshet reads for `None`,
+/// lowercased and sorted: SQL's list, the warehouse's own, and the shared
+/// set-returning, aggregate and volatile lists. Made on first use.
+fn builtin_names(warehouse: Option<Warehouse>) -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<Vec<&'static str>>> = std::sync::OnceLock::new();
+    let tables = NAMES.get_or_init(|| {
+        let shared = SET_RETURNING
+            .iter()
+            .chain(AGGREGATES)
+            .chain(VOLATILE)
+            .chain(VOLATILE_WITH_ARGUMENTS.iter().map(|(n, _)| n))
+            .chain(VOLATILE_WORDS)
+            .copied();
+        let of = |warehouses: &[Warehouse]| {
+            let own = warehouses.iter().flat_map(|w| w.lists().iter().copied());
+            let mut names = listed(&std::iter::once(SQL_NAMES).chain(own).collect::<Vec<_>>());
+            names.extend(shared.clone());
+            names.sort_unstable();
+            names.dedup();
+            names
+        };
+        std::iter::once(of(&Warehouse::ALL))
+            .chain(Warehouse::ALL.iter().map(|w| of(std::slice::from_ref(w))))
+            .collect()
+    });
+    match warehouse {
+        None => &tables[0],
+        Some(w) => &tables[1 + Warehouse::ALL.iter().position(|a| *a == w).unwrap_or(0)],
+    }
+}
+
+/// The functions of PostgreSQL's common extensions, lowercased and sorted.
+fn extension_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names = listed(&[POSTGRES_EXTENSION_NAMES]);
+        names.sort_unstable();
+        names.dedup();
+        names
+    })
+}
+
+/// Whether the sorted, lowercased `names` hold `name` in any case.
+fn contains_name(names: &[&str], name: &str) -> bool {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        names
+            .binary_search(&name.to_ascii_lowercase().as_str())
+            .is_ok()
+    } else {
+        names.binary_search(&name).is_ok()
+    }
+}
+
+/// Whether `name` (a function's last identifier, any case) is a built-in function of
+/// any warehouse Freshet reads (`postgres`, `redshift`, `snowflake`, `bigquery`,
+/// `databricks`, and PostgreSQL's common extensions) or SQL's own syntax for one:
+/// whether it returns rows ([`is_set_returning_function`]) or one value. What a build
+/// that does not say its warehouse counts as built in; [`Warehouse::is_builtin_function`]
+/// answers for one warehouse.
+pub fn is_builtin_function(name: &str) -> bool {
+    contains_name(builtin_names(None), name)
+}
+
+/// Whether a call to `name` is to a function `warehouse` has built in, or, for `None`,
+/// one of a warehouse Freshet reads. Called by its name alone, it is if the warehouse
+/// has one of that name ([`Warehouse::is_builtin_function`]), since an unqualified
+/// call finds a built-in first. Called with a schema, it is only if the schema is
+/// where the warehouse keeps that function ([`Warehouse::keeps_builtins_under`]):
+/// `pg_catalog.lower(x)` is PostgreSQL's, `analytics.lower(x)` the project's own. A
+/// function of a PostgreSQL extension is built in under any schema on PostgreSQL,
+/// since an extension's functions are in the schema it was installed in.
+fn is_builtin_call(name: &ObjectName, warehouse: Option<Warehouse>) -> bool {
+    let Some((last, qualifiers)) = name.0.split_last() else {
+        return true;
+    };
+    if qualifiers.is_empty() {
+        return contains_name(builtin_names(warehouse), &last.value);
+    }
+    let under =
+        |w: Warehouse| w.keeps_builtins_under(qualifiers) && w.is_builtin_function(&last.value);
+    let extension = matches!(warehouse, None | Some(Warehouse::Postgres))
+        && contains_name(extension_names(), &last.value);
+    extension
+        || match warehouse {
+            Some(w) => under(w),
+            None => Warehouse::ALL.into_iter().any(under),
+        }
+}
+
+/// A call, in a select list, to a function Freshet does not know: not built in and not
+/// one the project declares set-returning or scalar ([`Reading`]). Freshet reads it as
+/// returning one value, as a scalar function does. If it returns rows, the rows of its
+/// SELECT depend on what it reads, and a plan can leave out a model whose rows it
+/// changed.
+///
+/// Built in means the project's warehouse has it ([`Reading::warehouse`],
+/// [`Warehouse::is_builtin_function`]), or any warehouse Freshet reads does when the
+/// project does not say which ([`is_builtin_function`]). A call with a schema is to a
+/// built-in only when the schema is where the warehouse keeps that function:
+/// `pg_catalog.lower(x)` is, `analytics.lower(x)` is the project's own and reported.
+///
+/// A call that is an aggregate or a window function (`OVER`, `FILTER`, `WITHIN GROUP`,
+/// `DISTINCT`), or sits inside one's arguments, is never reported: neither returns
+/// rows, nor can a warehouse call one inside the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownFunction {
+    pub model: String,
+    /// As the SQL calls it, qualified or not.
+    pub function: String,
+}
+
+impl std::fmt::Display for UnknownFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model `{}` calls `{}` in a select list, a function Freshet does not know, \
+             and reads it as returning one value",
+            self.model, self.function
+        )
+    }
+}
+
+/// Each function `query`, model `name`'s, calls in a select list that `declared` does
+/// not know, once each, in the order the SQL first calls it.
+fn unknown_calls_in(
+    name: &str,
+    query: &Query,
+    declared: &Declared,
+    found: &mut Vec<UnknownFunction>,
+) {
+    /// Visits every query in the model, and each SELECT's list in its body.
+    struct Lists<'a> {
+        declared: &'a Declared,
+        calls: Vec<String>,
+    }
+    impl Lists<'_> {
+        fn body(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &select.projection {
+                        if let SelectItem::UnnamedExpr(expr)
+                        | SelectItem::ExprWithAlias { expr, .. } = item
+                        {
+                            let mut calls = Calls {
+                                declared: self.declared,
+                                calls: &mut self.calls,
+                                depth: 0,
+                                aggregates: 0,
+                            };
+                            let _ = expr.visit(&mut calls);
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.body(left);
+                    self.body(right);
+                }
+                // A parenthesized query is visited as a query of its own.
+                _ => {}
+            }
+        }
+    }
+    impl Visitor for Lists<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.body(&query.body);
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Visits one select-list item: its calls outside the queries it holds, which are
+    /// [`Lists`]'s, and outside an aggregate's arguments.
+    struct Calls<'a, 'c> {
+        declared: &'a Declared,
+        calls: &'c mut Vec<String>,
+        depth: usize,
+        aggregates: usize,
+    }
+    fn aggregates(f: &Function) -> bool {
+        let distinct =
+            matches!(&f.args, FunctionArguments::List(list) if list.duplicate_treatment.is_some());
+        f.over.is_some()
+            || f.filter.is_some()
+            || !f.within_group.is_empty()
+            || distinct
+            || f.name
+                .0
+                .last()
+                .is_some_and(|n| is_aggregate_function(&n.value))
+    }
+    impl Visitor for Calls<'_, '_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let (0, Expr::Function(f)) = (self.depth, expr) {
+                if aggregates(f) {
+                    self.aggregates += 1;
+                } else if self.aggregates == 0 && !self.declared.knows(&f.name) {
+                    let written = f.name.to_string();
+                    if !self.calls.contains(&written) {
+                        self.calls.push(written);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let (0, Expr::Function(f)) = (self.depth, expr) {
+                if aggregates(f) {
+                    self.aggregates -= 1;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut lists = Lists {
+        declared,
+        calls: Vec::new(),
+    };
+    let _ = query.visit(&mut lists);
+    found.extend(lists.calls.into_iter().map(|function| UnknownFunction {
+        model: name.to_string(),
+        function,
+    }));
 }
 
 /// Volatile functions: called again with the same arguments, they can return another

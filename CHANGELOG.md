@@ -6,6 +6,193 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-21
+
+A fingerprint Freshet writes itself, and fewer rebuilds after an edit. A model's
+fingerprint now hashes its parsed query in bytes Freshet spells (`AstV3`), not the
+parser's debug text, so the parser can be upgraded in 0.6 without a model looking
+edited. A plan names a function Freshet does not know, `project.json` can name the
+models' schema, the column proof reads column lists and renamed computed columns, and
+the daemon plans from and commits to hosted state. On the adversarial corpus, now 37
+edits whose right plans PostgreSQL confirms, every planner rebuilds 4 models beyond the
+66 that must (0.4: 8, and 6 for the dbt reading), and none leaves one out. A
+one-model edit at 100,000 models plans 13% faster than on 0.4.1 and 15% faster than
+on 0.3.1, on one host (5.43 s against 6.22 s, and 5.02 s against 5.89 s; medians of
+ten, in rotated rounds).
+
+**Upgrading from 0.4.** Nothing rebuilds because of the upgrade. The first plan over a
+state 0.4 committed re-keys each model's fingerprint and makes its column shape again,
+which takes longer that once (9.3 s at 100,000 models, where a steady plan takes
+4.6 s), and committing it writes the bytes a fresh commit writes. That was checked
+from 0.4.1, 0.4.0 and 0.3.1, on a generated project of 100,000 models and on each of
+the corpus's projects the older release can read. **Commit a plan under 0.5 before
+moving to 0.6**, even one that rebuilds nothing: 0.6 upgrades the parser and cannot
+compute the fingerprints 0.4 wrote, so a state last committed by 0.4 rebuilds every
+model once there. Going back to 0.4 rebuilds every parsed model once, since 0.4
+cannot compute `AstV3`. A `planner-embed/10` or `/11` request is a valid `/12`
+request, since every revision only adds. `freshet-airflow` and `freshet-dagster` 0.5
+need `freshet-plan` 0.5, so upgrade the Python packages together. Rust embedders:
+`freshet_sql::undeclared_in`, `freshet_embed::reading_of` and
+`freshet_core::BackfillPlan` changed, and the hosted-state client moved into
+`freshet-state-server` (Changed, below).
+
+### Added
+- **The plan names a function Freshet does not know (`planner-embed/12`).** Freshet
+  reads a call in a select list as returning one value unless it knows otherwise. If
+  the function in fact returns rows, every other column of that select reads what it
+  reads, and a plan could leave out a model those rows change. A call to a function
+  that is neither a built-in of the project's warehouse (PostgreSQL's own, checked
+  against `pg_proc` by the oracle, and its common extensions; Redshift's with
+  PostgreSQL's; Snowflake's; BigQuery's; Databricks') nor declared is now a warning:
+  `code: "unknown_function"`, naming it in the new `function` field (its `table` is
+  empty and its `candidates` are `[]`). Another warehouse's built-in counts for
+  nothing (`split(x, ',')` on PostgreSQL is the project's own), and one called with a
+  schema counts only where its warehouse keeps it (`pg_catalog.lower`, BigQuery's
+  `SAFE.` and `NET.`): `analytics.lower(x)` is the project's own, whatever its name. A
+  project that names no warehouse counts every warehouse's. Redshift's spatial
+  functions, Databricks' `ST_` functions and `iff`, and Snowflake's
+  `REGEXP_EXTRACT_ALL` and `ST_ASBINARY` are in their warehouses' lists. Declare it in
+  `set_returning_functions` if it returns rows, or in the new `scalar_functions`
+  (`project.json`, the wire, the daemon's reload) if it returns one value, and the
+  warning goes. `--strict-refs` does not refuse it: a project's own scalar function is
+  common. Every command that loads a project prints it, and so do the daemon, the
+  bindings, `freshet-plan` (`PlanWarning.function`) and the Python SDK
+  (`UnknownFunctionWarning`, its own class); dagron-state holds the plan for a person,
+  as it holds any warning. The corpus case `rows_made_by_a_project_function` plans
+  with the warning, and declared, plans what PostgreSQL confirms.
+- **`project.json` can name the models' schema (`schema`, `planner-embed/12`).** A
+  table resolved by its last name, so `elsewhere.stg_orders`, another schema's table,
+  read as the model `stg_orders`, and its reader rebuilt with it. Once `project.json`
+  says `"schema": "analytics"`, a name qualified with another schema is no model, and
+  `sources.json` can declare it under its schema (`"elsewhere.stg_orders": […]`).
+  Schemas compare in any case, so only a schema that is surely another counts. A name
+  without a schema, and every name in a project that names none, resolves as before.
+  An empty `schema` is refused. The wire, the daemon's reload (and its answer, which
+  names it back), `--watch`, the browser app and the Python SDK (`reload(schema=…)`,
+  `load_schema`) carry it. The dbt reading needs none: dbt draws a model's edges from
+  its `ref()` calls, so a table named as written was never an edge.
+- **The column proof reads a derived table's or a CTE's column list.** In `from (select
+  …) as m(a, b)` the list names the items under it by position, as lineage already
+  read it; the proof now does too, so an edit to one of those items narrows to its own
+  column.
+- **The column proof reads a computed column renamed.** `shapes` now keeps, beside
+  each item's expression digest, the names an item has where it is not a plain column
+  passed through. A column whose expression is unchanged under a new name reads as
+  renamed, and what reads it follows it, where before every column of the model
+  counted as changed. The engine and the funnel now plan `computed_column_renamed` as
+  dbt does.
+- **A plan shows itself in a notebook.** In `freshet-plan`, a Jupyter cell whose value
+  is a `Plan` (`parse_plan(plan_dict(request))`) shows a table: each model in plan
+  order, why it is in the plan, how much of it rebuilds, what it writes and what it
+  waits for, with a cold plan, the planner's warnings and any widened write said under
+  it, in `freshet_plan.explain`'s words. Every name and message is escaped. `Plan.rows()`
+  is the same plan as one plain dict per model, for `pandas.DataFrame(plan.rows())`.
+  The package still depends on nothing.
+- **`freshet-serve --state URL`: the daemon starts from and commits to hosted state.**
+  Point it at a `freshet-state-server` state, the URL `freshet --state` takes, with the
+  token in `FRESHET_STATE_TOKEN`, and a restarted, rescheduled or rolled-out daemon
+  plans warm. Before each plan it asks the state's version, and plans against another
+  writer's commit when there is one. A `commit` lands only if the state is still at the
+  version its plan was computed against, and is otherwise refused (`state moved: …;
+  re-plan`), never written over the other writer's. A commit the server could not be
+  reached for stays staged for a retry; one with nothing new to write writes nothing.
+  The `committed` answer carries `state_version`, and the revision its plan was checked
+  against, also when a reload landed while the store was writing. Library users get the same through
+  `ProjectCache::with_store` and the `StateStore` trait; the `hosted` feature (on with
+  `http`) implements it.
+- **Each model names every column the plan moves (`planner-embed/11`).** A model's
+  reason names one cause, so with two changes reaching `customer_features` its reason
+  named `region` and not `ltv`. Each planned model now carries `changed_columns`, the
+  union from every change that reaches it (what changed in a model that changed
+  itself), and `owed: true` when the partition ledger owes it partitions. Additive:
+  readers of `/10` ignore both. `freshet-plan` reads them into `PlanModel`, its rows and
+  its notebook table; `freshet_core::columns_reached` is the rule the planner walks.
+- **The Python SDK sends the daemon's bearer token.** `freshet_sdk.Client(base_url,
+  token=…)`, or `FRESHET_SERVE_TOKEN` in the environment, adds `Authorization: Bearer
+  …` to every request, so the SDK reaches a daemon started with a token (which
+  `deploy/kubernetes/serve` always is). The token goes to whatever `base_url` the
+  client is given; pass `token=""` for a daemon that should not receive it.
+- **`freshet-serve --port 0` takes a free port and names it** on its startup line; the
+  daemon now binds before it announces.
+
+### Changed
+- **Fingerprints hash the parsed query in bytes Freshet spells (`AstV3`).** Until now
+  the fingerprint of a model's SQL hashed `sqlparser`'s tree as Rust's derived `Debug`
+  prints it (`AstV2`). Neither Freshet nor the parser promises to keep that output, and
+  from `sqlparser` 0.53 it holds every identifier's position in the SQL, so upgrading
+  the parser would have made every model look edited. `AstV3` writes the same tree,
+  folded and without redundant parentheses, in an encoding of Freshet's own: each enum
+  value is its variant's name as text, then its fields; lists carry their length;
+  strings end in `0xff`. Two models share an `AstV3` value exactly when they shared an
+  `AstV2` one, which a test holds over every query the planner's tests use, every
+  corpus model and their cosmetic variants, under every folding. A query whose body is
+  DML, or that holds ClickHouse's `NESTED` type, is fingerprinted as its text
+  (`TextV2`), which rebuilds it on any edit. **Upgrading rebuilds nothing:** the first
+  plan over a state 0.4 committed re-keys each model (about 1.9 s more at 100,000
+  models, until a plan is committed), and the commit writes `AstV3`; the daemon
+  re-keys as `freshet plan` does. Upgrade through 0.5, and commit a plan under it even
+  when it rebuilds nothing: 0.6 moves the parser and cannot compute `AstV2`. Such a
+  plan changes fingerprints, so `freshet submit --with-next-state` sends it, with 0
+  models, to a consumer that approves each commit. A model renamed in the same plan as
+  the upgrade is rebuilt once, as a new model is. Hashing the tree is about twice as fast, and the
+  one-model edit at 100,000 models plans 7–13% faster than 0.4.1 on the same host, in
+  two runs. `AstV3`'s
+  values over every query the tests use are pinned: 3,591 spellings of 644 queries,
+  under every folding ([API.md §2b](docs/API.md#2b-frozen-formats)). So are the column
+  proof's shape digests over the same queries: 3,476 spellings of 624. The parser
+  upgrade in 0.6 must leave every one as it is.
+- **The corpus's over-rebuilds: 4 for the CLI, the bindings and the facade, and 4 for
+  dbt** (from 8 and 6), none missed. With the corpus's new case it plans 70 models
+  where 66 must rebuild, under every planner.
+- **A shape digest ends in names**: after the hashed words, `#`, then each name as
+  its length, `:` and the name (`#7:dollars`, or `#` alone). 0.5 reads a 0.4 state's
+  digests as before, and the first plan after upgrading makes each unchanged model's
+  shape again, one parse per model, so the state it commits is the one a fresh plan
+  commits. 0.4.x reads every 0.5 digest as one it cannot decode, and narrows nothing
+  for that model: it plans more after a downgrade, never less. A shape read under a
+  column list also hashes a word that says so, so the first edit after upgrading to
+  a model with one counts its every column, as an edit to a model with no shape does.
+  No fingerprint moves: upgrading rebuilds nothing.
+- `freshet_sql::undeclared_in` takes the project's reading (a `Folding` still
+  converts), so it reads the models' schema; `freshet_embed::reading_of` takes the
+  schema as a fifth argument.
+- **`freshet restate` needs `--partitions`.** Without it the command is a usage error
+  (exit 2); before, it planned each incremental model's partitions as none and priced a
+  rewrite of the whole relation at 0 CU. `freshet-embed`'s and `freshet-api`'s
+  `plan_restatement` refuse an empty list too. `a..b` is every day from `a` to `b`, as
+  for `freshet move`, and a model that declares a grain takes only keys of it, with or
+  without `--sql`: `2026-13-45` is refused rather than recorded as owed.
+- **The hosted-state client lives in `freshet-state-server`** (feature `client`, with
+  no server and no async runtime), and `freshet-cli` and `freshet-serve` both speak
+  through it. The server is that crate's default feature `server`. `freshet-cli` and
+  `freshet-serve` no longer depend on `freshet-api`, which neither used.
+- `freshet_core::BackfillPlan` gains `columns`, each planned model's moved columns; a
+  plan built by hand adds `..Default::default()`.
+
+### Fixed
+- **An owed restatement keeps its reasons on the next plan.** `freshet restate --state`
+  printed the chain (`downstream of stg_orders via [order_day,orders,revenue]`); the
+  next `freshet plan`, re-planning it from the ledger, printed `(directly changed)` for
+  every model. It now plans the owed model as directly changed with the restated
+  columns and its readers by the planner's own rule, so they keep their chain, and says
+  `(owed: an unsettled restatement)`, or `; owed` beside an edit.
+- **The daemon's restatements carry a declared window forward.** `freshet-serve`
+  restated through `freshet-api`'s identity mapping, so restating a day rebuilt a
+  3-day reader for that day alone, where the CLI rebuilt the three. It now plans as
+  the CLI does.
+- **`freshet-serve --watch` follows a mounted ConfigMap's update.** The kubelet writes
+  the new files to a hidden directory and swaps the folder's `..data` link, so no
+  watched path changed and the daemon kept the old project. The watch now wakes on that
+  swap and reads each file through its link.
+- **A closed pipe ends the CLI quietly.** `freshet plan … | head` exited 101 with a
+  panic once `head` had gone; it now ends as a Unix tool does.
+- `freshet plan --help` says `--recreate` and `--schema` need `--sql`.
+- The CI guide's `freshet-ci.sh` re-plans the newest `main` after another commit
+  landed. It re-planned the job's own checkout, which, when that commit came from a
+  later merge, rebuilt the older SQL and committed it, undoing the merge.
+- `freshet-api`'s and `freshet-state`'s crate docs no longer say the CLI plans through
+  `SqlColumnProof`, or that `freshet-state-server` is a `StateBackend`.
+
 ## [0.4.1] — 2026-12-15
 
 A plan of a large project is as fast as 0.3.1's again. Nothing else changes: plans,

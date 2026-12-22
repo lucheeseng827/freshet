@@ -228,6 +228,11 @@ about 1% more instructions, but at 100,000 the allocator's work shows. 0.4.1
 collects them at their size again, and its CLI leaves the loaded project to the OS
 at exit. On one 2.3 GHz host, in rotated rounds, the edit plans in 5.58 s on 0.4.1's
 code, where 0.4.0 takes 7.76 s and 0.3.1's code 5.95 s (medians of twenty).
+On 2026-12-21 the 0.5.0 code took 6.31 s (MAD 36 ms) on an AMD EPYC 7763 and passed
+every rule. On one host, in rotated rounds, it plans the edit in 5.43 s where 0.4.1
+takes 6.22 s, and in 5.02 s where 0.3.1's code takes 5.89 s (medians of ten, in the
+release's upgrade check). Its fingerprint hashes the parsed tree about twice as fast
+as 0.4's did.
 The run's manifest is kept with the job. Tests hold the committed runs C and D, and run B's two rungs, to the same
 rules, and the kept-trees run and run E's CLI rows to failing them. Plan *quality* is not timed, so it is not in the scheduled job: the quality
 sweep above is a test on every change.
@@ -341,23 +346,25 @@ reaches, matched by name. Without it, every column of a redefined model counts a
 changed, which is what the same planner does against a state that has no shapes. Each
 corpus case plans its edit both ways, through the JSON funnel the bindings call:
 
-| 36 cases | must rebuild | planned without the column proof | planned with it |
+| 37 cases | must rebuild | planned without the column proof | planned with it |
 |---|--:|--:|--:|
 | median per edit | 2 | 3 | 2 |
-| total | 62 | 98 | 70 |
+| total | 66 | 101 | 70 |
 
 The cases where the two plans differ:
 
 | case | models | must rebuild | without the column proof | with it |
 |---|--:|--:|--:|--:|
 | `changed_column_only_filters` | 4 | 2 | 3 | 2 |
+| `column_alias_list` | 3 | 2 | 3 | 2 |
 | `column_inserted_read_by_position` | 5 | 2 | 4 | 2 |
 | `column_renamed` | 4 | 1 | 3 | 1 |
+| `computed_column_renamed` | 4 | 1 | 3 | 1 |
 | `cte_named_after_the_model_it_reads` | 5 | 3 | 4 | 3 |
 | `cte_shadows_a_model` | 5 | 2 | 3 | 2 |
 | `integer_division_widened` | 4 | 2 | 3 | 2 |
 | `model_renamed_and_edited` | 4 | 2 | 3 | 2 |
-| `qualified_name_in_another_schema` | 5 | 2 | 4 | 3 |
+| `qualified_name_in_another_schema` | 5 | 2 | 3 | 2 |
 | `quoted_reference` | 4 | 2 | 3 | 2 |
 | `read_only_in_a_subquery` | 5 | 3 | 4 | 3 |
 | `read_through_subqueries` | 5 | 2 | 4 | 2 |
@@ -378,18 +385,18 @@ The cases where the two plans differ:
 regenerates it.
 
 **How to read it.** The median edit plans 2 models with the proof and 3 without, and
-2 is what must rebuild. Over every case, the rebuilds beyond what changes fall from 36
-to 8. The 8 left are each recorded, with the reason, in their case's `over`. The proof
+2 is what must rebuild. Over every case, the rebuilds beyond what changes fall from 35
+to 4. The 4 left are each recorded, with the reason, in their case's `over`. The proof
 only ever takes models out, and never one that must rebuild: the test fails if it adds
 one, if a model that must rebuild goes unplanned either way, or if the median or the
 total stops falling. The corpus is adversarial, not a sample: each case is an edit
 chosen because a planner could get it wrong, so these are not the savings on a typical
-project's history. In the 16 cases that plan the same both ways, the edit reaches
+project's history. In the 15 cases that plan the same both ways, the edit reaches
 nothing (a comment, whitespace), reaches every column of its model (a model renamed, a
 reference retargeted, a column that filters its model's own rows, a string its filter
-compares with, a column a set-returning call reads), moves columns that the model's only reader names by
-position, or is one the proof gives up on (a derived table's column list, a computed
-column renamed, names respelled where no warehouse is declared); each case records
+compares with, a column a set-returning call reads, rows a project's own function
+makes), moves columns that the model's only reader names by position, or is one the
+proof gives up on (names respelled where no warehouse is declared); each case records
 such a rebuild in its `over`, with the reason.
 
 **Through the core's facade.** `freshet-api`'s `BackfillPlanner`, the planner an
@@ -401,10 +408,10 @@ renames and narrows, and the facade commits its fingerprints and shapes.
 with the proof and without it, each against the snapshot that planner committed for
 `before/`:
 
-| 36 cases | must rebuild | planned without the column proof | planned with it |
+| 37 cases | must rebuild | planned without the column proof | planned with it |
 |---|--:|--:|--:|
 | median per edit | 2 | 3 | 2 |
-| total | 62 | 113 | 70 |
+| total | 66 | 116 | 70 |
 
 With the proof it plans exactly the funnel's models in every case, which the test
 checks. Without it, it fingerprints SQL text and follows no rename, so it plans 15

@@ -304,12 +304,15 @@ pub fn record_built(snap: &mut StateSnapshot, cfg: &IncrementalConfig, fallback:
 /// changed, so every column is, and seeding fewer would let column pruning skip a
 /// downstream that reads the rest. A ledger that cannot be read seeds a full rebuild.
 /// Models the project no longer has are skipped — there is nothing left to rebuild.
+///
+/// Returns the models it found owed: the ones it added (or widened) a seed for.
 pub fn recover_gaps(
     project: &Project,
     snap: &StateSnapshot,
     cap: usize,
     seed: &mut BTreeMap<String, ChangeSpec>,
-) {
+) -> BTreeSet<String> {
+    let mut owed_models = BTreeSet::new();
     for name in snap.watermarks.keys() {
         let Some(model) = project.get(name) else { continue };
         let owed = match read_watermark(snap, name) {
@@ -323,5 +326,7 @@ pub fn recover_gaps(
         });
         entry.columns.extend(model.output_columns());
         crate::merge_into(&mut entry.partitions, &owed);
+        owed_models.insert(name.clone());
     }
+    owed_models
 }

@@ -36,6 +36,8 @@ async fn daemon_with(token: Option<&str>) -> SocketAddr {
         warehouse: None,
         volatile_functions: Vec::new(),
         set_returning_functions: Vec::new(),
+        scalar_functions: Vec::new(),
+        schema: None,
     });
 
     // Bind here and hand the listener over: binding to find a free port and then

@@ -14,7 +14,7 @@ keywords = ["dagster", "backfill", "freshet", "planner", "lineage", "incremental
 # dagster and its sibling packages (dagster-webserver, dagster-graphql, the
 # integrations) to one release together; declaring dagster here would invite pip to
 # move it without them. The `dagster` extra is for a fresh environment.
-dependencies = ["freshet-plan>=0.4,<0.5"]  # freshet_plan.costs since 0.2.1
+dependencies = ["freshet-plan>=0.5,<0.6"]  # freshet_plan.costs since 0.2.1
 
 [project.optional-dependencies]
 # The release CI tests on is the floor; older ones are untested, not known broken.

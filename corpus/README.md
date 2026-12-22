@@ -37,14 +37,15 @@ freshet plan --project after --state /tmp/s.json
 
 ```json
 {
-  "edit": "stg_orders renames its computed column amount to amount_usd and revenue reads the new name, keeping its own output",
+  "edit": "stg_orders divides by 10 instead of 100 in a CTE, and its own WHERE, unedited, filters on the result",
   "must": {
-    "stg_orders": "a column is named amount_usd, not amount"
+    "stg_orders": "order 2's amount is 30 now, over 5, so the WHERE keeps it: its rows change",
+    "order_status": "it gains order 2",
+    "revenue": "it sums amount"
   },
   "over": {
     "engine": {
-      "order_status": "amount is gone, and its old name is nowhere in the query now, so the proof cannot read it back as renamed: every column of stg_orders counts as changed, and order_status reads it",
-      "revenue": "its SQL names amount_usd now; with no rename read, a fingerprint cannot tell that from a change to what it computes"
+      "customers_with_orders": "amount feeds stg_orders' own WHERE, which decides its rows, so every column of stg_orders counts as changed, and customers_with_orders reads it"
     }
   }
 }
@@ -58,16 +59,22 @@ freshet plan --project after --state /tmp/s.json
 - **`over.<planner>`**: the models that planner rebuilds although they do not
   change, each with the reason it cannot tell. It is the record of what is left to
   improve, and what makes a plan that grows visible.
-- **`warnings`**: the after plan's warnings, as `code model table`, checked for the
+- **`warnings`**: the after plan's warnings, as `code model subject`, the subject an
+  `undeclared_table`'s table or an `unknown_function`'s function, checked for the
   planners that report them. Left out when there are none.
+- **`without_declarations`**: for a case whose `project.json` declares functions,
+  what the after plan does when neither side declares them: its `warnings`, and
+  `leaves_out`, each `must` model it then misses, with the reason. Checked for the
+  planners that report warnings. It is the record of what a declaration is for: the
+  warning names the call, and declaring it is what plans what must rebuild.
 
 ## The planners
 
 | planner | test | how a case runs |
 |---|---|---|
 | `engine` | `crates/freshet-cli/tests/corpus.rs` | the `freshet` binary: `plan --commit` on `before/`, then `plan --json` on `after/` against that state, which narrows a redefined model to the columns its edit reaches with the shapes `before/`'s commit kept. The daemon fingerprints and narrows the same way. |
-| `funnel` | `crates/freshet-embed/tests/corpus.rs` | the JSON funnel the C ABI, WASM and Python bindings call: `before/` planned cold, `after/` against the `next_state` it returned, with `project.json`'s warehouse on each request. |
-| `dbt` | `crates/freshet-dbt/tests/corpus.rs` | `freshet explain`'s reading of a dbt project, from a manifest built for each side, with `project.json`'s warehouse as its adapter: the same column proof, against the previous manifest's SQL instead of a state's shapes. Each model's `depends_on` is freshet-sql's reading of its SQL, where dbt's would come from its `ref()` calls. |
+| `funnel` | `crates/freshet-embed/tests/corpus.rs` | the JSON funnel the C ABI, WASM and Python bindings call: `before/` planned cold, `after/` against the `next_state` it returned, with `project.json`'s warehouse, schema and functions on each request. |
+| `dbt` | `crates/freshet-dbt/tests/corpus.rs` | `freshet explain`'s reading of a dbt project, from a manifest built for each side, with `project.json`'s warehouse as its adapter and its schema on each model node: the same column proof, against the previous manifest's SQL instead of a state's shapes. Each model's `depends_on` is freshet-sql's reading of its SQL, with the models' schema, where dbt's would come from its `ref()` calls, which never name a table in another schema. |
 
 ## The verdicts
 
@@ -134,7 +141,7 @@ the total must be smaller with the proof than without it. The counts are pinned 
 `results/corpus-column-diff.json`, and
 [BENCHMARKS.md](../docs/BENCHMARKS.md#after-a-code-edit-what-the-column-proof-saves)
 prints them: the median edit plans 2 models with the proof and 3 without, and the
-rebuilds beyond what changes fall from 36 to 8.
+rebuilds beyond what changes fall from 35 to 4.
 
 A third test plans each edit through the core's own facade, `freshet-api`'s
 `BackfillPlanner`, given the funnel's proof (`SqlColumnProof`) and not, each against

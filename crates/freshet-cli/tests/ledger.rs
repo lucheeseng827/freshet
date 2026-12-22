@@ -77,3 +77,44 @@ fn restating_without_state_writes_nothing() {
     freshet(&["restate", "--project", dir.to_str().unwrap(), "--model", "events", "--partitions", "2026-06-20"]);
     assert!(!dir.join("state.json").exists() && !dir.join(".planner").exists());
 }
+
+fn model<'a>(resp: &'a Value, name: &str) -> &'a Value {
+    resp["models"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()
+}
+
+/// The re-plan of an owed restatement names the chain the restatement planned, marks
+/// each model owed (contract v11), and says so to a person: an owed day is not
+/// mistaken for an edited model.
+#[test]
+fn an_owed_restatement_keeps_its_reasons_on_the_next_plan() {
+    let dir = project("reasons");
+    let state = dir.join("state.json");
+    let (p, st) = (dir.to_str().unwrap(), state.to_str().unwrap());
+    freshet(&["plan", "--project", p, "--state", st, "--commit"]);
+    let restate =
+        ["restate", "--project", p, "--model", "events", "--partitions", "2026-06-20", "--state", st, "--json"];
+    let restated: Value = serde_json::from_slice(&freshet(&restate).stdout).unwrap();
+    assert_eq!(model(&restated, "events")["owed"], Value::Null, "a restatement's own plan owes nothing yet");
+
+    let replan = plan_json(p, st);
+    assert_eq!(model(&replan, "events")["reason"], "directly_changed");
+    assert_eq!(model(&replan, "rolling")["reason"], model(&restated, "rolling")["reason"], "the restatement's chain");
+    assert_eq!(model(&replan, "rolling")["reason"]["downstream"]["because_of"], "events");
+    for name in ["events", "rolling"] {
+        assert_eq!(model(&replan, name)["owed"], true, "{name} is owed");
+        assert_eq!(model(&replan, name)["changed_columns"], serde_json::json!(["dt", "n"]), "{name}: all of it");
+    }
+
+    let human = freshet(&["plan", "--project", p, "--state", st]);
+    let human = String::from_utf8(human.stdout).unwrap();
+    let line = |name: &str| human.lines().find(|l| l.trim_start().starts_with(name)).unwrap().to_string();
+    assert!(line("events ").ends_with("(owed: an unsettled restatement)"), "{human}");
+    assert!(line("rolling ").ends_with("(downstream of events via [dt,n]; owed)"), "{human}");
+
+    // Edited as well as owed: an edit, and owed besides.
+    write(&dir, "events.sql", "select dt, n + 0 as n from raw_events");
+    let human = String::from_utf8(freshet(&["plan", "--project", p, "--state", st]).stdout).unwrap();
+    let line = |name: &str| human.lines().find(|l| l.trim_start().starts_with(name)).unwrap().to_string();
+    assert!(line("events ").ends_with("(directly changed; owed)"), "{human}");
+    assert!(line("rolling ").ends_with("; owed)"), "{human}");
+}

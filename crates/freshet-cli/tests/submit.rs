@@ -520,6 +520,58 @@ fn an_up_to_date_project_submits_nothing() {
     assert!(stdout(&out).contains("nothing to backfill"), "got: {}", stdout(&out));
 }
 
+/// A state 0.4 committed holds AstV2 fingerprints, which the planner re-keys rather
+/// than rebuilds: the plan rebuilds nothing, but its commit changes every fingerprint.
+/// A consumer that holds each commit to a plan it approved (`--with-next-state`)
+/// refuses that commit unless it was sent the plan, so it is sent, with 0 models;
+/// without the flag, an empty plan still opens no socket.
+#[test]
+fn a_plan_that_only_re_keys_is_submitted_to_a_consumer_that_reviews_plans() {
+    use freshet_fingerprint::{AstFingerprinter, FingerprintScheme};
+    let dir = project("rekey");
+    let models = dir.join("models");
+    let state = dir.join("state.json");
+    let primed = freshet(&[
+        "plan",
+        "--project",
+        models.to_str().unwrap(),
+        "--state",
+        state.to_str().unwrap(),
+        "--commit",
+    ]);
+    assert!(primed.status.success(), "{}", stderr(&primed));
+    let as_0_5_writes = read_json(&state)["fingerprints"].clone();
+
+    // The project as the CLI builds it, fingerprinted as 0.4 did.
+    let sql = |name: &str| std::fs::read_to_string(models.join(format!("{name}.sql"))).unwrap();
+    let names = ["stg_orders", "dim_customer", "mart_revenue", "untouched_side"];
+    let sources = serde_json::from_str(&std::fs::read_to_string(models.join("sources.json")).unwrap()).unwrap();
+    let built: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), sql(n))).collect();
+    let project = freshet_embed::build_project_with_hints(&built, &sources, &BTreeMap::new()).unwrap();
+    let as_0_4_wrote = AstFingerprinter::with_scheme(FingerprintScheme::AstV2).fingerprint_project(&project);
+    for name in names {
+        assert_ne!(as_0_5_writes[name], as_0_4_wrote[name], "the schemes differ for {name}");
+    }
+    let mut written = read_json(&state);
+    written["fingerprints"] = serde_json::to_value(&as_0_4_wrote).unwrap();
+    std::fs::write(&state, serde_json::to_string(&written).unwrap()).unwrap();
+
+    let stub = Stub::replying(500, "Internal Server Error", "should never be asked");
+    let out = submit_to(&dir, &stub.url(), &["--command", "echo hi"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stub.requests().is_empty(), "no consumer that reviews plans: nothing to send");
+
+    let stub = Stub::replying(200, "OK", r#"{"run_id":"pln_1"}"#);
+    let out = submit_to(&dir, &stub.url(), &["--command", "echo hi", "--with-next-state"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("re-keys fingerprints"), "{}", stderr(&out));
+    let seen = stub.requests();
+    assert_eq!(seen.len(), 1, "the re-key goes to review");
+    let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+    assert_eq!(body["plan"]["models"], serde_json::json!([]), "it rebuilds nothing");
+    assert_eq!(body["plan"]["next_state"]["fingerprints"], as_0_5_writes, "what the commit will write");
+}
+
 #[test]
 fn a_successful_submit_does_not_advance_state() {
     let dir = project("nocommit");

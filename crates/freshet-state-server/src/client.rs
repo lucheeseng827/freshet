@@ -1,7 +1,8 @@
-//! The hosted-state client: `--state https://<edge>/state/v1`.
+//! The hosted-state client (feature `client`): what `freshet --state https://…` and
+//! `freshet-serve --state https://…` speak.
 //!
-//! Speaks the hosted state protocol `freshet-state-server` serves (and any server that
-//! implements the same three routes):
+//! Speaks the hosted state protocol this crate serves (and any server that implements
+//! the same three routes):
 //!
 //! | Request | Answer |
 //! |---|---|

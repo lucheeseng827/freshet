@@ -45,32 +45,70 @@ fn path(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// Commit `before`, plan `after` against it, as a deployment does.
+fn engine_plan(case: &Case, before: &Path, after: &Path, dir: &Path) -> Planned {
+    let state = dir.join("state.json");
+    ok(
+        freshet(&["plan", "--project", path(before), "--state", path(&state), "--commit"]),
+        &format!("{}: committing before/", case.name),
+    );
+    let out = ok(
+        freshet(&["plan", "--project", path(after), "--state", path(&state), "--json"]),
+        &format!("{}: planning after/", case.name),
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).expect("the plan is JSON");
+    let field = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    Planned {
+        models: plan["models"].as_array().unwrap().iter().map(|m| field(m, "name")).collect(),
+        warnings: harness::warnings_of(&plan),
+    }
+}
+
 #[test]
 fn the_engine_plans_every_case_with_all_it_must_and_no_more_than_recorded() {
     harness::run("engine", true, |case| {
         let dir = scratch(case, "engine");
-        let state = dir.join("state.json");
-        let (before, after) = (case.before(), case.after());
-        ok(
-            freshet(&["plan", "--project", path(&before), "--state", path(&state), "--commit"]),
-            &format!("{}: committing before/", case.name),
-        );
-        let out = ok(
-            freshet(&["plan", "--project", path(&after), "--state", path(&state), "--json"]),
-            &format!("{}: planning after/", case.name),
-        );
+        let planned = engine_plan(case, &case.before(), &case.after(), &dir);
         let _ = std::fs::remove_dir_all(&dir);
-        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).expect("the plan is JSON");
-        let field = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-        Planned {
-            models: plan["models"].as_array().unwrap().iter().map(|m| field(m, "name")).collect(),
-            warnings: plan["warnings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|w| harness::warning(&field(w, "code"), &field(w, "model"), &field(w, "table")))
-                .collect(),
+        planned
+    });
+}
+
+/// A copy of the project at `from` in `to`, its `project.json` naming the warehouse
+/// and the models' schema alone, or gone if it names neither: the project as it would
+/// be if it declared no function.
+fn undeclared_copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let file = entry.unwrap().path();
+        std::fs::copy(&file, to.join(file.file_name().unwrap())).unwrap();
+    }
+    let side = harness::side(from);
+    let mut settings = serde_json::Map::new();
+    for (field, value) in [("warehouse", side.warehouse), ("schema", side.schema)] {
+        if let Some(value) = value {
+            settings.insert(field.into(), value.into());
         }
+    }
+    let project = to.join("project.json");
+    if settings.is_empty() {
+        // Nothing left to say: the copied file would still declare its functions.
+        let _ = std::fs::remove_file(&project);
+    } else {
+        std::fs::write(&project, serde_json::Value::Object(settings).to_string()).unwrap();
+    }
+}
+
+#[test]
+fn without_its_declarations_the_engine_warns_of_what_it_no_longer_knows() {
+    harness::run_undeclared("engine", |case| {
+        let dir = scratch(case, "engine-undeclared");
+        let (before, after) = (dir.join("before"), dir.join("after"));
+        undeclared_copy(&case.before(), &before);
+        undeclared_copy(&case.after(), &after);
+        let planned = engine_plan(case, &before, &after, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        planned
     });
 }
 

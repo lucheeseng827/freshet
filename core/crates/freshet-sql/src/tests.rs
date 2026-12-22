@@ -902,6 +902,331 @@ fn a_build_declaring_a_set_returning_function_rebuilds_its_siblings_readers() {
     );
 }
 
+// ---- functions Freshet does not know: named, never refused ------------------
+
+fn unknown(models: &[(&str, &str)], reading: Reading) -> Vec<(String, String)> {
+    let sources = cat(&[("up", &["x", "y"])]);
+    build_project_taking(
+        &pairs(models),
+        &sources,
+        Some(Undeclared::Refuse),
+        reading,
+        |_, _| {},
+    )
+    .unwrap()
+    .unknown_functions
+    .into_iter()
+    .map(|u| (u.model, u.function))
+    .collect()
+}
+
+#[test]
+fn a_call_to_a_function_freshet_does_not_know_in_a_select_list_is_named() {
+    let models = [
+        // Built in, in any case, a warehouse's own, SQL's syntax: known.
+        (
+            "known",
+            "select upper(x), COALESCE(y, 0), iff(x > 0, 1, 0), safe_divide(x, y), \
+                   current_date, unnest(array[x]), sum(x) over (), pg_catalog.lower(x) from up",
+        ),
+        // The project's own, qualified or not, nested in another call, twice: named
+        // once each, as written, in the order first called.
+        (
+            "calls",
+            "select analytics.draw_rows(y) as d, upper(score(x)), score(y) from up",
+        ),
+        // Not in a select list: a filter, a join, a grouping key.
+        (
+            "filters",
+            "select x from up where score(x) > 0 group by bucket(y), x",
+        ),
+        // In a CTE's list, a derived table's and a scalar subquery's: each a select
+        // list of its own.
+        (
+            "nested",
+            "with s as (select x, tag(x) as t from up) \
+                    select (select label(y) from up limit 1) as l, t \
+                    from (select x, t from s) as d",
+        ),
+        // An aggregate's or a window's call, or one inside its arguments, returns no
+        // rows: not named.
+        (
+            "aggregates",
+            "select x, my_agg(y) over (partition by x), sum(score(y)), \
+                        my_count(distinct y), my_pct(0.5) within group (order by y) \
+                        from up group by x",
+        ),
+    ];
+    assert_eq!(
+        unknown(&models, Reading::new(Folding::AsWritten)),
+        [
+            ("calls".into(), "analytics.draw_rows".into()),
+            ("calls".into(), "score".into()),
+            ("nested".into(), "tag".into()),
+            ("nested".into(), "label".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_declared_function_is_known_and_a_volatile_one_is_not() {
+    let models = [(
+        "m",
+        "select draw_rows(y), score(x), shuffle_bucket(x) from up",
+    )];
+    let reading = || {
+        Reading::new(Folding::Lower)
+            .with_set_returning_functions(["analytics.draw_rows"])
+            .with_scalar_functions(["\"SCORE\""])
+            .with_volatile_functions(["shuffle_bucket"])
+    };
+    // Declared set-returning or scalar, by its last name in any case: known. Declared
+    // volatile says nothing of its rows.
+    assert_eq!(
+        unknown(&models, reading()),
+        [("m".into(), "shuffle_bucket".into())]
+    );
+    // Folded as the build folds: Snowflake's upper case names the call as it reads.
+    assert_eq!(
+        unknown(&models, Reading::new(Folding::Upper)),
+        [
+            ("m".into(), "DRAW_ROWS".into()),
+            ("m".into(), "SCORE".into()),
+            ("m".into(), "SHUFFLE_BUCKET".into()),
+        ]
+    );
+}
+
+#[test]
+fn unknown_functions_are_reported_only_when_the_build_checks_and_never_refused() {
+    let models = pairs(&[("m", "select score(x) from up")]);
+    let sources = cat(&[("up", &["x"])]);
+    let unchecked =
+        build_project_taking(&models, &sources, None, Folding::AsWritten, |_, _| {}).unwrap();
+    assert!(unchecked.unknown_functions.is_empty());
+    // Refusing undeclared tables refuses no function.
+    let refusing = build_project_with(&models, &sources, Undeclared::Refuse).unwrap();
+    assert_eq!(refusing.unknown_functions.len(), 1);
+    assert_eq!(
+        refusing.unknown_functions[0].to_string(),
+        "model `m` calls `score` in a select list, a function Freshet does not know, \
+         and reads it as returning one value"
+    );
+}
+
+#[test]
+fn unknown_functions_in_answers_as_the_build_does_for_each_model() {
+    let models = [
+        ("a", "select score(x) as s from up"),
+        ("b", "select tag(s), upper(s) from a"),
+    ];
+    let reading = Reading::new(Folding::Lower).with_scalar_functions(["tag"]);
+    let built = unknown(&models, reading.clone());
+    let checked: Vec<(&str, &str)> = models.to_vec();
+    let alone: Vec<(String, String)> = unknown_functions_in(&checked, &reading)
+        .unwrap()
+        .into_iter()
+        .map(|u| (u.model, u.function))
+        .collect();
+    assert_eq!(alone, built);
+    assert_eq!(alone, [("a".to_string(), "score".to_string())]);
+    assert!(unknown_functions_in(&[("bad", "select from")], &reading).is_err());
+}
+
+#[test]
+fn the_builtin_lists_read_case_blind_and_hold_each_warehouse() {
+    for name in [
+        "upper",
+        "UPPER",
+        "coalesce",
+        "array_cat",
+        "date_trunc",
+        "row_number",
+        "iff",
+        "div0",
+        "safe_divide",
+        "farm_fingerprint",
+        "named_struct",
+        "get_json_object",
+        "getdate",
+        "nvl",
+        "listagg",
+        "st_distance",
+        "levenshtein",
+        "explode",
+        "random",
+        "unix_timestamp",
+        "sysdate",
+        "jsonb_path_query_tz",
+    ] {
+        assert!(is_builtin_function(name), "{name} is built in");
+    }
+    for name in ["score", "draw_rows", "", "upper_case", "#"] {
+        assert!(!is_builtin_function(name), "{name} is not built in");
+    }
+    assert!(is_set_returning_function("jsonb_path_query_tz"));
+    assert!(is_set_returning_function("pg_ls_dir"));
+}
+
+#[test]
+fn a_declared_warehouse_has_only_its_own_builtins() {
+    use Warehouse::*;
+    // Each warehouse's own list, SQL's syntax, and the shared set-returning, aggregate
+    // and volatile lists; Redshift has PostgreSQL's too, PostgreSQL its extensions'.
+    let has = [
+        (
+            Postgres,
+            &[
+                "upper",
+                "COALESCE",
+                "st_distance",
+                "levenshtein",
+                "generate_series",
+                "listagg",
+                "random",
+            ][..],
+        ),
+        (
+            Redshift,
+            &[
+                "getdate",
+                "upper",
+                "jsonb_path_query_tz",
+                "explode",
+                "st_distance",
+            ],
+        ),
+        (Snowflake, &["iff", "div0", "split", "complete"]),
+        (
+            BigQuery,
+            &["safe_divide", "farm_fingerprint", "split", "st_distance"],
+        ),
+        (
+            Databricks,
+            &["named_struct", "get_json_object", "try_divide", "split"],
+        ),
+    ];
+    for (warehouse, names) in has {
+        for name in names {
+            assert!(
+                warehouse.is_builtin_function(name),
+                "{warehouse:?} has {name}"
+            );
+        }
+    }
+    // Another warehouse's built-in is no built-in here: a function of that name is the
+    // project's own.
+    let lacks = [
+        (
+            Postgres,
+            &["split", "safe_divide", "iff", "named_struct"][..],
+        ),
+        (Redshift, &["levenshtein", "split", "safe_divide"]),
+        (Snowflake, &["safe_divide", "named_struct"]),
+        (BigQuery, &["iff", "div0", "named_struct", "levenshtein"]),
+        (Databricks, &["safe_divide", "div0", "complete"]),
+    ];
+    for (warehouse, names) in lacks {
+        for name in names {
+            assert!(
+                !warehouse.is_builtin_function(name),
+                "{warehouse:?} lacks {name}"
+            );
+            assert!(is_builtin_function(name), "some warehouse has {name}");
+        }
+    }
+
+    // Through a build: unsaid, every warehouse's count; said, its own.
+    let models = [(
+        "m",
+        "select split(x, ','), safe_divide(x, y), iff(x > 0, 1, 0), upper(x), \
+                st_distance(x, y) from up",
+    )];
+    assert!(unknown(&models, Reading::new(Folding::Lower)).is_empty());
+    let on = |w| {
+        unknown(&models, Reading::of_warehouse(w))
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(on(Postgres), ["split", "safe_divide", "iff"]);
+    assert_eq!(on(Snowflake), ["SAFE_DIVIDE"]);
+    assert_eq!(on(BigQuery), ["iff"]);
+}
+
+#[test]
+fn a_call_with_a_schema_is_built_in_only_where_the_warehouse_keeps_them() {
+    use Warehouse::*;
+    let models = [(
+        "m",
+        "select pg_catalog.lower(x), analytics.split(x, ','), analytics.lower(x), \
+                extensions.uuid_generate_v4(), public.st_distance(x, y), safe.substr(x, 1), \
+                safe.net.host(x), snowflake.cortex.complete('m', x), system.builtin.abs(x), \
+                myproject.net.lower(x), main.builtin.abs(x), analytics.unnest(y) from up",
+    )];
+    let unknown_on = |reading: Reading| -> Vec<String> {
+        unknown(&models, reading)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect()
+    };
+    // PostgreSQL keeps its own in pg_catalog, and an extension's are wherever it was
+    // installed. A set-returning name returns rows under any schema.
+    assert_eq!(
+        unknown_on(Reading::of_warehouse(Postgres)),
+        [
+            "analytics.split",
+            "analytics.lower",
+            "safe.substr",
+            "safe.net.host",
+            "snowflake.cortex.complete",
+            "system.builtin.abs",
+            "myproject.net.lower",
+            "main.builtin.abs",
+        ]
+    );
+    // BigQuery under its namespaces, named in full: `myproject.net` is a project's
+    // dataset of that name. An extension is PostgreSQL's alone.
+    assert_eq!(
+        unknown_on(Reading::of_warehouse(BigQuery)),
+        [
+            "pg_catalog.lower",
+            "analytics.split",
+            "analytics.lower",
+            "extensions.uuid_generate_v4",
+            "public.st_distance",
+            "snowflake.cortex.complete",
+            "system.builtin.abs",
+            "myproject.net.lower",
+            "main.builtin.abs",
+        ]
+    );
+    // Snowflake under its SNOWFLAKE database, Databricks in system.builtin, named in
+    // full: `main.builtin` is a catalog's schema of that name.
+    assert!(!unknown_on(Reading::of_warehouse(Snowflake))
+        .contains(&"SNOWFLAKE.CORTEX.COMPLETE".to_string()));
+    let databricks = unknown_on(Reading::of_warehouse(Databricks));
+    assert!(!databricks.contains(&"system.builtin.abs".to_string()));
+    assert!(databricks.contains(&"main.builtin.abs".to_string()));
+    // Unsaid: wherever any warehouse keeps it. A schema the project made is still its
+    // own, whatever the function's name.
+    assert_eq!(
+        unknown_on(Reading::new(Folding::AsWritten)),
+        [
+            "analytics.split",
+            "analytics.lower",
+            "myproject.net.lower",
+            "main.builtin.abs"
+        ]
+    );
+    // Declared, it is known under any schema.
+    assert!(
+        unknown_on(Reading::of_warehouse(Postgres).with_scalar_functions(["split", "lower"]))
+            .iter()
+            .all(|f| !f.starts_with("analytics."))
+    );
+}
+
 // ---- undeclared tables: a typo'd reference is not an external table ----------
 
 fn pairs(models: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1487,6 +1812,14 @@ fn a_name_is_respelled_as_the_warehouse_resolves_it() {
     assert!(Folding::WAREHOUSES
         .iter()
         .all(|w| Folding::of_warehouse(w).is_some()));
+    // One name for each warehouse, in the same order, read in any case.
+    assert_eq!(Folding::WAREHOUSES, Warehouse::ALL.map(Warehouse::name));
+    for w in Warehouse::ALL {
+        assert_eq!(Warehouse::named(&w.name().to_uppercase()), Some(w));
+        let reading = Reading::of_warehouse(w);
+        assert_eq!((reading.folding, reading.warehouse), (w.folding(), Some(w)));
+    }
+    assert_eq!(Warehouse::named("postgress"), None);
 }
 
 fn folded(folding: Folding, sql: &str) -> String {
@@ -1963,4 +2296,119 @@ fn a_build_declaring_a_function_rebuilds_what_reads_its_column() {
         plan_backfill(&declared, &changed).models,
         ["stg", "reads_c", "reads_x"]
     );
+}
+
+/// A table named with a schema other than the models' is no model, whatever its last
+/// name, once the project says which schema its models are in. Unqualified names, the
+/// models' own schema in any case, and a project that declares none read as before.
+#[test]
+fn a_table_in_another_schema_is_no_model_once_the_models_schema_is_declared() {
+    let models = pairs(&[
+        ("stg_orders", "select id, amount_cents from raw_orders"),
+        (
+            "report",
+            "select id, amount_cents from elsewhere.stg_orders",
+        ),
+        ("own", "select id, amount_cents from Analytics.stg_orders"),
+        ("bare", "select id from stg_orders"),
+        ("far", "select id from db.elsewhere.stg_orders"),
+        ("near", "select id from db.analytics.stg_orders"),
+    ]);
+    let sources = cat(&[("raw_orders", &["id", "amount_cents"])]);
+    let build = |reading: Reading| {
+        build_project_taking(
+            &models,
+            &sources,
+            Some(Undeclared::External),
+            reading,
+            |_, _| {},
+        )
+        .unwrap()
+    };
+    let deps = |built: &Built, name: &str| built.project.get(name).unwrap().depends_on.clone();
+    let none = build(Reading::new(Folding::Lower));
+    for name in ["report", "own", "bare", "far", "near"] {
+        assert_eq!(deps(&none, name), ["stg_orders"], "{name}");
+    }
+    let built = build(Reading::new(Folding::Lower).with_schema("analytics"));
+    for name in ["own", "bare", "near"] {
+        assert_eq!(deps(&built, name), ["stg_orders"], "{name}");
+    }
+    for name in ["report", "far"] {
+        assert!(deps(&built, name).is_empty(), "{name}");
+    }
+    // Its columns read the table as written, not the model.
+    let amount = &built.project.get("report").unwrap().columns[1];
+    assert!(
+        amount.upstream.iter().all(|r| r.model != "stg_orders"),
+        "{:?}",
+        amount.upstream
+    );
+    // Read but declared nowhere, each is reported, with the model its last name is.
+    let tables: Vec<(&str, &str)> = built
+        .undeclared
+        .iter()
+        .map(|u| (u.model.as_str(), u.table.as_str()))
+        .collect();
+    assert_eq!(
+        tables,
+        [
+            ("report", "elsewhere.stg_orders"),
+            ("far", "db.elsewhere.stg_orders")
+        ]
+    );
+    assert_eq!(built.undeclared[0].candidates, ["stg_orders"]);
+    let plan = plan_backfill(
+        &built.project,
+        &BTreeMap::from([(
+            "stg_orders".to_string(),
+            BTreeSet::from(["amount_cents".to_string()]),
+        )]),
+    );
+    // `report` reads another table; `bare` and `near` read only `id`.
+    assert_eq!(plan.models, ["stg_orders", "own"]);
+    // An empty name declares nothing.
+    let empty = build(Reading::new(Folding::Lower).with_schema(" "));
+    assert_eq!(deps(&empty, "report"), ["stg_orders"]);
+}
+
+/// A table in another schema can be declared as a source under its schema, with its
+/// columns, as `elsewhere.stg_orders`; any case of it matches.
+#[test]
+fn a_source_declared_under_its_schema_is_the_table_in_another_schema() {
+    let models = pairs(&[
+        ("stg_orders", "select id, amount_cents from raw_orders"),
+        ("report", "select * from ELSEWHERE.stg_orders"),
+    ]);
+    let sources = cat(&[
+        ("raw_orders", &["id", "amount_cents"]),
+        ("elsewhere.stg_orders", &["id", "total"]),
+    ]);
+    let reading = Reading::new(Folding::Lower).with_schema("analytics");
+    let built = build_project_taking(
+        &models,
+        &sources,
+        Some(Undeclared::Refuse),
+        reading.clone(),
+        |_, _| {},
+    )
+    .unwrap();
+    let report = built.project.get("report").unwrap();
+    assert!(report.depends_on.is_empty());
+    let names: Vec<&str> = report.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "total"]);
+    assert_eq!(report.columns[1].upstream[0].model, "elsewhere.stg_orders");
+    // The daemon's check of some models answers as the build's.
+    let checked = [("report", "select id from elsewhere.stg_orders")];
+    let names = known(&["stg_orders", "report"]);
+    assert!(undeclared_in(&checked, &names, &sources, &reading)
+        .unwrap()
+        .is_empty());
+    let other = [("report", "select id from other.stg_orders")];
+    let found = undeclared_in(&other, &names, &sources, &reading).unwrap();
+    assert_eq!(found[0].table, "other.stg_orders");
+    // A folding alone declares no schema: the model, as before.
+    assert!(undeclared_in(&other, &names, &sources, Folding::Lower)
+        .unwrap()
+        .is_empty());
 }

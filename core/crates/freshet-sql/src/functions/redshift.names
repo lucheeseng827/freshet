@@ -1,0 +1,69 @@
+# Amazon Redshift's functions beyond PostgreSQL's (postgres.names), from its SQL
+# reference: each returns one value. Names separated by whitespace; `#` starts a
+# comment. A built-in missing here plans with a warning until it is added, or the
+# project declares it in `scalar_functions`.
+
+# Date and time
+add_months convert_timezone date_add date_cmp date_cmp_timestamp date_cmp_timestamptz
+date_part_year dateadd datediff datepart getdate interval_cmp last_day months_between
+next_day sysdate timeofday timestamp_cmp timestamp_cmp_date timestamp_cmp_timestamptz
+timestamptz_cmp timestamptz_cmp_date timestamptz_cmp_timestamp timezone to_timestamp
+trunc
+
+# Conditional and conversion
+decode nvl nvl2 texttoint8alt texttonumericalt to_char to_date to_number convert
+can_json_parse
+
+# String
+btrim char_length character_length charindex chr concat crc32 difference initcap
+left len lower lpad ltrim octetindex octet_length position quote_ident quote_literal
+regexp_count regexp_instr regexp_replace regexp_substr repeat replace replicate
+reverse right rpad rtrim soundex space split_part strpos strtol substring textlen
+translate trim upper
+
+# Hash and binary
+checksum fnv_hash func_sha1 md5 sha sha1 sha2 from_hex from_varbyte to_hex to_varbyte
+getbit
+
+# Math
+abs acos asin atan atan2 cbrt ceil ceiling cos cot degrees dexp dlog1 dlog10 exp
+floor ln log mod pi pow power radians random round sign sin sqrt tan
+
+# Aggregate and window
+any_value approximate avg bit_and bit_or bool_and bool_or count cume_dist dense_rank
+first_value lag last_value lead listagg max median min nth_value ntile percent_rank
+percentile_cont percentile_disc rank ratio_to_report row_number stddev stddev_pop
+stddev_samp sum var_pop var_samp variance
+
+# JSON and SUPER
+array array_concat array_flatten get_array_length is_array is_bigint is_boolean
+is_char is_decimal is_float is_integer is_object is_scalar is_smallint is_valid_json
+is_valid_json_array is_varchar json_array_length json_extract_array_element_text
+json_extract_path_text json_parse json_serialize json_serialize_to_varbyte json_size
+json_typeof object object_transform size split_to_array subarray
+
+# HyperLogLog, spatial indexes, system
+hll hll_cardinality hll_combine hll_combine_sketches hll_create_sketch
+h3_boundary h3_center h3_fromlonglat h3_frompoint h3_isvalid h3_resolution h3_toparent
+current_user_id has_database_privilege has_schema_privilege has_table_privilege
+pg_backend_pid version
+# Spatial: Redshift's own GEOMETRY and GEOGRAPHY functions, which PostgreSQL has only
+# through PostGIS
+addbbox dropbbox geometrytype st_addpoint st_angle st_area st_asbinary st_asewkb
+st_asewkt st_asgeojson st_ashexewkb st_ashexwkb st_astext st_azimuth st_boundary
+st_buffer st_centroid st_collect st_contains st_containsproperly st_convexhull
+st_coveredby st_covers st_crosses st_dimension st_disjoint st_distance
+st_distancesphere st_dwithin st_endpoint st_envelope st_equals st_exteriorring
+st_force2d st_force3d st_force3dm st_force3dz st_force4d st_geogfromtext
+st_geogfromwkb st_geohash st_geometryn st_geometrytype st_geomfromewkb
+st_geomfromewkt st_geomfromgeohash st_geomfromgeojson st_geomfromgeosquare
+st_geomfromtext st_geomfromwkb st_geosquare st_interiorringn st_intersection
+st_intersects st_isclosed st_iscollection st_isempty st_ispolygonccw st_ispolygoncw
+st_isring st_issimple st_isvalid st_length st_length2d st_lengthsphere
+st_linefrommultipoint st_lineinterpolatepoint st_m st_makeenvelope st_makeline
+st_makepoint st_makepolygon st_memsize st_mmax st_mmin st_multi st_ndims
+st_npoints st_nrings st_numgeometries st_numinteriorrings st_numpoints st_perimeter
+st_perimeter2d st_point st_pointn st_points st_polygon st_removepoint st_reverse
+st_setpoint st_setsrid st_simplify st_srid st_startpoint st_touches st_transform
+st_union st_within st_x st_xmax st_xmin st_y st_ymax st_ymin st_z st_zmax st_zmin
+supportsbbox

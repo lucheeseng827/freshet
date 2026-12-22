@@ -24,7 +24,8 @@ page covers the stateful things — the CLI's state file, a `ProjectCache`, and 
   `plan --commit` to run, so the two halves cannot drift apart.
 - An empty plan makes `submit` exit 0 having opened no socket — "nothing to
   rebuild" is the good outcome, and a caller that submits on every commit hits it
-  constantly.
+  constantly. With `--with-next-state`, a plan that rebuilds nothing but re-keys
+  fingerprints is sent, with 0 models, for a consumer that approves each commit.
 - Restatements (`freshet restate`) never touch fingerprints; with `--state` they
   record the restatement in the state's partition ledger (owed before the run,
   settled by `--commit` after it).
@@ -81,15 +82,18 @@ page covers the stateful things — the CLI's state file, a `ProjectCache`, and 
 
 ## Embedded daemon (`freshet_serve::ProjectCache`) — runbook
 
-- **State = process memory, nothing else.** The committed snapshot
+- **State = process memory, unless it has a store.** The committed snapshot
   (fingerprints + watermarks), the warm `Arc<Project>`, the revision counter,
   and up to 64 staged (un-committed) plans all live in the `RwLock` inside
-  `ProjectCache`. There is no persistence: **a restart loses the committed
-  snapshot**, and the first `plan` afterwards is a full cold plan. If your
-  embedder needs continuity across restarts, persist the plan/commit results
-  yourself (e.g. mirror commits into a freshet-state `FileStateBackend`).
-- **Restart semantics:** construct a fresh `ProjectCache`, `reload` the
-  project, re-plan. All previously issued tokens are gone (they were memory).
+  `ProjectCache`. Without a store, **a restart loses the committed snapshot**,
+  and the first `plan` afterwards is a full cold plan. With one
+  (`ProjectCache::with_store`, which `freshet-serve --state URL` builds from a
+  `freshet-state-server` state), every `commit` is a compare-and-swap on the
+  store, and a restarted cache starts from its last commit: the committed
+  snapshot survives the restart.
+- **Restart semantics:** construct a fresh `ProjectCache` (with the same store,
+  if it had one), `reload` the project, re-plan. All previously issued tokens are
+  gone either way: staged plans and the revision live only in memory.
 - **Stale tokens:** a `reload` (a request, or a `--watch` reload after an edit) that
   changes the project or the incremental config bumps the revision and invalidates
   every outstanding token — `commit` then
@@ -117,7 +121,7 @@ page covers the stateful things — the CLI's state file, a `ProjectCache`, and 
 | Server: `another freshet-state-server is serving <dir>` | A second server was started on a directory one already serves | Stop one, or give it its own `--dir`. Two on one directory could each accept a commit against the same version. |
 | CLI: `hosted state carries field(s) [...] this freshet does not understand` | The server stores state a newer freshet wrote | Upgrade freshet. Planning without those fields, then committing, would drop them. |
 | CLI: `… refused the plan (HTTP 400): options.command_template is required` | `submit` reached the consumer, which needs a per-model command | Pass `--command '<shell>'`, or supply the key via `--options-file`. The message is the consumer's own — freshet does not validate `options`. |
-| CLI: `… refused the plan (HTTP 422)` | The consumer treats an empty plan as unprocessable | Should not happen from `submit`, which short-circuits an empty plan locally. If it does, the plan was non-empty here and empty there — check that `--project` and `--state` point where you think. |
+| CLI: `… refused the plan (HTTP 422)` | The consumer treats an empty plan as unprocessable | Should not happen from `submit`, which short-circuits an empty plan locally, unless `--with-next-state` sends one that re-keys fingerprints (see CONFIG.md). Otherwise the plan was non-empty here and empty there — check that `--project` and `--state` point where you think. |
 | CLI: `submit` succeeded but nothing rebuilt | The run was created, not awaited | Check the run id the consumer returned. `submit` does not follow the run, and does not commit state on its behalf. |
 | CLI: every model is `(directly changed)` after touching one file | No committed state yet (cold plan), or the state file was written by a different fingerprint scheme | Commit once (`--commit` after a run); subsequent plans are minimal. |
 | CLI: a model rebuilds `full` instead of `partitions[…]` | The model (or the downstream hop) is not marked `incremental` — a `Table`/`View` can't be partition-scoped | Add it to `materializations.json` (`{"stg":"incremental"}`). This widening is deliberate: over-rebuild is safe. |

@@ -24,8 +24,8 @@
 //!   reference to its name would now find another column; unless it is *renamed*, see
 //!   below;
 //! - items in another order reach nothing by moving, since a SELECT's order is read by
-//!   position only where the proof gives up anyway (a column list renaming by
-//!   position, `GROUP BY 1`, a set operation, a whole row). What reads the model by
+//!   position only where the proof gives up anyway (`GROUP BY 1`, a set operation, a
+//!   whole row) or names the items by it (a column list, below). What reads the model by
 //!   position is told its columns moved ([`Reach::reordered`]); and where the body's
 //!   SELECT keeps an item in the skeleton (`explode(tags) as tag`, or a column its
 //!   GROUP BY names) beside one it compares, it is told so on every edit, since moving
@@ -42,13 +42,27 @@
 //! over-approximates: an unrelated item that mentions a same-named column counts as
 //! reached.
 //!
+//! ## A column list
+//!
+//! A column list over a CTE or a derived table (`from (…) as t(id, a, b)`) renames the
+//! items of the SELECT under it by position, as freshet-sql's lineage reads it: what
+//! reads `t` sees the list's names. So the proof names each such item by the list, and
+//! an edit to the third item reaches `b`; two items swapped under the list change the
+//! values of both names. The SELECT's own clauses name its items as they name
+//! themselves, so each item flows under both names: one reached reaches the other, and
+//! a GROUP BY naming it decides rows as without the list. A list is read only where
+//! it maps by position: over one SELECT, with no `*`, and no longer than its items (a
+//! shorter one renames the first). Any other list, and one over a table, is a
+//! construct the proof does not model.
+//!
 //! ## A renamed column
 //!
 //! A gone item whose expression one new item in the same SELECT has, under a name the
 //! digest's key for it reads back to, is that item renamed: its values are as they were,
 //! so it reaches nothing, and [`reach`] says it was renamed. The old name is read back
-//! from what the new item passes on (`amount_cents as amount` was `amount_cents`) or
-//! from names a caller knows the model's columns had. A rename is only read in a query
+//! from what the new item passes on (`amount_cents as amount` was `amount_cents`), from
+//! the names the digest keeps (below), or from names a caller knows the model's columns
+//! had. A rename is only read in a query
 //! with one value-producing SELECT and no `*`, whose items are its output: the new name
 //! must be an output column, the old one must not be, and the query may name the new one
 //! nowhere else, nor the old one, unless the item is that input column, unqualified (a
@@ -58,13 +72,20 @@
 //!
 //! ## The digest
 //!
-//! The proof reads four things of the old version, so that is all a [`digest`] keeps:
-//! a hash of its frame; its output column names when a `*` decides them; and, per
-//! comparable item, a hash of where it sits and its name and a hash of its expression,
-//! in the skeleton's walk order. It is 16 hex digits per value: the frame, how many
-//! output names follow, those names, then the items' pairs. Opaque to whatever stores
-//! it. Every way a digest can mislead only widens: one that does not decode, from
-//! another scheme, or a frame that does not match. Each means every column. A real
+//! The proof reads five things of the old version, so that is all a [`digest`] keeps:
+//! a hash of its frame (marked where a column list names an item, see [`POSITIONAL`]);
+//! its output column names when a `*` decides them; per comparable item, a hash of where
+//! it sits and its name and a hash of its expression, in the skeleton's walk order; and,
+//! where a rename can be read, the names it cannot read back from the query that
+//! replaces it: each item's whose name is not the column it passes on (`a + 1 as b`,
+//! `a as b`). It is 16 hex digits per value: the frame, how many output names follow,
+//! those names, then the items' pairs; then `#` and, for each kept name, its length in
+//! bytes, `:` and the name (`…#1:b1:n`, or `…#` with none). Opaque to whatever stores
+//! it. A digest written before 0.5 has no `#`: it reads as one that keeps no names,
+//! and [`keeps_names`] tells a caller to make it again rather than carry it. A release
+//! before 0.5 reads one written since as one it cannot decode. Every way a digest can mislead only widens: one
+//! that does not decode, from another scheme, or a frame that does not match. Each means
+//! every column, and a kept name is only ever a candidate an item's key must match. A real
 //! edit that the hashes fail to see would need two different names or expressions to
 //! share a 64-bit hash.
 
@@ -82,6 +103,15 @@ use crate::sqlscan::{self, Item, WHOLE_ROW};
 /// wrong one. 2: items matched by where they sit and their name, and the outputs a `*`
 /// decides.
 const SCHEME: u8 = 2;
+
+/// Hashed into the frame, before the skeleton, of a query in which a column list over a
+/// CTE or a derived table names an item otherwise than it names itself
+/// ([`sqlscan::Shape::positional`]). Releases before 0.5 named such an item by its own
+/// name, so a digest they made could pair an item with one the list now names alike;
+/// this never matches one. A skeleton is a query's text, so it is never this string, and
+/// every string is hashed with an end no text has: no other frame starts as this one
+/// does. A query no list renames hashes as it did, so its digests from before still read.
+const POSITIONAL: &str = "items named by a column list";
 
 const UNPARSED: &str = "its SQL could not be parsed";
 const SET_OPERATION: &str = "the query uses a set operation, which Freshet compares as a whole";
@@ -112,6 +142,8 @@ pub struct SqlShape {
     star: bool,
     /// Per comparable item: where it sits and its name, and its expression.
     items: Vec<(u64, u64)>,
+    /// The names a rename could not be read back from: see the module docs.
+    names: Vec<String>,
 }
 
 impl SqlShape {
@@ -121,10 +153,20 @@ impl SqlShape {
     /// ([`SetReturning::of`]).
     pub fn of_query(query: &Query, rows: &SetReturning) -> Result<SqlShape, &'static str> {
         let shape = sqlscan::shape(query, rows).ok_or(SET_OPERATION)?;
+        // Where a rename can be read ([`renames`]): an item that passes on a column under
+        // its own name is read back from the item that replaces it.
+        let reads_renames = shape.selects == 1 && !shape.star;
+        let mut names: Vec<String> = Vec::new();
+        for item in shape.items.iter().filter(|_| reads_renames) {
+            if item.passes.as_deref() != Some(item.name.as_str()) && !names.contains(&item.name) {
+                names.push(item.name.clone());
+            }
+        }
         Ok(SqlShape {
-            frame: skeleton(&shape.skeleton),
+            frame: skeleton(&shape),
             star: shape.star,
             items: shape.items.iter().map(|i| (key(i), hash_str(&i.expr))).collect(),
+            names,
         })
     }
 
@@ -148,8 +190,22 @@ impl SqlShape {
             push_hex(&mut out, k);
             push_hex(&mut out, e);
         }
+        out.push('#');
+        for name in &self.names {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{}:{name}", name.len());
+        }
         out
     }
+}
+
+/// Whether `digest` was written by a release that keeps its items' names (0.5 and
+/// later), whatever it keeps. One written before is still read, as a digest that keeps
+/// none, but a caller that carries an unchanged model's shape forward should make it
+/// again instead, once: a state planned over an older one is then the state planned
+/// afresh.
+pub fn keeps_names(digest: &str) -> bool {
+    digest.contains('#')
 }
 
 /// The output columns of `model` (whose SQL is now `sql`, read as `reading` reads it)
@@ -233,18 +289,18 @@ pub fn read_by_position(project: &Project, model: &str, reading: &Reading) -> BT
 
 /// [`changed_columns`], reading a renamed column as one (see the module docs) rather
 /// than giving up on it. `names` are names the model's output columns may have had,
-/// besides what its items pass on: the columns of its last version, when the caller
-/// knows them.
+/// besides what its items pass on and the names `before` keeps: the columns of its last
+/// version, when the caller knows them.
 pub fn reach(before: &str, sql: &str, model: &Model, reading: &Reading, names: &[&str]) -> Result<Reach, &'static str> {
     let then = Digest::decode(before).ok_or(UNREAD)?;
     let query = sqlscan::parse_folded(sql, reading.folding).ok_or(UNPARSED)?;
     // Only the references are read here, so no CTE needs treating as inlined.
-    let rows = sqlscan::scan_rows(&query, &BTreeSet::new());
+    let rows = sqlscan::scan_rows_for_proof(&query);
     if rows.opaque.is_some() {
         return Err("the query uses a construct whose row semantics Freshet does not model");
     }
     let now = sqlscan::shape(&query, &SetReturning::of(reading)).ok_or(SET_OPERATION)?;
-    if then.frame != frame(skeleton(&now.skeleton), model) {
+    if then.frame != frame(skeleton(&now), model) {
         return Err("the edit changes the query's structure (a FROM, JOIN, WHERE, GROUP BY or CTE) \
                     or its dependencies, not just its columns");
     }
@@ -275,8 +331,9 @@ pub fn reach(before: &str, sql: &str, model: &Model, reading: &Reading, names: &
             None => fresh.push(item),
         }
     }
+    let names: Vec<&str> = names.iter().copied().chain(then.names.iter().map(String::as_str)).collect();
     let (renamed, paired) =
-        if kept == was.len() { Default::default() } else { renames(&then, &now, &fresh, model, names)? };
+        if kept == was.len() { Default::default() } else { renames(&then, &now, &fresh, model, &names)? };
     for item in fresh {
         if !renamed.contains_key(&item.name) {
             reached.insert(item.name.clone());
@@ -423,11 +480,24 @@ struct Digest {
     frame: u64,
     outputs: Vec<u64>,
     items: Vec<(u64, u64)>,
+    names: Vec<String>,
 }
 
 impl Digest {
     fn decode(digest: &str) -> Option<Digest> {
-        if digest.is_empty() || !digest.len().is_multiple_of(16) || !digest.is_ascii() {
+        let (digest, mut rest) = digest.split_once('#').unwrap_or((digest, ""));
+        let mut names = Vec::new();
+        while !rest.is_empty() {
+            let (len, tail) = rest.split_once(':')?;
+            if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let len: usize = len.parse().ok()?;
+            let name = tail.get(..len).filter(|n| !n.is_empty())?;
+            names.push(name.to_string());
+            rest = &tail[len..];
+        }
+        if !rest.is_empty() || digest.is_empty() || !digest.len().is_multiple_of(16) || !digest.is_ascii() {
             return None;
         }
         let words: Vec<u64> = (0..digest.len())
@@ -444,15 +514,20 @@ impl Digest {
             frame: *frame,
             outputs: outputs.to_vec(),
             items: items.chunks(2).map(|p| (p[0], p[1])).collect(),
+            names,
         })
     }
 }
 
-/// The frame's start: the scheme and the skeleton.
-fn skeleton(skeleton: &str) -> FingerprintHasher {
+/// The frame's start: the scheme, [`POSITIONAL`] where a column list names items, and
+/// the skeleton.
+fn skeleton(shape: &sqlscan::Shape) -> FingerprintHasher {
     let mut h = FingerprintHasher::new();
     h.write_u8(SCHEME);
-    h.write_str(skeleton);
+    if shape.positional {
+        h.write_str(POSITIONAL);
+    }
+    h.write_str(&shape.skeleton);
     h
 }
 
@@ -870,13 +945,23 @@ mod tests {
     }
 
     /// A computed column renamed keeps its expression, but its old name is nowhere in the
-    /// query: only a caller that knows the columns it had can read it back.
+    /// query: the digest keeps it, and so may a caller that knows the columns it had.
     #[test]
     fn a_computed_column_renamed_is_read_back_from_the_names_it_had() {
         let (prev, cur) = ("select id, a + 1 as b from t", "select id, a + 1 as c from t");
-        assert!(reached(prev, &["id", "b"], cur, &["id", "c"], &[]).is_err());
-        let r = reached(prev, &["id", "b"], cur, &["id", "c"], &["id", "b"]).unwrap();
-        assert_eq!(r, Reach { columns: set(&[]), renamed: renamed(&[("c", "b")]), reordered: false });
+        let was = Reach { columns: set(&[]), renamed: renamed(&[("c", "b")]), reordered: false };
+        assert_eq!(reached(prev, &["id", "b"], cur, &["id", "c"], &[]).unwrap(), was);
+        // A digest from before 0.5 kept no names: only the caller's read it back.
+        let before = digest(prev, &model(&["id", "b"], &[])).unwrap();
+        let (before, kept) = before.split_at(before.find('#').unwrap());
+        assert_eq!(kept, "#1:b");
+        assert!(keeps_names(kept) && !keeps_names(before));
+        let then = |names: &[&str]| reach(before, cur, &model(&["id", "c"], &[]), &Reading::default(), names);
+        assert_eq!(then(&[]), Err(REMOVED));
+        assert_eq!(then(&["id", "b"]).unwrap(), was);
+        // Renamed again, from a passed-on column's alias, and in another case.
+        let r = reached("select id, a as b from t", &["id", "b"], "select id, a as c from t", &["id", "c"], &[]);
+        assert_eq!(r.unwrap(), was);
         // A later item that read the old name read the column, which is gone.
         let (prev, cur) = ("select id, a + 1 as b, b * 2 as d from t", "select id, a + 1 as c, b * 2 as d from t");
         assert!(reached(prev, &["id", "b", "d"], cur, &["id", "c", "d"], &["id", "b", "d"]).is_err());
@@ -918,6 +1003,97 @@ mod tests {
         for (prev, prev_cols, cur, cols) in cases {
             assert!(reached(prev, prev_cols, cur, cols, &[]).is_err(), "{cur}");
         }
+    }
+
+    /// A column list over a derived table or a CTE renames the items under it by
+    /// position, so an edit to one reaches the list's name for it, and moving one moves
+    /// which name it has.
+    #[test]
+    fn a_column_list_names_the_items_under_it_by_position() {
+        let cols = ["id", "a", "b"];
+        let prev = "select * from (select id, customer_id, amount_cents from raw) as t(id, a, b)";
+        let cur = prev.replace("amount_cents from", "amount_cents * 2 from");
+        assert_eq!(changed(prev, &cur, &cols).unwrap(), set(&["b"]));
+        // Read by name outside it: `t.b`.
+        let prev = "select t.id, t.a, t.b from (select id, customer_id, amount_cents from raw) as t(id, a, b)";
+        let cur = prev.replace("amount_cents from", "amount_cents * 2 from");
+        assert_eq!(changed(prev, &cur, &cols).unwrap(), set(&["b"]));
+        // Two items swapped under the list swap the values of two columns.
+        let cur = prev.replace("customer_id, amount_cents", "amount_cents, customer_id");
+        assert_eq!(changed(prev, &cur, &cols).unwrap(), set(&["a", "b"]));
+        // A list shorter than the items names the first; the rest keep their names.
+        let prev = "select * from (select id, customer_id, amount_cents from raw) as t(id, a)";
+        let cur = prev.replace("amount_cents from", "amount_cents * 2 as amount_cents from");
+        assert_eq!(changed(prev, &cur, &["id", "a", "amount_cents"]).unwrap(), set(&["amount_cents"]));
+        // A CTE's, the same.
+        let prev = "with c (id, x) as (select id, amount from raw) select id, x from c";
+        let cur = prev.replace("amount from", "amount * 2 from");
+        assert_eq!(changed(prev, &cur, &["id", "x"]).unwrap(), set(&["x"]));
+    }
+
+    /// Under a list, a SELECT's own clauses still name its items by their own names: an
+    /// edit reaching an item its GROUP BY names reaches every column's rows. A list the
+    /// text cannot map, over a `*`, is not read at all.
+    #[test]
+    fn a_column_list_leaves_what_decides_rows_as_it_was() {
+        let prev = "with c as (select id, k + 1 as x from raw) \
+                    select * from (select x as a, count(*) as n from c group by a) as s(p, q)";
+        let cur = prev.replace("k + 1", "k + 2");
+        assert_eq!(
+            changed(prev, &cur, &["p", "q"]),
+            Err("a changed column feeds a filter, join or grouping, which decides every column's rows")
+        );
+        // Outside it, a filter on the list's name.
+        let prev = "select t.id from (select id, amount from raw) as t(id, b) where t.b > 0";
+        let cur = prev.replace("amount from", "amount * 2 from");
+        assert!(changed(prev, &cur, &["id"]).is_err());
+        // A lateral alias read under its own name follows the item it names.
+        let prev = "select * from (select id, amount as a, a + 1 as c from raw) as t(id, x, y)";
+        let cur = prev.replace("amount as a", "amount * 2 as a");
+        assert_eq!(changed(prev, &cur, &["id", "x", "y"]).unwrap(), set(&["x", "y"]));
+        let prev = "select * from (select * from raw) as t(id, b)";
+        assert_eq!(
+            changed(prev, "select * from (select *, 1 as one from raw) as t(id, b)", &["id", "b", "amount", "one"]),
+            Err("the query uses a construct whose row semantics Freshet does not model")
+        );
+    }
+
+    /// A release before 0.5 named an item under a list by its own name. Its digest could
+    /// pair an item with the one the list now names alike: `b` was `y` under `t(b, a)`,
+    /// and its own name `b` had `y`, so a `b` named by the list that now has `y` would
+    /// read as unchanged where it moved. Such a digest's frame never matches.
+    #[test]
+    fn a_digest_that_named_items_under_a_list_by_their_own_names_never_matches() {
+        let m = model(&["b", "a"], &["s"]);
+        let prev = "select * from (select x as a, y as b from s) as t(b, a)";
+        let cur = "select * from (select y as a, y as b from s) as t(b, a)";
+        let rows = SetReturning::default();
+        let listed = sqlscan::shape(&sqlscan::parse_query(prev).unwrap(), &rows).unwrap();
+        assert!(listed.positional);
+        let own = sqlscan::shape(&sqlscan::parse_query(&prev.replace(" as t(b, a)", " as t")).unwrap(), &rows);
+        let old = SqlShape {
+            frame: {
+                let mut h = FingerprintHasher::new();
+                h.write_u8(SCHEME);
+                h.write_str(&listed.skeleton);
+                h
+            },
+            star: listed.star,
+            items: own.unwrap().items.iter().map(|i| (key(i), hash_str(&i.expr))).collect(),
+            names: Vec::new(),
+        };
+        assert_eq!(
+            super::changed_columns(&old.digest(&m), cur, &m, &Reading::default()).unwrap_err(),
+            "the edit changes the query's structure (a FROM, JOIN, WHERE, GROUP BY or CTE) \
+             or its dependencies, not just its columns"
+        );
+        // Read with the list, `b` moved. `a` is reached too: following by name only
+        // over-approximates, and the item the list names `b` is `a` to its own SELECT.
+        let now = super::changed_columns(&digest(prev, &m).unwrap(), cur, &m, &Reading::default());
+        assert_eq!(now.unwrap(), set(&["a", "b"]));
+        // A list that names every item as it names itself changes no frame.
+        let plain = "select * from (select id, a from s) as t(id, a)";
+        assert!(!sqlscan::shape(&sqlscan::parse_query(plain).unwrap(), &rows).unwrap().positional);
     }
 
     /// A `*` over a model or source decides the outputs from that relation's columns,
@@ -1034,15 +1210,51 @@ mod tests {
     #[test]
     fn a_digest_is_sixteen_hex_digits_per_value_frame_first() {
         let d = digest("select id, a + 1 as b, count(*) over () as n from t", &model(&["id", "b", "n"], &[])).unwrap();
+        // The names a rename could not be read back from follow: `id` passes itself on.
+        let (d, names) = d.split_at(d.find('#').unwrap());
+        assert_eq!(names, "#1:b1:n");
         assert!(d.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{d}");
         // Frame, no output names (no `*`), and a pair per item.
         assert_eq!(d.len(), 16 * (2 + 2 * 3));
-        let decoded = Digest::decode(&d).unwrap();
+        let decoded = Digest::decode(d).unwrap();
         assert!(decoded.outputs.is_empty());
         assert_eq!(decoded.items.len(), 3);
         // With a `*`, the output names follow the frame and their count.
         let d = digest("select *, a + 1 as b from t", &model(&["id", "a", "b"], &[])).unwrap();
-        assert_eq!(d.len(), 16 * (2 + 3 + 2));
+        assert_eq!(d.len(), 16 * (2 + 3 + 2) + 1);
         assert_eq!(&d[16..32], "0000000000000003");
+        // Where no rename is read, under a `*` or in a CTE, no names; and none where
+        // every item passes on its own column. The `#` says the digest is 0.5's all
+        // the same.
+        assert!(d.ends_with('#') && keeps_names(&d) && Digest::decode(&d).unwrap().names.is_empty(), "{d}");
+        let cte = "with c as (select id, a + 1 as b from t) select id, b from c";
+        assert!(digest(cte, &model(&["id", "b"], &[])).unwrap().ends_with('#'));
+        assert!(digest("select id, a from t", &model(&["id", "a"], &[])).unwrap().ends_with('#'));
+    }
+
+    /// A name is its length in bytes and its text, so any name, quoted, reads back as it
+    /// was; a tail that is not names as they are written does not decode.
+    #[test]
+    fn the_names_a_digest_keeps_read_back_whatever_they_hold() {
+        let sql = r#"select id, a + 1 as "x#2:y", a * 2 as "montant_€" from t"#;
+        let m = model(&["id", "x#2:y", "montant_€"], &[]);
+        let d = digest(sql, &m).unwrap();
+        assert!(d.ends_with("#5:x#2:y11:montant_€"), "{d}");
+        assert_eq!(Digest::decode(&d).unwrap().names, ["x#2:y", "montant_€"]);
+        let cur = r#"select id, a + 1 as "x#2:y", a * 2 as amount from t"#;
+        let now = model(&["id", "x#2:y", "amount"], &[]);
+        let r = reach(&d, cur, &now, &Reading::default(), &[]).unwrap();
+        assert_eq!(r.renamed, renamed(&[("amount", "montant_€")]));
+        let hex = &d[..d.find('#').unwrap()];
+        let bad_tails =
+            ["#1", "#1:", "#:b", "#x:b", "#0:", "#2:b", "#1:bc", "#1:b#", "#1:b1", "#+1:b", "x", "#2:€", "##"];
+        for tail in bad_tails {
+            let bad = format!("{hex}{tail}");
+            assert!(Digest::decode(&bad).is_none(), "{tail}");
+            assert_eq!(super::changed_columns(&bad, cur, &now, &Reading::default()), Err(UNREAD), "{tail}");
+        }
+        for good in ["", "#", "#1:b", "#1:b1:n"] {
+            assert!(Digest::decode(&format!("{hex}{good}")).is_some(), "{good}");
+        }
     }
 }

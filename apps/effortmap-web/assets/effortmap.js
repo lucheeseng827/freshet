@@ -197,13 +197,14 @@ export function summary(plan) {
 
 /** Why a parsed `project.json` cannot be read, or null when it can: the refusal the
  *  CLI and the daemon make (`ProjectSettings`), made when the folder loads. It names
- *  the warehouse the project runs on and the functions it declares volatile or
- *  set-returning, and nothing else, so another field is a typo, and one a lenient
- *  reader would ignore by comparing names as written. Whether the planner knows the
- *  warehouse, and whether a function's name is empty, is the planner's to say. */
+ *  the warehouse the project runs on, the schema its models are built in and the
+ *  functions it declares volatile, set-returning or scalar, and nothing else, so
+ *  another field is a typo, and one a lenient reader would ignore by comparing names
+ *  as written. Whether the planner knows the warehouse, and whether the schema or a
+ *  function's name is empty, is the planner's to say. */
 export function settingsProblem(settings) {
   if (typeof settings !== "object" || settings === null || Array.isArray(settings)) return "not a JSON object";
-  const known = ["warehouse", "volatile_functions", "set_returning_functions"];
+  const known = ["warehouse", "schema", "volatile_functions", "set_returning_functions", "scalar_functions"];
   const unknown = Object.keys(settings).find((key) => !known.includes(key));
   if (unknown !== undefined) {
     return `unknown field \`${unknown}\`; it names only ${known.map((k) => `\`${k}\``).join(", ")}`;
@@ -211,7 +212,14 @@ export function settingsProblem(settings) {
   if (settings.warehouse != null && typeof settings.warehouse !== "string") {
     return "`warehouse` is a name, such as \"postgres\"";
   }
-  const lists = [["volatile_functions", "analytics.random_bucket"], ["set_returning_functions", "analytics.explode_items"]];
+  if (settings.schema != null && typeof settings.schema !== "string") {
+    return "`schema` is a name, such as \"analytics\"";
+  }
+  const lists = [
+    ["volatile_functions", "analytics.random_bucket"],
+    ["set_returning_functions", "analytics.explode_items"],
+    ["scalar_functions", "analytics.fiscal_quarter"],
+  ];
   for (const [field, example] of lists) {
     const declared = settings[field];
     if (declared != null && !(Array.isArray(declared) && declared.every((f) => typeof f === "string"))) {

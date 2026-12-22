@@ -28,13 +28,13 @@ The release workflow (`.github/workflows/release.yml`) builds every published ar
 from the tagged source on GitHub's runners. The image is signed keylessly with
 [Sigstore](https://www.sigstore.dev/), by that workflow's identity at the release
 tag, and its build provenance is stored in this repository's attestations. For release
-`v0.4.1`:
+`v0.5.0`:
 
 ```sh
-cosign verify docker.io/mancube/freshet:0.4.1 \
-  --certificate-identity https://github.com/lucheeseng827/freshet/.github/workflows/release.yml@refs/tags/v0.4.1 \
+cosign verify docker.io/mancube/freshet:0.5.0 \
+  --certificate-identity https://github.com/lucheeseng827/freshet/.github/workflows/release.yml@refs/tags/v0.5.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://docker.io/mancube/freshet:0.4.1 --repo lucheeseng827/freshet
+gh attestation verify oci://docker.io/mancube/freshet:0.5.0 --repo lucheeseng827/freshet
 ```
 
 The Python packages are uploaded to PyPI by trusted publishing from the same

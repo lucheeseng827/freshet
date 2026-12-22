@@ -34,7 +34,7 @@ mod report;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use freshet_sql::{Folding, Reading};
+use freshet_sql::Reading;
 use serde::Deserialize;
 
 pub use artifacts::{Manifest, RunResults};
@@ -111,10 +111,10 @@ impl Declarations {
         Ok(Some(declared))
     }
 
-    /// Names read as `folding` reads them, with these functions declared.
-    pub(crate) fn reading(&self, folding: Folding) -> Reading {
-        Reading::new(folding)
-            .with_volatile_functions(self.volatile_functions.iter().cloned())
+    /// `base` (how the warehouse reads names, and which functions it has built in),
+    /// with these functions declared.
+    pub(crate) fn reading(&self, base: Reading) -> Reading {
+        base.with_volatile_functions(self.volatile_functions.iter().cloned())
             .with_set_returning_functions(self.set_returning_functions.iter().cloned())
     }
 }

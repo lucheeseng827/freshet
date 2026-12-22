@@ -317,6 +317,7 @@ fn plan_of(models: &[&str]) -> BackfillPlan {
         models: models.iter().map(|m| m.to_string()).collect(),
         reasons: BTreeMap::new(),
         unit: BTreeMap::new(),
+        ..Default::default()
     }
 }
 

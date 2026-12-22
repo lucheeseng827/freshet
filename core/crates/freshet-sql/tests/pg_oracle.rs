@@ -1061,6 +1061,77 @@ fn every_volatile_function_postgresql_has_is_known() {
     );
 }
 
+/// The names `pg_catalog` has for functions a model could call: none that takes or
+/// returns a type only the server passes (`internal`, `cstring`, a trigger, a
+/// handler). `set` picks those that return a set or those that return one value.
+fn catalog_functions(url: &str, set: bool) -> Vec<String> {
+    let query = format!(
+        "select distinct p.proname from pg_proc p \
+         where p.pronamespace = 'pg_catalog'::regnamespace and {} p.proretset \
+         and p.prokind in ('f', 'a', 'w') \
+         and p.prorettype not in ('internal'::regtype, 'cstring'::regtype, \
+         'trigger'::regtype, 'event_trigger'::regtype, 'language_handler'::regtype, \
+         'fdw_handler'::regtype, 'index_am_handler'::regtype, 'tsm_handler'::regtype, \
+         'table_am_handler'::regtype) \
+         and not 'internal'::regtype = any(p.proargtypes) \
+         and not 'cstring'::regtype = any(p.proargtypes) \
+         order by 1",
+        if set { "" } else { "not" }
+    );
+    let out = Command::new("psql")
+        .args([url, "-X", "-q", "-A", "-t", "-c", &query])
+        .output()
+        .expect("psql on PATH");
+    assert!(
+        out.status.success(),
+        "psql failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Every function PostgreSQL has that a model could call is one the planner knows on
+/// PostgreSQL: those that return one value are its built-ins
+/// (`src/functions/postgres.names` lists them, written by this test's query), and those
+/// that return a set are set-returning. A
+/// newer PostgreSQL adding one fails here, to be added to its list. A model calling a
+/// function the planner did not know would plan with a warning, and one returning
+/// rows would be read as returning one value.
+#[test]
+#[ignore = "needs a live PostgreSQL (FRESHET_PG_URL) and psql"]
+fn every_function_postgresql_has_is_known() {
+    let url = std::env::var("FRESHET_PG_URL").expect("set FRESHET_PG_URL");
+    let one_value = catalog_functions(&url, false);
+    assert!(
+        one_value.iter().any(|n| n == "upper"),
+        "no functions read: {one_value:?}"
+    );
+    let unknown: Vec<&String> = one_value
+        .iter()
+        .filter(|n| !freshet_sql::Warehouse::Postgres.is_builtin_function(n))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "PostgreSQL's functions the planner does not know: {unknown:?}"
+    );
+    let sets = catalog_functions(&url, true);
+    assert!(
+        sets.iter().any(|n| n == "generate_series"),
+        "no set-returning functions read: {sets:?}"
+    );
+    let unknown: Vec<&String> = sets
+        .iter()
+        .filter(|n| !freshet_sql::is_set_returning_function(n))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "PostgreSQL's set-returning functions the planner does not know: {unknown:?}"
+    );
+}
+
 /// PostgreSQL's special date/time inputs (its documentation's "Special Date/Time
 /// Inputs"), each as the type that takes it. `allballs` is a time alone, midnight UTC.
 const SPECIAL_INPUTS: &[(&str, &str)] = &[

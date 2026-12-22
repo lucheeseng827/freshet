@@ -1,3 +1,4 @@
 {
-  "warehouse": "postgres"
+  "warehouse": "postgres",
+  "schema": "analytics"
 }

@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-api"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "freshet-core",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-bench"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -432,11 +432,10 @@ dependencies = [
 
 [[package]]
 name = "freshet-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
- "freshet-api",
  "freshet-core",
  "freshet-dbt",
  "freshet-embed",
@@ -446,6 +445,7 @@ dependencies = [
  "freshet-sql",
  "freshet-state",
  "freshet-state-server",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
@@ -454,14 +454,14 @@ dependencies = [
 
 [[package]]
 name = "freshet-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "freshet-dbt"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "freshet-core",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-embed"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "freshet-api",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-ffi"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "freshet-embed",
  "serde_json",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-fingerprint"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "freshet-core",
  "freshet-sql",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-incremental"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "freshet-core",
  "freshet-state",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-py"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "freshet-embed",
  "pyo3",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-render"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "freshet-core",
  "freshet-incremental",
@@ -538,18 +538,18 @@ dependencies = [
 
 [[package]]
 name = "freshet-serve"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
- "freshet-api",
  "freshet-core",
  "freshet-embed",
  "freshet-fingerprint",
  "freshet-incremental",
  "freshet-sql",
  "freshet-state",
+ "freshet-state-server",
  "notify",
  "serde",
  "serde_json",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-sql"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "freshet-core",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-state"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "freshet-core",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-state-server"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "freshet-wasm"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "freshet-embed",
  "js-sys",
@@ -975,9 +975,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plotters"
@@ -1266,9 +1266,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

@@ -19,6 +19,18 @@ fn request(project: &harness::Side, prior: Option<&Value>) -> String {
     if let Some(warehouse) = &project.warehouse {
         req["warehouse"] = json!(warehouse);
     }
+    if let Some(schema) = &project.schema {
+        req["schema"] = json!(schema);
+    }
+    for (field, declared) in [
+        ("volatile_functions", &project.volatile_functions),
+        ("set_returning_functions", &project.set_returning_functions),
+        ("scalar_functions", &project.scalar_functions),
+    ] {
+        if !declared.is_empty() {
+            req[field] = json!(declared);
+        }
+    }
     if let Some(prior) = prior {
         req["prior_state"] = prior.clone();
     }
@@ -31,25 +43,32 @@ fn plan(case: &str, req: &str) -> Value {
     resp
 }
 
+/// Plan `before` cold, keep its `next_state`, plan `after` against it.
+fn funnel_plan(case: &str, before: &harness::Side, after: &harness::Side) -> harness::Planned {
+    let before = plan(case, &request(before, None));
+    let prior = before.get("next_state").expect("a code-change plan carries next_state");
+    let after = plan(case, &request(after, Some(prior)));
+    let field = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    harness::Planned {
+        models: after["models"].as_array().unwrap().iter().map(|m| field(m, "name")).collect(),
+        warnings: harness::warnings_of(&after),
+    }
+}
+
 #[test]
 fn the_funnel_plans_every_case_with_all_it_must_and_no_more_than_recorded() {
     harness::run("funnel", true, |case| {
-        let before = plan(&case.name, &request(&harness::side(&case.before()), None));
-        let prior = before.get("next_state").expect("a code-change plan carries next_state");
-        let after = plan(&case.name, &request(&harness::side(&case.after()), Some(prior)));
-        let field = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-        harness::Planned {
-            models: after["models"].as_array().unwrap().iter().map(|m| field(m, "name")).collect(),
-            warnings: after["warnings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|w| harness::warning(&field(w, "code"), &field(w, "model"), &field(w, "table")))
-                .collect(),
-        }
+        funnel_plan(&case.name, &harness::side(&case.before()), &harness::side(&case.after()))
     });
 }
 
+#[test]
+fn without_its_declarations_the_funnel_warns_of_what_it_no_longer_knows() {
+    harness::run_undeclared("funnel", |case| {
+        let (before, after) = (harness::side(&case.before()), harness::side(&case.after()));
+        funnel_plan(&case.name, &before.undeclared(), &after.undeclared())
+    });
+}
 
 /// One case's plan after its edit, with the column proof and without it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -214,10 +233,17 @@ fn the_core_facade_narrows_with_the_column_proof_plugged_in() {
     // Built as the funnel builds a lenient request, names read as the side's warehouse
     // reads them.
     let build = |case: &str, side: &harness::Side| {
-        let folding = freshet_embed::folding_of(side.warehouse.as_deref()).expect("a known warehouse");
+        let reading = freshet_embed::reading_of(
+            side.warehouse.as_deref(),
+            &side.volatile_functions,
+            &side.set_returning_functions,
+            &side.scalar_functions,
+            side.schema.as_deref(),
+        )
+        .expect("a known warehouse, named functions and a schema that names one");
         let undeclared = Some(freshet_sql::Undeclared::External);
-        let built = freshet_sql::build_project_taking(&side.models, &side.sources, undeclared, folding, |_, _| {});
-        (built.unwrap_or_else(|e| panic!("{case}: {e}")).project, SqlColumnProof { reading: folding.into() })
+        let built = freshet_sql::build_project_taking(&side.models, &side.sources, undeclared, &reading, |_, _| {});
+        (built.unwrap_or_else(|e| panic!("{case}: {e}")).project, SqlColumnProof { reading })
     };
     let names = |r: freshet_api::PlanResult| -> BTreeSet<String> { r.plan.models.into_iter().collect() };
     let mut cases = Vec::new();

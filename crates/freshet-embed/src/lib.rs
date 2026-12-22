@@ -28,9 +28,10 @@ use freshet_api::{
 };
 use freshet_core::{Model, Project};
 use freshet_fingerprint::{AstFingerprinter, Renames, TreeHashes};
-use freshet_incremental::{Grain, IncrementalConfig};
+use freshet_incremental::{Grain, IncrementalConfig, PartitionDomain};
 use freshet_sql::{
     build_project, build_project_taking, Catalog, Folding, Reading, Undeclared, UndeclaredTable, UndeclaredTables,
+    UnknownFunction, Warehouse,
 };
 use freshet_state::{StateBackend, StateSnapshot};
 use serde::{Deserialize, Serialize};
@@ -58,10 +59,17 @@ use serde::{Deserialize, Serialize};
 ///   result changes on every call, so what reads a column calling one rebuilds with it.
 /// * **10** — `set_returning_functions` on the request: the project's own functions
 ///   that return rows, so a column beside a call to one reads what the call reads.
+/// * **11** — `changed_columns` on each planned model, every column the plan moves
+///   (the reason names one cause); and `owed`, on a model the plan rebuilds because
+///   the state's ledger says an unsettled restatement owes it partitions.
+/// * **12** — `scalar_functions` on the request: the project's own functions that
+///   return one value. And a warning of a second kind, `unknown_function`, with a
+///   `function` field: a call in a select list to a function neither built in nor
+///   declared, read as returning one value.
 ///
 /// Bump it with any field or variant change, in the same commit as the consumers'
 /// golden fixtures.
-pub const WIRE_CONTRACT_VERSION: &str = "planner-embed/10";
+pub const WIRE_CONTRACT_VERSION: &str = "planner-embed/12";
 
 /// A request to plan a backfill. `models` + `sources` describe the project; the
 /// caller passes prior state IN (stateless bindings have nowhere to persist it).
@@ -196,13 +204,38 @@ pub struct PlanRequest {
     /// empty name is a `plan_error`.
     #[serde(default)]
     pub set_returning_functions: Vec<String>,
+    /// The project's own functions that return one value (contract v12): its scalar
+    /// and aggregate functions. Declaring one changes no plan. It says the function
+    /// returns no rows, so a call to it in a select list is not an `unknown_function`
+    /// warning ([`PlanResponse::warnings`]). The `warehouse`'s own are known
+    /// (`freshet_sql::Warehouse::is_builtin_function`; every warehouse's when it names
+    /// none), called by name or under the schema where it keeps them.
+    ///
+    /// Names match as `volatile_functions` do, and a caller that sends none plans as
+    /// before the field existed. A volatile function is named here too: being volatile
+    /// says nothing of its rows. An empty name is a `plan_error`.
+    #[serde(default)]
+    pub scalar_functions: Vec<String>,
+    /// The schema the project's models are built in (contract v12), as the warehouse
+    /// names it (`analytics`). A table named with another schema
+    /// (`elsewhere.stg_orders`) is then no model, whatever its last name: a source, if
+    /// `sources` declares it by its last name or under its schema
+    /// (`"elsewhere.stg_orders"`), or else a table outside the project, which a lenient
+    /// plan warns of (`undeclared_table`) and `strict_refs` refuses. Schemas compare in
+    /// any case. Without one, and for a name without a schema, a table resolves by its
+    /// last name, as a search path may find a model under it: a caller that sends none
+    /// plans as before the field existed. An empty name is a `plan_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
 }
 
 /// What a project says about itself in `project.json`, beside its models.
 ///
 /// The warehouse it runs on, which decides how its names are read
-/// ([`PlanRequest::warehouse`]), and its own volatile and set-returning functions
-/// ([`PlanRequest::volatile_functions`], [`PlanRequest::set_returning_functions`]).
+/// ([`PlanRequest::warehouse`]), its own volatile, set-returning and scalar functions
+/// ([`PlanRequest::volatile_functions`], [`PlanRequest::set_returning_functions`],
+/// [`PlanRequest::scalar_functions`]), and the schema its models are built in
+/// ([`PlanRequest::schema`]).
 /// The CLI and the daemon read it from
 /// `--project`'s directory, beside the models, and the browser from the folder it is
 /// given. A field this does not know is refused rather than ignored, so a misspelled
@@ -216,6 +249,10 @@ pub struct ProjectSettings {
     pub volatile_functions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub set_returning_functions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scalar_functions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
 }
 
 impl ProjectSettings {
@@ -224,37 +261,68 @@ impl ProjectSettings {
         folding_of(self.warehouse.as_deref())
     }
 
-    /// How a build reads this project: [`reading_of`] its warehouse and the functions
-    /// it declares.
+    /// How a build reads this project: [`reading_of`] its warehouse, the functions it
+    /// declares and its models' schema.
     pub fn reading(&self) -> anyhow::Result<Reading> {
-        reading_of(self.warehouse.as_deref(), &self.volatile_functions, &self.set_returning_functions)
+        reading_of(
+            self.warehouse.as_deref(),
+            &self.volatile_functions,
+            &self.set_returning_functions,
+            &self.scalar_functions,
+            self.schema.as_deref(),
+        )
     }
 }
 
-/// How a build reads a project on `warehouse` ([`folding_of`]) that declares
-/// `volatile_functions` and `set_returning_functions` its own. An empty name is an
-/// error: it would declare nothing.
+/// How a build reads a project on `warehouse` (how it reads names and which functions it
+/// has built in, [`Reading::of_warehouse`]; as written, and every warehouse's built-ins,
+/// when there is none) that declares `volatile_functions`, `set_returning_functions` and
+/// `scalar_functions` its own, and builds its models in `schema`
+/// ([`PlanRequest::schema`]). An empty name is an error: it would declare nothing.
 pub fn reading_of(
     warehouse: Option<&str>,
     volatile_functions: &[String],
     set_returning_functions: &[String],
+    scalar_functions: &[String],
+    schema: Option<&str>,
 ) -> anyhow::Result<Reading> {
-    let lists = [("volatile_functions", volatile_functions), ("set_returning_functions", set_returning_functions)];
+    let lists = [
+        ("volatile_functions", volatile_functions),
+        ("set_returning_functions", set_returning_functions),
+        ("scalar_functions", scalar_functions),
+    ];
     for (field, names) in lists {
         if names.iter().any(|f| f.trim().is_empty()) {
             anyhow::bail!("an empty name in `{field}`: each names a function, as the SQL calls it");
         }
     }
-    Ok(Reading::new(folding_of(warehouse)?)
+    let reading = match warehouse {
+        None => Reading::new(Folding::AsWritten),
+        Some(name) => Reading::of_warehouse(warehouse_named(name)?),
+    };
+    let reading = reading
         .with_volatile_functions(volatile_functions.iter().cloned())
-        .with_set_returning_functions(set_returning_functions.iter().cloned()))
+        .with_set_returning_functions(set_returning_functions.iter().cloned())
+        .with_scalar_functions(scalar_functions.iter().cloned());
+    match schema {
+        None => Ok(reading),
+        Some(schema) if schema.trim().is_empty() => {
+            anyhow::bail!("an empty `schema`: it names the schema the models are built in, as the warehouse names it")
+        }
+        Some(schema) => Ok(reading.with_schema(schema)),
+    }
 }
 
 /// How the warehouse named `warehouse` reads names; as written when there is none.
 /// An unknown name is an error naming the ones known, never a guess.
 pub fn folding_of(warehouse: Option<&str>) -> anyhow::Result<Folding> {
-    let Some(name) = warehouse else { return Ok(Folding::AsWritten) };
-    Folding::of_warehouse(name)
+    warehouse.map_or(Ok(Folding::AsWritten), |name| warehouse_named(name).map(Warehouse::folding))
+}
+
+/// The warehouse named `name`, in any case; an unknown name is an error naming the
+/// ones known.
+fn warehouse_named(name: &str) -> anyhow::Result<Warehouse> {
+    Warehouse::named(name)
         .ok_or_else(|| anyhow::anyhow!("unknown warehouse `{name}` (expected {})", Folding::WAREHOUSES.join("|")))
 }
 
@@ -331,11 +399,18 @@ pub struct PlanResponse {
     /// Never set on a restatement, which reads no state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cold: bool,
-    /// What the planner wants read before this plan runs (contract v8). Today one
-    /// kind, `undeclared_table`: a table a model reads that is neither a model nor a
-    /// declared source but is one edit from one, most likely a typo. It was planned as
-    /// an external table, so the model that misspelled it lost its edge and runs
-    /// beside the model it meant. `strict_refs` refuses such a table instead.
+    /// What the planner wants read before this plan runs (contract v8). Two kinds:
+    ///
+    /// * `undeclared_table`: a table a model reads that is neither a model nor a
+    ///   declared source but is one edit from one, most likely a typo. It was planned
+    ///   as an external table, so the model that misspelled it lost its edge and runs
+    ///   beside the model it meant. `strict_refs` refuses such a table instead.
+    /// * `unknown_function` (contract v12): a model calls, in a select list, a
+    ///   function that is neither built in nor declared. It was read as returning one
+    ///   value. If it returns rows, the plan can leave out a model whose rows it
+    ///   changed; declared in `set_returning_functions`, it plans what it does, and
+    ///   declared in `scalar_functions`, the warning goes. `strict_refs` does not
+    ///   refuse it, since a project's own scalar functions are common.
     ///
     /// Written only when there is one, so a plan without is what it was under v7.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -345,16 +420,23 @@ pub struct PlanResponse {
 /// One of [`PlanResponse::warnings`].
 ///
 /// `code` says which kind; `message` is the sentence to show a person, the one the
-/// CLI prints. `model`, `table` and `candidates` are `undeclared_table`'s: the model
-/// that reads the table, the table as its SQL writes it, and the models and sources
-/// within one edit of it, closest first.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// CLI prints; `model` is the model it is about. `table` and `candidates` are
+/// `undeclared_table`'s: the table as the model's SQL writes it, and the models and
+/// sources within one edit of it, closest first. `function` is `unknown_function`'s:
+/// the function as the SQL calls it, and left out of every other kind. `table` and
+/// `candidates` are written for every kind, empty where a kind has none, because a
+/// reader of contracts v8 to v11 requires them; a reader may take them as optional.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireWarning {
     pub code: String,
     pub message: String,
     pub model: String,
+    #[serde(default)]
     pub table: String,
+    #[serde(default)]
     pub candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub function: String,
 }
 
 /// The plan's warnings from a build's undeclared tables: each one a single edit from
@@ -370,6 +452,26 @@ pub fn undeclared_warnings(undeclared: &[UndeclaredTable]) -> Vec<WireWarning> {
             model: t.model.clone(),
             table: t.table.clone(),
             candidates: t.candidates.clone(),
+            ..WireWarning::default()
+        })
+        .collect()
+}
+
+/// The plan's warnings from a build's calls to functions Freshet does not know: each
+/// read as returning one value, which a declaration confirms or corrects.
+pub fn unknown_function_warnings(unknown: &[UnknownFunction]) -> Vec<WireWarning> {
+    unknown
+        .iter()
+        .map(|u| WireWarning {
+            code: "unknown_function".into(),
+            message: format!(
+                "{u}. If it returns rows, declare it in set_returning_functions, or the plan \
+                 can leave out a model whose rows it changes; if it returns one value, \
+                 declare it in scalar_functions."
+            ),
+            model: u.model.clone(),
+            function: u.function.clone(),
+            ..WireWarning::default()
         })
         .collect()
 }
@@ -427,6 +529,22 @@ pub struct WirePlanModel {
     /// means the caller did not ask.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql: Option<WireSql>,
+    /// Every column of this model the plan moves — contract v11. `reason` names one
+    /// cause, the first the planner met; a model two changes reach is moved by both,
+    /// and this is the union, with the volatile columns any rebuild redraws. For a
+    /// model that changed itself, the columns its edit changes (all of them, unless
+    /// the column proof narrowed the edit). Empty for a model with no known columns.
+    ///
+    /// **Always serialized, including when empty**, like `depends_on`: absent means
+    /// the producer predates the field, and a reader that needs the set plans one
+    /// change at a time.
+    pub changed_columns: Vec<String>,
+    /// The state's ledger says an earlier restatement owes this model partitions it
+    /// has not settled, and the plan rebuilds them — contract v11. Such a model is a
+    /// seed of the plan, as an edited one is; it is `directly_changed` only where no
+    /// upstream the plan also rebuilds reaches it. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owed: bool,
 }
 
 /// Wire mirror of [`freshet_render::RenderedSql`].
@@ -565,7 +683,17 @@ pub fn to_wire(plan: &BackfillPlan, project: &Project, cfg: &IncrementalConfig) 
             let unit = plan.unit.get(name).map(wire_unit).unwrap_or(WireUnit::FullModel);
             let depends_on = plan_edges(project, name, &in_plan);
             let replace = replace_ops.remove(name).map(wire_replace);
-            WirePlanModel { name: name.clone(), reason, unit, depends_on, replace, sql: None }
+            let changed_columns = plan.columns.get(name).map(|c| c.iter().cloned().collect()).unwrap_or_default();
+            WirePlanModel {
+                name: name.clone(),
+                reason,
+                unit,
+                depends_on,
+                replace,
+                sql: None,
+                changed_columns,
+                owed: false,
+            }
         })
         .collect();
     PlanResponse {
@@ -1144,6 +1272,47 @@ pub struct CodeChangePlan {
     /// models that follow them: those are not in `redefined`, since only the name they
     /// read moved ([`freshet_fingerprint::follow_renames`]).
     pub renames: Renames,
+    /// Models the plan rebuilds because `prior`'s ledger says an unsettled restatement
+    /// (or a run that died) owes them partitions — whether or not they also changed.
+    /// [`mark_owed`] puts this on the wire.
+    pub owed: BTreeSet<String>,
+}
+
+/// Mark each model of `resp` that `owed` names as owed (contract v11).
+pub fn mark_owed(resp: &mut PlanResponse, owed: &BTreeSet<String>) {
+    for m in &mut resp.models {
+        m.owed = owed.contains(&m.name);
+    }
+}
+
+/// Name an upstream cause for each model in `owed_only`: models the plan rebuilds only
+/// because the ledger owes them partitions.
+///
+/// The ledger's re-plan seeds each owed model, so the planner calls every one of them
+/// directly changed, though the restatement that recorded the debt had planned all
+/// but its first as downstream of it. Where an upstream the plan also rebuilds reaches
+/// one, its reason says so again, through the columns that upstream moves: the first
+/// such upstream in the plan's order, by the planner's own rule
+/// ([`freshet_core::columns_reached`]). One that nothing in the plan reaches stays
+/// directly changed. Only the reason moves: what is rebuilt, and how much, does not.
+fn attribute_owed(project: &Project, plan: &mut BackfillPlan, owed_only: &BTreeSet<String>) {
+    for name in owed_only {
+        if !matches!(plan.reasons.get(name), Some(BackfillReason::DirectlyChanged)) {
+            continue;
+        }
+        let Some(model) = project.get(name) else { continue };
+        let cause = plan.models.iter().filter(|u| model.depends_on.contains(u)).find_map(|u| {
+            let via = freshet_core::columns_reached(project, u, plan.columns.get(u)?, name)?;
+            Some((u.clone(), via))
+        });
+        if let Some((because_of, via)) = cause {
+            plan.reasons
+                .insert(
+                    name.clone(),
+                    BackfillReason::Downstream { because_of, via_columns: via.into_iter().collect() },
+                );
+        }
+    }
 }
 
 /// What a redefined model's edit reaches, and the shapes a plan's state carries on:
@@ -1162,7 +1331,9 @@ pub use freshet_api::Narrowed;
 /// on. The CLI, the funnel and the daemon all narrow through this, so they plan alike.
 ///
 /// A shape is made only where none can be carried, which after the first plan with a
-/// state is the redefined models alone: each one costs a parse of its SQL. Each model
+/// state is the redefined models alone: each one costs a parse of its SQL. The first
+/// plan over a state written before 0.5 makes every model's once, since a shape then
+/// kept no names ([`freshet_fingerprint::columns::keeps_names`]). Each model
 /// is read as `reading` reads it, which must be how the project was built: its names
 /// as its warehouse folds them, and the functions it declares set-returning as ones
 /// that make rows.
@@ -1254,7 +1425,13 @@ pub fn narrow_renamed(
     for name in project.names() {
         let model = project.get(name).expect("names() yields known models");
         let edited = redefined.contains(name);
-        let carried = if edited || renames.followed.contains(name) { None } else { prior.shapes.get(name) };
+        // A shape written before 0.5 keeps no names: made again, once, so a state planned
+        // over an older one is the state planned afresh.
+        let carried = if edited || renames.followed.contains(name) {
+            None
+        } else {
+            prior.shapes.get(name).filter(|shape| freshet_fingerprint::columns::keeps_names(shape))
+        };
         match carried {
             Some(shape) => {
                 out.shapes.insert(name.clone(), shape.clone());
@@ -1332,16 +1509,24 @@ pub fn plan_code_change(
         .into_iter()
         .map(|(name, columns)| (name, ChangeSpec { columns, partitions: PartitionChange::Full }))
         .collect();
-    freshet_incremental::recover_gaps(project, prior, freshet_incremental::DEFAULT_PARTITION_CAP, &mut seed);
-    let plan = freshet_incremental::plan_incremental(project, cfg, &seed, Grain::Day);
+    let edited: BTreeSet<String> = seed.keys().cloned().collect();
+    let owed = freshet_incremental::recover_gaps(project, prior, freshet_incremental::DEFAULT_PARTITION_CAP, &mut seed);
+    let mut plan = freshet_incremental::plan_incremental(project, cfg, &seed, Grain::Day);
+    attribute_owed(project, &mut plan, &owed.difference(&edited).cloned().collect());
     let mut next_state =
         StateSnapshot { fingerprints: current, watermarks: prior.watermarks.clone(), shapes: narrowed.shapes };
     freshet_incremental::record_built(&mut next_state, cfg, Grain::Day, &plan);
-    CodeChangePlan { plan, redefined, next_state, renames }
+    CodeChangePlan { plan, redefined, next_state, renames, owed }
 }
 
 /// Plan a data restatement of `partitions` of `model`, honouring declared grains and
 /// lookback windows. The restated model's data changed, so every column is seeded.
+///
+/// Refused, rather than planned, when it names no partitions (a plan that rewrites the
+/// model whole but prices it as zero partitions) or when the model declares a grain and
+/// a key is not a key of that grain (`2026-13-45`, or a range `freshet move` would
+/// expand but this would plan as one literal key): a bad key recorded as owed in the
+/// ledger would be re-planned on every run until someone settled it by hand.
 pub fn plan_restatement(
     project: &Project,
     cfg: &IncrementalConfig,
@@ -1352,11 +1537,51 @@ pub fn plan_restatement(
         .get(model)
         .map(|m| m.output_columns())
         .ok_or_else(|| anyhow::anyhow!("unknown model for restatement: {model}"))?;
+    let partitions: BTreeSet<String> = partitions.into_iter().collect();
+    anyhow::ensure!(
+        !partitions.is_empty(),
+        "restating `{model}` needs the partitions to rewrite, and none were given"
+    );
+    if let Some(grain) = cfg.grain(model) {
+        let domain = freshet_incremental::CalendarDomain::new(grain);
+        let bad: Vec<&str> =
+            partitions.iter().filter(|p| domain.ordinal(p).is_none()).map(String::as_str).collect();
+        anyhow::ensure!(
+            bad.is_empty(),
+            "`{model}` is partitioned by {}, and {} not one of its keys ({}): {}",
+            grain_name(grain),
+            if bad.len() == 1 { "this is" } else { "these are" },
+            key_shape(grain),
+            bad.join(", ")
+        );
+    }
     let seed = BTreeMap::from([(
         model.to_string(),
-        ChangeSpec { columns, partitions: PartitionChange::Partitions(partitions.into_iter().collect()) },
+        ChangeSpec { columns, partitions: PartitionChange::Partitions(partitions) },
     )]);
     Ok(freshet_incremental::plan_incremental(project, cfg, &seed, Grain::Day))
+}
+
+/// A grain as `incremental.json` spells it.
+fn grain_name(grain: Grain) -> String {
+    match grain {
+        Grain::Hour => "Hour".into(),
+        Grain::Day => "Day".into(),
+        Grain::Week => "Week".into(),
+        Grain::Month => "Month".into(),
+        Grain::Integer { step } => format!("Integer {{ step: {step} }}"),
+    }
+}
+
+/// What a key of `grain` looks like, for a refusal to show.
+fn key_shape(grain: Grain) -> String {
+    match grain {
+        Grain::Hour => "YYYY-MM-DDTHH".into(),
+        Grain::Day => "YYYY-MM-DD".into(),
+        Grain::Week => "YYYY-Www".into(),
+        Grain::Month => "YYYY-MM".into(),
+        Grain::Integer { step } => format!("an integer, bucketed by {step}"),
+    }
 }
 
 /// Mirror a resolved replace op onto the wire.
@@ -1427,7 +1652,13 @@ pub fn plan(req: PlanRequest) -> anyhow::Result<PlanResponse> {
     if let Some(costs) = &req.costs {
         costs.check()?;
     }
-    let reading = reading_of(req.warehouse.as_deref(), &req.volatile_functions, &req.set_returning_functions)?;
+    let reading = reading_of(
+        req.warehouse.as_deref(),
+        &req.volatile_functions,
+        &req.set_returning_functions,
+        &req.scalar_functions,
+        req.schema.as_deref(),
+    )?;
     let pairs: Vec<(String, String)> = req.models.iter().map(|m| (m.name.clone(), m.sql.clone())).collect();
     let hints = materialization_hints(&req.models)?;
     // Built with the undeclared check either way: strict refuses an undeclared table,
@@ -1447,7 +1678,8 @@ pub fn plan(req: PlanRequest) -> anyhow::Result<PlanResponse> {
             }
         },
     )?;
-    let warnings = undeclared_warnings(&built.undeclared);
+    let mut warnings = undeclared_warnings(&built.undeclared);
+    warnings.extend(unknown_function_warnings(&built.unknown_functions));
     let project = with_hints(built.project, &hints);
 
     // A restatement deliberately returns no snapshot: it rebuilds data, so it must not
@@ -1455,8 +1687,9 @@ pub fn plan(req: PlanRequest) -> anyhow::Result<PlanResponse> {
     // Cold: a code-change plan with no fingerprints to diff against — no prior state,
     // or an empty one. A restatement reads no state, so it is never cold.
     let cold = req.restate.is_none() && !matches!(&req.prior_state, Some(s) if !s.fingerprints.is_empty());
-    let (plan, next_state, redefined) = if let Some(r) = &req.restate {
-        (plan_restatement(&project, &req.incremental, &r.model, r.partitions.clone())?, None, BTreeSet::new())
+    let (plan, next_state, redefined, owed) = if let Some(r) = &req.restate {
+        let plan = plan_restatement(&project, &req.incremental, &r.model, r.partitions.clone())?;
+        (plan, None, BTreeSet::new(), BTreeSet::new())
     } else {
         // Fingerprinted as the CLI and the daemon do, from the parse: a comment, a
         // re-indent or a keyword's case is not an edit, so nothing rebuilds for one,
@@ -1468,7 +1701,7 @@ pub fn plan(req: PlanRequest) -> anyhow::Result<PlanResponse> {
         let current = fp.report_hashed(&project, trees).into_state_map();
         let r = freshet_fingerprint::reconcile_from(&prior, &project, &fp, current);
         let c = plan_code_change(&project, &prior, r.current, r.changed, &req.incremental, &reading);
-        (c.plan, Some(c.next_state), c.redefined)
+        (c.plan, Some(c.next_state), c.redefined, c.owed)
     };
 
     let mut resp = to_wire_with_estimate_and_budget(
@@ -1480,6 +1713,7 @@ pub fn plan(req: PlanRequest) -> anyhow::Result<PlanResponse> {
         req.include_queue,
         req.budget_millicu,
     );
+    mark_owed(&mut resp, &owed);
 
     // A plan over budget keeps its `models` — the caller has to see *what* pushed it
     // over to scope it down — but must never keep the commit token.
@@ -1809,6 +2043,27 @@ mod tests {
         assert_eq!(rebuilt(&wide), BTreeSet::from(["stg", "reads_a", "reads_b"]));
     }
 
+    /// A shape written before 0.5 ends without the names (`#…`). The first plan over
+    /// such a state makes every unchanged model's shape again, so what it commits is
+    /// what a plan over a 0.5 state commits, and an edit still narrows against it.
+    #[test]
+    fn a_shape_written_before_0_5_is_made_again_once() {
+        let fresh = plan(split("select a, b + 1 as b from raw", None)).unwrap().next_state.unwrap();
+        assert!(fresh.shapes.values().all(|shape| shape.contains('#')), "{:?}", fresh.shapes);
+        let mut older = fresh.clone();
+        for shape in older.shapes.values_mut() {
+            shape.truncate(shape.find('#').unwrap());
+        }
+        let unchanged = plan(split("select a, b + 1 as b from raw", Some(&older))).unwrap();
+        assert!(unchanged.models.is_empty());
+        assert_eq!(unchanged.next_state.unwrap().shapes, fresh.shapes);
+
+        let edited = plan(split("select a, b + 2 as b from raw", Some(&older))).unwrap();
+        assert_eq!(rebuilt(&edited), BTreeSet::from(["stg", "reads_b"]));
+        let over_fresh = plan(split("select a, b + 2 as b from raw", Some(&fresh))).unwrap();
+        assert_eq!(edited.next_state.unwrap().shapes, over_fresh.next_state.unwrap().shapes);
+    }
+
     /// The core facade, given [`SqlColumnProof`], narrows as this funnel does, and its
     /// snapshot keeps the shapes the funnel's does.
     #[test]
@@ -1940,6 +2195,46 @@ mod tests {
         freshet_incremental::write_watermark(&mut state, "stg", &wm);
         let edited = plan(split("select a, b + 2 as b from raw", Some(&state))).unwrap();
         assert_eq!(rebuilt(&edited), BTreeSet::from(["stg", "reads_a", "reads_b"]));
+        let m = edited.models.iter().find(|m| m.name == "stg").unwrap();
+        assert!(m.owed && m.changed_columns == ["a", "b"], "owed in every column: {m:?}");
+        assert!(edited.models.iter().filter(|m| m.name != "stg").all(|m| !m.owed), "its readers are reached, not owed");
+    }
+
+    /// Two changes that reach one model: its reason names the first, and its
+    /// `changed_columns` (contract v11) every column either moves.
+    #[test]
+    fn changed_columns_are_every_column_the_plan_moves_in_a_model() {
+        let req = |orders: &str, customers: &str, prior: Option<&StateSnapshot>| {
+            let mut r: PlanRequest = serde_json::from_value(serde_json::json!({
+                "sources": { "raw_orders": ["customer_id", "amount"], "raw_customers": ["customer_id", "region"] },
+                "models": [
+                    {"name": "orders", "sql": orders},
+                    {"name": "customers", "sql": customers},
+                    {"name": "ltv", "sql": "select customer_id, sum(amount) as ltv from orders group by customer_id"},
+                    {"name": "features", "sql": "select l.customer_id, l.ltv, c.region \
+                        from ltv l join customers c on l.customer_id = c.customer_id"},
+                ],
+            }))
+            .unwrap();
+            r.prior_state = prior.cloned();
+            r
+        };
+        let (o, c) = ("select customer_id, amount from raw_orders", "select customer_id, region from raw_customers");
+        let state = plan(req(o, c, None)).unwrap().next_state.unwrap();
+        let both = plan(req(
+            "select customer_id, amount * 100 as amount from raw_orders",
+            "select customer_id, upper(region) as region from raw_customers",
+            Some(&state),
+        ))
+        .unwrap();
+        let model = |n: &str| both.models.iter().find(|m| m.name == n).unwrap();
+        assert_eq!(model("orders").changed_columns, ["amount"], "a directly changed model names its own");
+        assert_eq!(model("customers").changed_columns, ["region"]);
+        assert_eq!(model("ltv").changed_columns, ["ltv"]);
+        assert_eq!(model("features").changed_columns, ["ltv", "region"], "both changes");
+        let WireReason::Downstream { via_columns, .. } = &model("features").reason else { panic!("downstream") };
+        assert_eq!(via_columns.len(), 1, "the reason names one cause: {via_columns:?}");
+        assert!(both.models.iter().all(|m| !m.owed), "no ledger, nothing owed");
     }
 
     /// A model whose query the proof does not read keeps no shape, so an edit to it
@@ -2148,6 +2443,37 @@ mod tests {
         assert!(again.plan.models.is_empty(), "{:?}", again.plan.models);
     }
 
+    /// A restatement names what it rewrites, in keys of the model's own grain. Before,
+    /// no partitions planned the model whole at zero cost, and `2026-13-45` (or a range
+    /// `freshet move` would expand) was planned, and owed, as one literal key.
+    #[test]
+    fn a_restatement_is_refused_without_partitions_or_with_keys_off_its_grain() {
+        let sources: Catalog = [("raw".to_string(), vec!["dt".to_string()])].into();
+        let model = |name: &str, sql: &str| (name.to_string(), sql.to_string());
+        let project =
+            build_project(&[model("stg", "select dt from raw"), model("mart", "select dt from stg")], &sources)
+                .unwrap();
+        let cfg: IncrementalConfig = serde_json::from_str(r#"{"models": {"stg": {"grain": "Day"}}}"#).unwrap();
+        let restate = |keys: &[&str]| plan_restatement(&project, &cfg, "stg", keys.iter().map(|k| k.to_string()));
+
+        let none = restate(&[]).unwrap_err().to_string();
+        assert!(none.contains("none were given"), "{none}");
+        for bad in ["2026-13-45", "2026-12-01..2026-12-07", "2026-02-30"] {
+            let e = restate(&["2026-06-20", bad]).unwrap_err().to_string();
+            assert!(e.contains("partitioned by Day") && e.contains("YYYY-MM-DD") && e.ends_with(bad), "{e}");
+        }
+        assert_eq!(restate(&["2026-06-20"]).unwrap().models, ["stg", "mart"]);
+
+        // A model with no grain takes any key: `eu`, `p1` and the like are partitions too.
+        let mart = plan_restatement(&project, &cfg, "mart", ["eu".to_string()]).unwrap();
+        assert_eq!(mart.models, ["mart"]);
+        // And an integer grain says what its keys look like.
+        let ints: IncrementalConfig =
+            serde_json::from_str(r#"{"models": {"stg": {"grain": {"Integer": {"step": 1000}}}}}"#).unwrap();
+        let e = plan_restatement(&project, &ints, "stg", ["p1".to_string()]).unwrap_err().to_string();
+        assert!(e.contains("Integer { step: 1000 }") && e.contains("bucketed by 1000"), "{e}");
+    }
+
     #[test]
     fn restatement_with_incremental_hint_scopes_partitions() {
         let resp = req(r#"{
@@ -2239,6 +2565,7 @@ mod tests {
                 model: "mart".into(),
                 table: "stgg".into(),
                 candidates: vec!["stg".into()],
+                function: String::new(),
             }]
         );
         // Planned as before: external, so `mart` lost its edge to `stg`.
@@ -2256,6 +2583,49 @@ mod tests {
         assert!(req(json).warnings.is_empty());
         assert!(!plan_from_json(json).contains("warnings"));
         assert!(!plan_from_json(TWO_TABLES).contains("warnings"));
+    }
+
+    /// A call in a select list to a function Freshet does not know is planned as one
+    /// returning one value, and warned of with the function's name, until a
+    /// declaration says which it is.
+    #[test]
+    fn an_unknown_function_is_warned_of_until_it_is_declared() {
+        let models = r#""sources":{"raw":["a","b"]},"models":[
+            {"name":"stg","sql":"select a, b from raw"},
+            {"name":"mart","sql":"select a, analytics.draw_rows(b) as d from stg"},
+            {"name":"reads_a","sql":"select a from mart"}]"#;
+        let plan = |extra: &str| req(&format!("{{{models}{extra}}}"));
+        let undeclared = plan("");
+        assert_eq!(
+            undeclared.warnings,
+            [WireWarning {
+                code: "unknown_function".into(),
+                message: "model `mart` calls `analytics.draw_rows` in a select list, a function Freshet does \
+                          not know, and reads it as returning one value. If it returns rows, declare it in \
+                          set_returning_functions, or the plan can leave out a model whose rows it changes; if \
+                          it returns one value, declare it in scalar_functions."
+                    .into(),
+                model: "mart".into(),
+                function: "analytics.draw_rows".into(),
+                ..WireWarning::default()
+            }]
+        );
+        let wire: serde_json::Value = serde_json::from_str(&plan_from_json(&format!("{{{models}}}"))).unwrap();
+        let warning = &wire["warnings"][0];
+        assert_eq!(warning["function"], "analytics.draw_rows");
+        // Written empty, so a reader of v8 to v11, which requires both, reads it too.
+        assert_eq!((&warning["table"], &warning["candidates"]), (&serde_json::json!(""), &serde_json::json!([])));
+        // Strict refs refuses tables, not functions.
+        assert_eq!(plan(r#","strict_refs":true"#).warnings.len(), 1);
+        // Declared scalar: no warning, and the same plan.
+        let scalar = plan(r#","scalar_functions":["DRAW_ROWS"]"#);
+        assert!(scalar.warnings.is_empty());
+        // Declared set-returning: no warning (what it plans is freshet-sql's to test).
+        assert!(plan(r#","set_returning_functions":["draw_rows"]"#).warnings.is_empty());
+        // An empty name declares nothing, and says so.
+        let v: serde_json::Value =
+            serde_json::from_str(&plan_from_json(&format!(r#"{{{models},"scalar_functions":[" "]}}"#))).unwrap();
+        assert!(v["error"]["message"].as_str().unwrap().contains("`scalar_functions`"), "{v}");
     }
 
     #[test]
@@ -2348,6 +2718,11 @@ mod tests {
         let reading = declared.reading().unwrap();
         assert_eq!(reading.folding, Folding::Lower);
         assert_eq!(reading.volatile_functions, BTreeSet::from(["analytics.draw".to_string()]));
+        // The warehouse it names, in any case, says which functions are built in; none
+        // named, every warehouse's are.
+        assert_eq!(reading.warehouse, Some(Warehouse::Postgres));
+        assert_eq!(reading_of(Some("BigQuery"), &[], &[], &[], None).unwrap().warehouse, Some(Warehouse::BigQuery));
+        assert_eq!(ProjectSettings::default().reading().unwrap().warehouse, None);
         // Nothing declared writes nothing: a file from before the field reads the same.
         assert_eq!(serde_json::to_string(&settings).unwrap(), r#"{"warehouse":"snowflake"}"#);
     }

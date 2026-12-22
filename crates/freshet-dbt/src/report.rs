@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use freshet_core::{plan_backfill, BackfillReason, Materialization};
-use freshet_sql::Folding;
+use freshet_sql::{Folding, Reading};
 use serde::Serialize;
 
 use crate::artifacts::{Manifest, Node, RunResults};
@@ -181,7 +181,8 @@ pub fn explain_declaring(
     let (cur, prev) = match state {
         Some(prev_m) => {
             let folding = if current.folding() == prev_m.folding() { current.folding() } else { Folding::AsWritten };
-            let reading = declared.reading(folding);
+            let warehouse = current.warehouse().filter(|w| prev_m.warehouse() == Some(*w));
+            let reading = declared.reading(Reading { warehouse, ..Reading::new(folding) });
             (
                 DbtProject::build_with(current, &|n| shared_basis(n, prev_m), &reading),
                 Some(DbtProject::build_with(prev_m, &|n| shared_basis(n, current), &reading)),

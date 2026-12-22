@@ -166,7 +166,7 @@ test("the page reads every number in a response exactly", () => {
   }
 
   const exact = parseExact(GOLDEN).next_state.fingerprints.stg_orders;
-  assert.equal(exact, 7487234784348043854n);
+  assert.equal(exact, 4932579965803523667n);
   assert.notEqual(BigInt(JSON.parse(GOLDEN).next_state.fingerprints.stg_orders), exact, "JSON.parse rounds it");
 });
 
@@ -262,6 +262,44 @@ test("a function project.json declares set-returning decides the rows beside its
   assert.deepEqual(rebuilt(project(2)), ["reads_p", "stg"]);
   // Declared, the call decides how many rows `y` has, so an edit to it reaches `y` too.
   assert.deepEqual(rebuilt({ ...project(2), set_returning_functions: ["spread"] }), ["reads_p", "reads_y", "stg"]);
+});
+
+test("a call to a function the planner does not know is warned of until project.json declares it", async () => {
+  const { plan: runPlan } = await planner();
+  const request = {
+    sources: { raw: ["x"] },
+    models: [{ name: "stg", sql: "select x, explode_tags(x) as tag from raw" }],
+  };
+  const [w] = runPlan(request).plan.warnings;
+  assert.equal(w.code, "unknown_function");
+  assert.equal(w.model, "stg");
+  assert.equal(w.function, "explode_tags");
+  assert.match(w.message, /declare it in set_returning_functions/);
+  for (const declared of [{ scalar_functions: ["explode_tags"] }, { set_returning_functions: ["explode_tags"] }]) {
+    assert.equal(runPlan({ ...request, ...declared }).plan.warnings, undefined, JSON.stringify(declared));
+  }
+});
+
+test("a table in another schema is no model once project.json names the models' schema", async () => {
+  const { plan: runPlan } = await planner();
+  const project = (factor) => ({
+    sources: { raw: ["x"], "elsewhere.stg": ["x"] },
+    models: [
+      { name: "stg", sql: `select x * ${factor} as x from raw` },
+      { name: "report", sql: "select x from elsewhere.stg" },
+    ],
+  });
+  // Commit the project, double `stg.x`, and plan again: what rebuilds.
+  const rebuilt = (settings) => {
+    const committed = runPlan({ ...project(1), ...settings }).nextStateRaw;
+    return runPlan({ ...project(2), ...settings }, committed).plan.models.map((m) => m.name).sort();
+  };
+  assert.deepEqual(rebuilt({ schema: "analytics" }), ["stg"]);
+  // Unnamed, a table resolves by its last name, as before: `elsewhere.stg` is `stg`.
+  assert.deepEqual(rebuilt({}), ["report", "stg"]);
+  const { plan: p } = runPlan({ ...project(1), schema: " " });
+  assert.equal(p.error.code, "plan_error");
+  assert.match(p.error.message, /an empty `schema`/);
 });
 
 test("a warehouse the planner does not know is an error naming the ones it does", async () => {

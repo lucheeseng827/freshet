@@ -6,8 +6,8 @@
     "with": 2.0
   },
   "total": {
-    "must": 62,
-    "without": 98,
+    "must": 66,
+    "without": 101,
     "with": 70
   },
   "cases": [
@@ -30,7 +30,7 @@
       "models": 3,
       "must": 2,
       "without": 3,
-      "with": 3
+      "with": 2
     },
     {
       "case": "column_inserted_read_by_position",
@@ -65,7 +65,7 @@
       "models": 4,
       "must": 1,
       "without": 3,
-      "with": 3
+      "with": 1
     },
     {
       "case": "cte_named_after_the_model_it_reads",
@@ -113,8 +113,8 @@
       "case": "qualified_name_in_another_schema",
       "models": 5,
       "must": 2,
-      "without": 4,
-      "with": 3
+      "without": 3,
+      "with": 2
     },
     {
       "case": "quoted_identifiers",
@@ -171,6 +171,13 @@
       "must": 2,
       "without": 4,
       "with": 2
+    },
+    {
+      "case": "rows_made_by_a_project_function",
+      "models": 5,
+      "must": 4,
+      "without": 4,
+      "with": 4
     },
     {
       "case": "rows_made_from_a_changed_column",

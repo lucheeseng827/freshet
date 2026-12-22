@@ -26,8 +26,15 @@ does not define — without it those columns cannot be resolved and the planner 
 back to assuming they changed. `--materializations` marks models `incremental`, which
 is what makes partition scoping reachable at all.
 
-`freshet-serve` binds loopback by default. It has **no authentication**: anything else
-prints a warning saying what that means.
+`freshet-serve` binds loopback by default; bound anywhere else without a token, it
+prints a warning saying what that means. Started with `FRESHET_SERVE_TOKEN`, it answers
+`/rpc` only with `Authorization: Bearer <token>`. `Client(..., token=...)` sends it on
+every request; with no `token`, the client reads `FRESHET_SERVE_TOKEN` from its own
+environment, as a pod given the daemon's Secret has it (`token=""` sends none). That
+token goes to whatever `base_url` the client is given: a process that holds the
+variable and points a `Client` at some other daemon sends it there too, so pass that
+daemon's own token, or `token=""`. The token is never printed, and the daemon speaks
+plain HTTP: put TLS in front of it when the token crosses a network.
 
 ## Use it
 
@@ -121,6 +128,38 @@ api.reload(load_project("./models"), sources=sources, strict_refs=True)
 Every plan of a project with such a near miss carries it too, as `plan.warnings`
 (contract v8): a `PlanWarning` with the `model`, the `table` it read and the
 `candidates` it was one edit from, so code that only reads plans hears about it.
+
+## What `project.json` declares
+
+`reload` takes what a project's `project.json` says (docs/CONFIG.md), and a `load_*`
+helper reads each field from the project's directory, `None` or `[]` when it is absent:
+
+```python
+from freshet_sdk import (
+    load_scalar_functions, load_schema, load_set_returning_functions,
+    load_volatile_functions, load_warehouse,
+)
+
+d = "./models"
+api.reload(
+    load_project(d),
+    sources=sources,
+    warehouse=load_warehouse(d),                  # how names compare: "postgres", …
+    schema=load_schema(d),                        # the schema the models are built in
+    volatile_functions=load_volatile_functions(d),
+    set_returning_functions=load_set_returning_functions(d),
+    scalar_functions=load_scalar_functions(d),
+)
+```
+
+With `schema`, a name qualified with another schema (`elsewhere.stg_orders`) is no
+model, though one is named `stg_orders`. A call in a select list to a function the
+planner neither has built in nor was told about is read as returning one value, and
+raised as an `UnknownFunctionWarning` (contract v12), and every plan carries it as a
+`PlanWarning` whose `function` names it: declare it in `set_returning_functions` if it
+returns rows, or in `scalar_functions` if it does not. `strict_refs` does not refuse
+it. A daemon too old to know `schema` would ignore it, so the SDK raises `PlannerError`
+when the answer does not confirm it.
 
 ## The other route
 

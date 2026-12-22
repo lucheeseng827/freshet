@@ -57,11 +57,27 @@ impl Manifest {
     /// folding, or as written for an adapter Freshet does not know, which only ever
     /// keeps apart two spellings that are one.
     pub fn folding(&self) -> freshet_sql::Folding {
+        self.warehouse()
+            .map(freshet_sql::Warehouse::folding)
+            .unwrap_or_default()
+    }
+
+    /// The warehouse this manifest was compiled for: its adapter, when Freshet knows it.
+    pub fn warehouse(&self) -> Option<freshet_sql::Warehouse> {
         self.metadata
             .adapter_type
             .as_deref()
-            .and_then(freshet_sql::Folding::of_warehouse)
-            .unwrap_or_default()
+            .and_then(freshet_sql::Warehouse::named)
+    }
+
+    /// How a build reads this manifest's SQL: as its warehouse reads names and with that
+    /// warehouse's built-in functions ([`freshet_sql::Reading::of_warehouse`]); names as
+    /// written, and every warehouse's built-ins, for an adapter Freshet does not know.
+    pub fn reading(&self) -> freshet_sql::Reading {
+        self.warehouse().map_or_else(
+            || freshet_sql::Reading::new(self.folding()),
+            freshet_sql::Reading::of_warehouse,
+        )
     }
 
     /// The project's own functions that can return another value when called again

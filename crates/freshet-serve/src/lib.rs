@@ -60,6 +60,16 @@
 //! [`ProjectCache::with_staged_plan_ttl`] says otherwise). A commit of an evicted token
 //! is told it was evicted and why, which is a different answer from stale. The TTL
 //! reads an injectable [`Clock`], so its tests advance time rather than sleep.
+//!
+//! ## Where committed state lives
+//!
+//! In the daemon's memory, unless [`ProjectCache::with_store`] gives it a
+//! [`StateStore`] (`freshet-serve --state URL`, through [`hosted`]). It then starts
+//! from the store's state, and the handoff gains a second guard beside the revision: a
+//! plan is stamped with the store's version, and its commit lands only if the store is
+//! still there. Each plan first asks the store's version and, when another writer has
+//! committed, plans against that writer's state. The store is called outside the
+//! cache's lock, so a slow one delays the request that called it and no other.
 
 mod reparse;
 
@@ -68,17 +78,23 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use freshet_core::{plan_backfill, CostModel, Materialization, Project};
-use freshet_embed::{attach_measured, measured::Costs, to_wire_with_estimate, undeclared_warnings, PlanResponse, WireWarning};
+use freshet_embed::{
+    attach_measured, measured::Costs, to_wire_with_estimate, undeclared_warnings, unknown_function_warnings,
+    PlanResponse, WireWarning,
+};
 use freshet_fingerprint::columns::SqlShape;
 use freshet_fingerprint::{sqlscan, AstFingerprinter, SqlHash};
 use freshet_incremental::IncrementalConfig;
 use freshet_sql::{Catalog, Folding, Reading, SetReturning};
-use freshet_state::{changed_models, MemoryStateBackend, StateSnapshot};
+use freshet_state::StateSnapshot;
 use serde::{Deserialize, Serialize};
 
 use reparse::Built;
 
 /// A request to the daemon.
+// A request is decoded once per call and dropped with it, never kept in bulk, so a
+// `Reload` many times the size of a `Commit` costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -131,6 +147,19 @@ pub enum Request {
         /// `volatile_functions`, and refused for an empty name the same way.
         #[serde(default)]
         set_returning_functions: Vec<String>,
+        /// The project's own functions that return one value, as `project.json`
+        /// declares them (`freshet_embed::PlanRequest::scalar_functions`): a call to one
+        /// in a select list is not warned of as a function Freshet does not know.
+        /// Replaced by every reload, like `volatile_functions`, and refused for an empty
+        /// name the same way.
+        #[serde(default)]
+        scalar_functions: Vec<String>,
+        /// The schema the project's models are built in, as `project.json` names it
+        /// (`freshet_embed::PlanRequest::schema`): a table named with another schema is
+        /// no model, whatever its last name. Replaced by every reload; none reads every
+        /// table by its last name, as before the field existed. An empty name is refused.
+        #[serde(default)]
+        schema: Option<String>,
     },
     /// Plan code changes vs. committed state; returns a commit token.
     ///
@@ -207,8 +236,26 @@ pub enum Response {
         /// a call to one as if the call made one row, which leaves its readers stale.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         set_returning_functions: Vec<String>,
+        /// The functions this reload reads as returning one value, as the request
+        /// declared them; absent when it declared none. A daemon older than the field
+        /// ignores them, and warns of each call to one as a function it does not know.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scalar_functions: Vec<String>,
+        /// The schema this reload read the models as built in, as the request named it;
+        /// absent when it named none. A client that names one checks it is here: a daemon
+        /// older than the field ignores it and reads a table in another schema that
+        /// shares a model's name as that model, a rebuild too many.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
     },
-    Committed { revision: u64 },
+    Committed {
+        revision: u64,
+        /// The store's version the commit landed as, or holds already when there was
+        /// nothing new to write; present only for a daemon started with a store
+        /// ([`ProjectCache::with_store`]).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state_version: Option<i64>,
+    },
     Error { message: String },
 }
 
@@ -247,10 +294,46 @@ impl Clock for SystemClock {
     }
 }
 
+/// Where a daemon keeps its committed state when the state of record lives outside it
+/// (`freshet-serve --state URL`): what it starts from, and what each commit writes to.
+///
+/// A trait, like [`Clock`], so the daemon's tests drive a store they can move under it
+/// and an embedder can keep state anywhere that compares and swaps. With the `hosted`
+/// feature, [`hosted`] implements it over hosted state (`freshet-state-server`).
+pub trait StateStore: Send + Sync {
+    /// The state's version (`None` before its first commit) and its snapshot.
+    fn load(&self) -> anyhow::Result<(Option<i64>, StateSnapshot)>;
+
+    /// The version alone, asked before every plan. The default loads the whole
+    /// snapshot; a store that can say less should.
+    fn version(&self) -> anyhow::Result<Option<i64>> {
+        self.load().map(|(version, _)| version)
+    }
+
+    /// Write `snapshot` if the state is still at `expected`, with `summary` saying
+    /// who wrote it.
+    fn commit(&self, expected: Option<i64>, snapshot: &StateSnapshot, summary: serde_json::Value)
+        -> anyhow::Result<Landed>;
+}
+
+/// What a [`StateStore::commit`] came back with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// The state is now at this version.
+    At(i64),
+    /// Another writer committed first: the state is at `found`, not where the plan
+    /// started.
+    Moved { found: Option<i64> },
+}
+
 struct StagedPlan {
     revision: u64,
     snapshot: StateSnapshot,
     staged_at: Instant,
+    /// The store's version the plan was computed against, which its commit expects.
+    base: Option<i64>,
+    /// How many models the plan rebuilds, for the commit's summary.
+    models: usize,
 }
 
 /// Why a staged plan was dropped before its commit arrived.
@@ -276,6 +359,9 @@ struct CacheState {
     warnings: Vec<WireWarning>,
     /// Last committed state (fingerprints + watermarks).
     snapshot: StateSnapshot,
+    /// The store's version `snapshot` was read at or committed as: `None` without a
+    /// store ([`ProjectCache::with_store`]), and before the store's first commit.
+    version: Option<i64>,
     /// Bumped whenever the project or the incremental config changes; stamps staged
     /// plans for the stale-guard.
     revision: u64,
@@ -316,6 +402,16 @@ impl CacheState {
             self.evict(token, Eviction::Expired);
         }
     }
+
+    /// Make room for one more staged plan: expired plans go first, then, while the cap
+    /// is still reached, the oldest (lowest token).
+    fn make_room(&mut self, now: Instant, ttl: Duration) {
+        self.evict_expired(now, ttl);
+        while self.staged.len() >= MAX_STAGED_PLANS {
+            let Some(oldest) = self.staged.keys().next().copied() else { break };
+            self.evict(oldest, Eviction::Capacity);
+        }
+    }
 }
 
 /// What a reload builds on, read under one lock acquisition so the three agree.
@@ -332,6 +428,8 @@ pub struct ProjectCache {
     staged_plan_ttl: Duration,
     /// Refuse every reload over an undeclared table, whatever the request says.
     strict_refs: bool,
+    /// Where committed state lives, when not only here.
+    store: Option<Arc<dyn StateStore>>,
 }
 
 impl Default for ProjectCache {
@@ -355,6 +453,7 @@ impl ProjectCache {
                 costs: None,
                 warnings: Vec::new(),
                 snapshot: StateSnapshot::default(),
+                version: None,
                 revision: 0,
                 staged: BTreeMap::new(),
                 evicted: BTreeMap::new(),
@@ -365,7 +464,37 @@ impl ProjectCache {
             clock,
             staged_plan_ttl: DEFAULT_STAGED_PLAN_TTL,
             strict_refs: false,
+            store: None,
         }
+    }
+
+    /// Start from `store`'s state and commit through it (`freshet-serve --state URL`),
+    /// so a daemon that restarts, is rescheduled or runs beside another plans warm.
+    ///
+    /// Before each plan the daemon asks the store's version and, when another writer
+    /// has committed since it last read, plans against that writer's state instead of
+    /// its own. Each commit lands only if the store is still at the version its plan
+    /// was computed against; when it is not, the commit is refused and the client
+    /// re-plans. Errors if the store cannot be read now.
+    pub fn with_store(self, store: Arc<dyn StateStore>) -> anyhow::Result<Self> {
+        let (version, snapshot) = store.load()?;
+        {
+            let mut st = self.inner.write().unwrap();
+            st.version = version;
+            st.snapshot = snapshot;
+        }
+        Ok(Self { store: Some(store), ..self })
+    }
+
+    /// The store's version the daemon holds (`None` without a store, or before the
+    /// store's first commit).
+    pub fn state_version(&self) -> Option<i64> {
+        self.inner.read().unwrap().version
+    }
+
+    /// How many models the committed state the daemon holds has fingerprints for.
+    pub fn committed_models(&self) -> usize {
+        self.inner.read().unwrap().snapshot.fingerprints.len()
     }
 
     /// Evict a staged plan once it is `ttl` old instead of [`DEFAULT_STAGED_PLAN_TTL`].
@@ -396,12 +525,16 @@ impl ProjectCache {
                 warehouse,
                 volatile_functions,
                 set_returning_functions,
+                scalar_functions,
+                schema,
             } => {
                 let strict_refs = strict_refs || self.strict_refs;
                 let reading = match freshet_embed::reading_of(
                     warehouse.as_deref(),
                     &volatile_functions,
                     &set_returning_functions,
+                    &scalar_functions,
+                    schema.as_deref(),
                 ) {
                     Ok(reading) => reading,
                     Err(e) => return Response::Error { message: format!("{e:#}") },
@@ -412,12 +545,16 @@ impl ProjectCache {
                     warehouse: applied,
                     volatile_functions: volatile,
                     set_returning_functions: set_returning,
+                    scalar_functions: scalar,
+                    schema: models_schema,
                     ..
                 } = &mut answer
                 {
                     *applied = warehouse.map(|w| w.to_ascii_lowercase());
                     *volatile = volatile_functions;
                     *set_returning = set_returning_functions;
+                    *scalar = scalar_functions;
+                    *models_schema = schema;
                 }
                 answer
             }
@@ -479,8 +616,11 @@ impl ProjectCache {
             let refusal = freshet_sql::UndeclaredTables(undeclared);
             return Response::Error { message: format!("build_project: {refusal}") };
         }
-        // Worded once, in freshet-embed, for the reload's answer and for every plan.
-        let warnings = undeclared_warnings(&undeclared);
+        // Worded once, in freshet-embed, for the reload's answer and for every plan. An
+        // unknown function is never refused, strict or not: it is a reading Freshet is
+        // not sure of, not a reference to nothing.
+        let mut warnings = undeclared_warnings(&undeclared);
+        warnings.extend(unknown_function_warnings(&outcome.built.unknown_in_order(&models)));
         self.install(&base, outcome, incremental, costs, warnings, strict_refs)
     }
 
@@ -553,10 +693,16 @@ impl ProjectCache {
             warehouse: None,
             volatile_functions: Vec::new(),
             set_returning_functions: Vec::new(),
+            scalar_functions: Vec::new(),
+            schema: None,
         }
     }
 
     fn plan(&self, include_cost: bool, include_queue: bool) -> Response {
+        if let Err(e) = self.catch_up() {
+            let message = format!("could not read the state store, so nothing was planned: {e:#}");
+            return Response::Error { message };
+        }
         let mut guard = self.inner.write().unwrap();
         let st = &mut *guard;
         // v2 AST-canonical fingerprints (drop-in for freshet_state::fingerprint_project),
@@ -565,10 +711,15 @@ impl ProjectCache {
         let folding = reading.folding;
         let rows = rows_of_build(&st.built);
         let current = fingerprints(&st.project, &mut st.sql_halves, folding, &rows);
-        let mut changed = changed_models(&st.snapshot, &current);
+        // A fingerprint an older scheme wrote, of a model that has not changed since, is
+        // re-keyed by the commit instead of rebuilt: `freshet plan`'s rule. A state 0.4
+        // committed holds AstV2 values, which this daemon no longer writes; each one is
+        // checked once more, under the schemes it may have been written in.
+        let fp = AstFingerprinter::new().reading(&reading);
+        let freshet_fingerprint::Reconciled { current, mut changed, .. } =
+            freshet_fingerprint::reconcile_from(&st.snapshot, &st.project, &fp, current);
         // A renamed model is built under its new name, and a model that reads it there
         // and is otherwise as it was is not redefined: `freshet plan`'s rule.
-        let fp = AstFingerprinter::new().reading(&reading);
         let renames = freshet_fingerprint::follow_renames(&st.snapshot, &st.project, &current, &mut changed, &fp);
 
         // A redefined model seeds only the columns its edit can reach, proven against
@@ -594,12 +745,10 @@ impl ProjectCache {
         // daemon must not accumulate them forever. Expired plans go first; then, if
         // the cap is still reached, oldest-first (lowest token).
         let now = self.clock.now();
-        st.evict_expired(now, self.staged_plan_ttl);
-        while st.staged.len() >= MAX_STAGED_PLANS {
-            let Some(oldest) = st.staged.keys().next().copied() else { break };
-            st.evict(oldest, Eviction::Capacity);
-        }
-        st.staged.insert(token, StagedPlan { revision, snapshot: next, staged_at: now });
+        st.make_room(now, self.staged_plan_ttl);
+        let models = plan.models.len();
+        let staged = StagedPlan { revision, snapshot: next, staged_at: now, base: st.version, models };
+        st.staged.insert(token, staged);
 
         let mut wire = to_wire_with_estimate(
             &st.project,
@@ -637,11 +786,13 @@ impl ProjectCache {
             let st = self.inner.read().unwrap();
             (st.project.clone(), st.incremental.clone(), st.costs.clone(), st.warnings.clone())
         };
-        let planner = freshet_api::BackfillPlanner::new((*project).clone(), MemoryStateBackend::default());
-        match planner.plan_restatement(model, partitions) {
+        // The planner the CLI restates with: declared grains and lookback windows carry
+        // a restated day forward into the days that read it, where the planner core's
+        // identity mapping (which this used) rebuilt only the day itself.
+        match freshet_embed::plan_restatement(&project, &incremental, model, partitions) {
             Ok(plan) => {
                 let mut wire = to_wire_with_estimate(
-                    planner.project(),
+                    &project,
                     &plan,
                     &incremental,
                     &CostModel::default(),
@@ -649,7 +800,7 @@ impl ProjectCache {
                     include_queue,
                 );
                 if let Some(costs) = &costs {
-                    attach_measured(&mut wire, planner.project(), &plan, costs);
+                    attach_measured(&mut wire, &project, &plan, costs);
                 }
                 wire.warnings = warnings;
                 Response::Plan { revision: self.revision(), token: None, plan: Box::new(wire) }
@@ -666,36 +817,116 @@ impl ProjectCache {
         }
     }
 
-    fn commit(&self, token: u64) -> Response {
+    /// Before a plan, read the store's state if another writer committed since the
+    /// daemon last read it. A plan staged before stays staged: the store refuses its
+    /// commit, and that refusal says what happened.
+    fn catch_up(&self) -> anyhow::Result<()> {
+        let Some(store) = &self.store else { return Ok(()) };
+        let held = self.inner.read().unwrap().version;
+        if store.version()? == held {
+            return Ok(());
+        }
+        let (version, snapshot) = store.load()?;
         let mut st = self.inner.write().unwrap();
-        // Expire first: a plan past its TTL is not committable whether or not a sweep
-        // has reached it yet.
-        st.evict_expired(self.clock.now(), self.staged_plan_ttl);
-        match st.staged.remove(&token) {
-            None => {
-                let message = match st.evicted.get(&token) {
-                    Some(Eviction::Expired) => format!(
-                        "expired plan: token {token} waited longer than the {} staged-plan TTL \
-                         for its commit and was evicted; re-plan",
-                        human_duration(self.staged_plan_ttl)
-                    ),
-                    Some(Eviction::Capacity) => format!(
-                        "evicted plan: token {token} was dropped to keep at most \
-                         {MAX_STAGED_PLANS} uncommitted plans staged; re-plan"
-                    ),
-                    None => format!("unknown or already-committed token {token}"),
-                };
+        // Only over what this read started from. Whatever moved it meanwhile, a commit
+        // through this daemon or another catch-up, read the store too; and a plan from
+        // either is checked by the store's compare-and-swap when it commits.
+        if st.version == held {
+            st.version = version;
+            st.snapshot = snapshot;
+        }
+        Ok(())
+    }
+
+    fn commit(&self, token: u64) -> Response {
+        let (store, sp) = {
+            let mut st = self.inner.write().unwrap();
+            // Expire first: a plan past its TTL is not committable whether or not a sweep
+            // has reached it yet.
+            st.evict_expired(self.clock.now(), self.staged_plan_ttl);
+            match st.staged.remove(&token) {
+                None => {
+                    let message = match st.evicted.get(&token) {
+                        Some(Eviction::Expired) => format!(
+                            "expired plan: token {token} waited longer than the {} staged-plan TTL \
+                             for its commit and was evicted; re-plan",
+                            human_duration(self.staged_plan_ttl)
+                        ),
+                        Some(Eviction::Capacity) => format!(
+                            "evicted plan: token {token} was dropped to keep at most \
+                             {MAX_STAGED_PLANS} uncommitted plans staged; re-plan"
+                        ),
+                        None => format!("unknown or already-committed token {token}"),
+                    };
+                    return Response::Error { message };
+                }
+                Some(sp) if sp.revision != st.revision => {
+                    return Response::Error { message: "stale plan: project changed since plan; re-plan".to_string() };
+                }
+                Some(sp) => match &self.store {
+                    None => {
+                        st.snapshot = sp.snapshot;
+                        return Response::Committed { revision: st.revision, state_version: None };
+                    }
+                    // Nothing new to write: the store keeps no empty commit in its history.
+                    Some(_) if sp.base == st.version && sp.snapshot == st.snapshot => {
+                        return Response::Committed { revision: st.revision, state_version: st.version };
+                    }
+                    Some(store) => (store.clone(), sp),
+                },
+            }
+        };
+        // Outside the lock: the store is a network away, and plans, reloads and other
+        // commits must not wait on it.
+        let summary = serde_json::json!({
+            "client": concat!("freshet-serve/", env!("CARGO_PKG_VERSION")),
+            "command": "commit",
+            "models_rebuilt": sp.models,
+        });
+        match store.commit(sp.base, &sp.snapshot, summary) {
+            Ok(Landed::At(version)) => {
+                let mut st = self.inner.write().unwrap();
+                // The store was at `base` when this landed, so a catch-up meanwhile read
+                // `base` or this commit; anything else is a newer writer's, and stays.
+                if st.version == sp.base || st.version == Some(version) {
+                    st.snapshot = sp.snapshot;
+                    st.version = Some(version);
+                }
+                // The revision the plan was checked against, not `st.revision`: a reload
+                // while the store wrote has moved the daemon on, and this commit counts as
+                // made before that reload, as it would have been with a store that answered
+                // at once. The next plan compares the reloaded project with it.
+                Response::Committed { revision: sp.revision, state_version: Some(version) }
+            }
+            Ok(Landed::Moved { found }) => Response::Error {
+                message: format!(
+                    "state moved: plan {token} was computed against state version {}, and another \
+                     writer has since committed version {}; re-plan",
+                    version_text(sp.base),
+                    version_text(found)
+                ),
+            },
+            Err(e) => {
+                let message = format!(
+                    "could not commit plan {token} to the state store: {e:#}. It is still staged: retry \
+                     the commit (if the first attempt did land, the retry is refused as moved; re-plan then)"
+                );
+                // Back as it was, TTL and all: the run it records has happened, and a
+                // passing outage should not make the client plan it again. Plans staged
+                // while the store was called may have filled its slot, so room is made
+                // the way a plan makes it, among the others.
+                let mut st = self.inner.write().unwrap();
+                st.make_room(self.clock.now(), self.staged_plan_ttl);
+                st.staged.insert(token, sp);
                 Response::Error { message }
-            }
-            Some(sp) if sp.revision != st.revision => {
-                Response::Error { message: "stale plan: project changed since plan; re-plan".to_string() }
-            }
-            Some(sp) => {
-                st.snapshot = sp.snapshot;
-                Response::Committed { revision: st.revision }
             }
         }
     }
+}
+
+/// A store's version as a message names it.
+fn version_text(version: Option<i64>) -> String {
+    version.map_or_else(|| "none (no commit yet)".to_string(), |v| v.to_string())
 }
 
 /// What a plan reads of a model's SQL alone, kept beside the SQL it came from and how
@@ -718,7 +949,7 @@ impl SqlHalves {
         let (hash, shape) = match sqlscan::parse_folded(sql, folding) {
             Some(query) => {
                 let shape = SqlShape::of_query(&query, rows).ok();
-                (SqlHash::of_query(query), shape)
+                (SqlHash::of_query(query).unwrap_or_else(|| fp.hash_sql(sql)), shape)
             }
             None => (fp.hash_sql(sql), None),
         };
@@ -902,11 +1133,13 @@ impl ProjectFiles {
                 Some(path) if path.exists() => Some(json(&Some(path.clone()))?),
                 _ => None,
             },
-            // Beside the models, as the CLI reads it: no file is no warehouse, and no
-            // function declared volatile or set-returning.
+            // Beside the models, as the CLI reads it: no file is no warehouse, no
+            // function declared volatile, set-returning or scalar, and no schema.
             warehouse: settings.warehouse,
             volatile_functions: settings.volatile_functions,
             set_returning_functions: settings.set_returning_functions,
+            scalar_functions: settings.scalar_functions,
+            schema: settings.schema,
         })
     }
 
@@ -948,6 +1181,38 @@ fn read_models(dir: &std::path::Path) -> anyhow::Result<Vec<(String, String)>> {
     Ok(out)
 }
 
+/// [`StateStore`] over hosted state (feature `hosted`, which `http` turns on): a
+/// `freshet-state-server`, or any server that speaks its protocol, through the client
+/// `freshet --state URL` uses. `freshet-serve --state URL` starts from it.
+#[cfg(feature = "hosted")]
+pub mod hosted {
+    use freshet_state::StateSnapshot;
+    use freshet_state_server::client::CommitOutcome;
+    pub use freshet_state_server::client::{HostedState, TOKEN_ENV};
+
+    use super::{Landed, StateStore};
+
+    impl StateStore for HostedState {
+        fn load(&self) -> anyhow::Result<(Option<i64>, StateSnapshot)> {
+            HostedState::load(self)
+        }
+
+        /// The newest history row rather than the whole snapshot: this is asked before
+        /// every plan, and a state keeps at least its newest commit.
+        fn version(&self) -> anyhow::Result<Option<i64>> {
+            Ok(self.history(1, None)?.commits.first().map(|c| c.version))
+        }
+
+        fn commit(&self, expected: Option<i64>, snapshot: &StateSnapshot, summary: serde_json::Value)
+            -> anyhow::Result<Landed> {
+            Ok(match HostedState::commit(self, expected, snapshot, summary)? {
+                CommitOutcome::Committed(version) => Landed::At(version),
+                CommitOutcome::Conflict { found, .. } => Landed::Moved { found },
+            })
+        }
+    }
+}
+
 /// Reload the project from disk when its files change (`freshet-serve --watch`).
 ///
 /// A watched reload is a [`Request::Reload`] like any other, so it keeps every
@@ -977,8 +1242,17 @@ pub mod watch {
         _watcher: notify::RecommendedWatcher,
     }
 
+    /// The link a mounted ConfigMap or Secret swaps on each update: the kubelet writes
+    /// the new files to a new hidden directory and points `..data` at it, so the links
+    /// in the folder (`stg.sql -> ..data/stg.sql`), the paths read here, never change.
+    const SWAPPED: &str = "..data";
+
     /// Watch `files` and reload `cache` from them each time they change and then stay
     /// quiet for `quiet`, telling `report` how each reload went.
+    ///
+    /// A config file is matched as it is named, a link as the link, and as the file it
+    /// points to at the start; a folder holding one, or the project, wakes the watch
+    /// when its `..data` is swapped, so a mounted ConfigMap's every update is a reload.
     pub fn start(
         cache: Arc<ProjectCache>,
         files: ProjectFiles,
@@ -986,19 +1260,39 @@ pub mod watch {
         report: impl Fn(&Response) + Send + 'static,
     ) -> anyhow::Result<Watching> {
         let dir = canonical(&files.dir)?;
-        let configs: Vec<PathBuf> = [&files.sources, &files.materializations, &files.incremental, &files.costs]
+        let mut configs: Vec<PathBuf> = [&files.sources, &files.materializations, &files.incremental, &files.costs]
             .into_iter()
             .flatten()
-            .map(|p| canonical(p))
+            .map(|p| named(p))
             .collect::<anyhow::Result<_>>()?;
+        // A link's target too, where it is now: an edit to a file a link points at
+        // elsewhere touches the file, not the link.
+        let targets: Vec<PathBuf> = configs.iter().filter_map(|c| c.canonicalize().ok()).collect();
+        for t in targets {
+            if !configs.contains(&t) {
+                configs.push(t);
+            }
+        }
+        // Directories, not files: an editor that saves by renaming a new file over the
+        // old one would leave a watch on the old file's inode watching nothing.
+        let mut watched: Vec<PathBuf> = vec![dir.clone()];
+        for c in &configs {
+            if let Some(parent) = c.parent() {
+                if !watched.iter().any(|w| w == parent) {
+                    watched.push(parent.to_path_buf());
+                }
+            }
+        }
         let wanted = {
-            let (dir, configs) = (dir.clone(), configs.clone());
+            let (dir, configs, watched) = (dir.clone(), configs.clone(), watched.clone());
             // In `dir`, which is watched anyway; written, removed or not there yet.
             let settings = dir.join("project.json");
             move |path: &Path| {
                 (path.parent() == Some(dir.as_path()) && path.extension().is_some_and(|e| e == "sql"))
                     || path == settings
                     || configs.iter().any(|c| c == path)
+                    || (path.file_name().is_some_and(|n| n == SWAPPED)
+                        && path.parent().is_some_and(|p| watched.iter().any(|w| w == p)))
             }
         };
         let (tx, rx) = mpsc::channel::<()>();
@@ -1011,16 +1305,6 @@ pub mod watch {
                 let _ = tx.send(());
             }
         })?;
-        // Directories, not files: an editor that saves by renaming a new file over the
-        // old one would leave a watch on the old file's inode watching nothing.
-        let mut watched: Vec<PathBuf> = vec![dir];
-        for c in &configs {
-            if let Some(parent) = c.parent() {
-                if !watched.iter().any(|w| w == parent) {
-                    watched.push(parent.to_path_buf());
-                }
-            }
-        }
         for w in &watched {
             watcher.watch(w, RecursiveMode::NonRecursive)?;
         }
@@ -1038,9 +1322,19 @@ pub mod watch {
         Ok(Watching { _watcher: watcher })
     }
 
-    /// `path`, canonical. One that does not exist yet (a `--costs` file before the
-    /// first run is recorded) is its directory's canonical path joined with its name,
-    /// so the event that creates it is still recognised.
+    /// `path` as named: its directory canonical and its own name kept, so a link is
+    /// matched as the link, which a mounted ConfigMap keeps through every update while
+    /// the file it resolves to moves. One that does not exist yet (a `--costs` file
+    /// before the first run is recorded) is named the same way, so the event that
+    /// creates it is still recognised.
+    fn named(path: &Path) -> anyhow::Result<PathBuf> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return canonical(path) };
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        Ok(parent.canonicalize().map_err(|e| anyhow::anyhow!("watching {}: {e}", path.display()))?.join(name))
+    }
+
+    /// `path`, canonical. One that does not exist yet is its directory's canonical path
+    /// joined with its name.
     fn canonical(path: &Path) -> anyhow::Result<PathBuf> {
         let missing = |e: std::io::Error| anyhow::anyhow!("watching {}: {e}", path.display());
         match (path.canonicalize(), path.parent(), path.file_name()) {
@@ -1467,6 +1761,8 @@ mod tests {
             warehouse: None,
             volatile_functions: Vec::new(),
             set_returning_functions: Vec::new(),
+            scalar_functions: Vec::new(),
+            schema: None,
         })
     }
 
@@ -1512,6 +1808,8 @@ mod tests {
             warehouse: None,
             volatile_functions: Vec::new(),
             set_returning_functions: Vec::new(),
+            scalar_functions: Vec::new(),
+            schema: None,
         })
     }
 
@@ -1755,6 +2053,8 @@ mod tests {
             warehouse: None,
             volatile_functions: Vec::new(),
             set_returning_functions: Vec::new(),
+            scalar_functions: Vec::new(),
+            schema: None,
         });
         let message = commit_error(&cache, token);
         assert!(message.starts_with("stale plan"), "{message}");
@@ -1937,6 +2237,8 @@ mod tests {
             warehouse: None,
             volatile_functions: Vec::new(),
             set_returning_functions: Vec::new(),
+            scalar_functions: Vec::new(),
+            schema: None,
         })
     }
 
@@ -1970,6 +2272,108 @@ mod tests {
         assert_eq!(cache.revision(), first.revision);
         assert_full_build(&cache, CHAIN);
         assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+    }
+
+    #[test]
+    fn an_unknown_function_is_warned_of_on_every_path_never_refused_and_silenced_by_its_declaration() {
+        let cache = ProjectCache::new();
+        reloaded(load(&cache, CHAIN));
+        let with_udf = edit(CHAIN, "mart_a", "select explode_ids(a) as id from stg");
+        let reload = |strict_refs: bool, scalar: &[&str], set_returning: &[&str]| {
+            serde_json::to_value(cache.handle(Request::Reload {
+                models: owned(&with_udf),
+                sources: raw(),
+                materializations: BTreeMap::new(),
+                incremental: IncrementalConfig::default(),
+                strict_refs,
+                costs: None,
+                warehouse: None,
+                volatile_functions: Vec::new(),
+                set_returning_functions: set_returning.iter().map(|f| f.to_string()).collect(),
+                scalar_functions: scalar.iter().map(|f| f.to_string()).collect(),
+                schema: None,
+            }))
+            .unwrap()
+        };
+        let planned = || match cache.handle(Request::Plan { include_cost: false, include_queue: false }) {
+            Response::Plan { plan, .. } => plan.warnings,
+            other => panic!("{other:?}"),
+        };
+        let says = "model `mart_a` calls `explode_ids` in a select list, a function Freshet does not know";
+
+        // The edit kept the names, so the call is found incrementally; the reload and
+        // every plan say so, the plan with the function on its own field.
+        let body = reload(false, &[], &[]);
+        assert_eq!(body["full_rebuild"], false, "{body}");
+        let warnings = body["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{body}");
+        assert!(warnings[0].as_str().unwrap().starts_with(says), "{body}");
+        assert!(warnings[0].as_str().unwrap().contains("declare it in set_returning_functions"), "{body}");
+        let warnings = planned();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            (warnings[0].code.as_str(), warnings[0].model.as_str(), warnings[0].function.as_str()),
+            ("unknown_function", "mart_a", "explode_ids")
+        );
+        assert!(warnings[0].table.is_empty() && warnings[0].candidates.is_empty(), "{warnings:?}");
+
+        // A strict reload is not refused for it: strict refs are about tables.
+        let body = reload(true, &[], &[]);
+        assert_eq!((body["status"].as_str(), body["strict_refs"].as_bool()), (Some("reloaded"), Some(true)), "{body}");
+        assert_eq!(body["warnings"].as_array().map(Vec::len), Some(1), "{body}");
+
+        // Declared either way, it is known: a new declaration takes the full path, and
+        // the answer names what it read.
+        for (scalar, set_returning) in [(&["explode_ids"][..], &[][..]), (&[][..], &["explode_ids"][..])] {
+            let body = reload(false, scalar, set_returning);
+            assert_eq!(body["full_rebuild"], true, "{body}");
+            assert!(body.get("warnings").is_none(), "{body}");
+            assert!(planned().is_empty(), "declared, plans warn of nothing");
+        }
+        assert_eq!(reload(false, &["explode_ids"], &[])["scalar_functions"], serde_json::json!(["explode_ids"]));
+        let dropped = reload(false, &[], &[]);
+        let why = dropped["full_rebuild_reason"].as_str().unwrap();
+        assert!(why.starts_with("the functions declared scalar"), "dropping it takes the full path: {why}");
+    }
+
+    #[test]
+    fn a_warehouse_that_reads_names_alike_but_lacks_a_builtin_takes_the_full_path_and_warns() {
+        // BigQuery and Databricks both keep names as written, so only the warehouse
+        // itself says whether `safe_divide` is a built-in: BigQuery's, and on
+        // Databricks a function of the project's own.
+        let cache = ProjectCache::new();
+        let calls = edit(CHAIN, "mart_a", "select safe_divide(a, 2) as half from stg");
+        let reload = |warehouse: &str| {
+            serde_json::to_value(cache.handle(Request::Reload {
+                models: owned(&calls),
+                sources: raw(),
+                materializations: BTreeMap::new(),
+                incremental: IncrementalConfig::default(),
+                strict_refs: false,
+                costs: None,
+                warehouse: Some(warehouse.to_string()),
+                volatile_functions: Vec::new(),
+                set_returning_functions: Vec::new(),
+                scalar_functions: Vec::new(),
+                schema: None,
+            }))
+            .unwrap()
+        };
+        let body = reload("bigquery");
+        assert!(body.get("warnings").is_none(), "{body}");
+        assert_eq!(reload("bigquery")["full_rebuild"], false, "nothing changed");
+
+        let body = reload("databricks");
+        assert_eq!(body["full_rebuild"], true, "{body}");
+        let why = body["full_rebuild_reason"].as_str().unwrap();
+        assert!(why.starts_with("the warehouse changed"), "{why}");
+        let warnings = body["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{body}");
+        assert!(warnings[0].as_str().unwrap().contains("calls `safe_divide`"), "{body}");
+
+        let body = reload("bigquery");
+        assert_eq!(body["full_rebuild"], true, "{body}");
+        assert!(body.get("warnings").is_none(), "{body}");
     }
 
     #[test]
@@ -2092,6 +2496,8 @@ mod tests {
                 warehouse: warehouse.map(str::to_string),
                 volatile_functions: Vec::new(),
                 set_returning_functions: Vec::new(),
+                scalar_functions: Vec::new(),
+                schema: None,
             })
         };
         let shouted: Vec<(String, String)> = owned(CHAIN).into_iter().map(|(n, s)| (n, s.to_uppercase())).collect();
@@ -2121,6 +2527,57 @@ mod tests {
         assert_eq!(cache.revision(), unsaid.revision, "a refused reload keeps the revision");
     }
 
+    /// A reload naming the models' schema reads a name qualified with another schema as
+    /// that schema's table, not the model: what reads it no longer rebuilds with the
+    /// model, and the source declared under its schema is what it reads. Changing the
+    /// schema takes the full path, since it decides which tables are models; an empty
+    /// one is refused.
+    #[test]
+    fn a_reload_naming_the_models_schema_reads_another_schemas_table_as_no_model() {
+        let cache = ProjectCache::new();
+        let reload = |stg: &str, schema: Option<&str>| {
+            const MODELS: &[(&str, &str)] = &[("stg", ""), ("report", "select a from elsewhere.stg")];
+            let mut sources = raw();
+            sources.insert("elsewhere.stg".to_string(), vec!["a".to_string()]);
+            cache.handle(Request::Reload {
+                models: owned(&edit(MODELS, "stg", stg)),
+                sources,
+                materializations: BTreeMap::new(),
+                incremental: IncrementalConfig::default(),
+                strict_refs: true,
+                costs: None,
+                warehouse: None,
+                volatile_functions: Vec::new(),
+                set_returning_functions: Vec::new(),
+                scalar_functions: Vec::new(),
+                schema: schema.map(str::to_string),
+            })
+        };
+        const EDITED: &str = "select a + 1 as a from raw";
+        // The answer names the schema it read, so a client can tell this daemon read it.
+        let first = reload("select a from raw", Some("analytics"));
+        assert!(matches!(&first, Response::Reloaded { schema: Some(s), .. } if s == "analytics"), "{first:?}");
+        let (token, _) = planned(&cache);
+        assert!(matches!(cache.handle(Request::Commit { token }), Response::Committed { .. }));
+
+        let edited = reloaded(reload(EDITED, Some("analytics")));
+        assert_eq!(edited.full_rebuild, None);
+        assert_eq!(planned(&cache).1, names(&["stg"]));
+
+        let unsaid = reload(EDITED, None);
+        assert!(matches!(&unsaid, Response::Reloaded { schema: None, .. }), "{unsaid:?}");
+        let unsaid = reloaded(unsaid);
+        assert!(unsaid.full_rebuild.as_deref().is_some_and(|why| why.contains("schema")), "{unsaid:?}");
+        assert_eq!(planned(&cache).1, names(&["stg", "report"]), "by its last identifier, it is the model");
+
+        let refused = reload(EDITED, Some(" "));
+        assert!(
+            matches!(&refused, Response::Error { message } if message.starts_with("an empty `schema`")),
+            "{refused:?}"
+        );
+        assert_eq!(cache.revision(), unsaid.revision, "a refused reload keeps the revision");
+    }
+
     /// A reload declaring the project's own volatile functions rebuilds what reads a
     /// column calling one with its model, as `freshet plan` does with `project.json`;
     /// declaring others takes the full path, since they decide which columns are
@@ -2141,6 +2598,8 @@ mod tests {
                 warehouse: None,
                 volatile_functions: declared.iter().map(|d| d.to_string()).collect(),
                 set_returning_functions: Vec::new(),
+                scalar_functions: Vec::new(),
+                schema: None,
             })
         };
         const BASE: &str = "select analytics.draw(a) as a, b + 1 as b from raw";
@@ -2332,6 +2791,8 @@ mod tests {
             warehouse: None,
             volatile_functions: Vec::new(),
             set_returning_functions: Vec::new(),
+            scalar_functions: Vec::new(),
+            schema: None,
         })
     }
 
@@ -2405,5 +2866,281 @@ mod tests {
         // A reload replaces the project's files, costs included: without them, none.
         assert!(matches!(reload_costs(&cache, None), Response::Reloaded { .. }));
         assert!(priced(cache.handle(restate())).is_none());
+    }
+
+    /// A restatement through the daemon plans what the CLI plans: a declared lookback
+    /// window carries the restated day into the days that read it. The daemon used the
+    /// planner core's identity mapping, which rebuilt `mart_a` for the day itself only
+    /// and left the next day's three-day window stale.
+    #[test]
+    fn a_restatement_follows_declared_grains_and_windows_and_refuses_bad_keys() {
+        let cache = ProjectCache::new();
+        let incremental =
+            BTreeMap::from(["stg", "mart_a"].map(|m| (m.to_string(), "incremental".to_string())));
+        let config: IncrementalConfig = serde_json::from_value(json!({"models": {
+            "stg": {"grain": "Day"},
+            "mart_a": {"grain": "Day", "edges": {"stg": {"window": 3}}}
+        }}))
+        .unwrap();
+        reloaded(load_with(&cache, CHAIN, raw(), incremental, config));
+        let restate = |partitions: &[&str]| {
+            cache.handle(Request::Restate {
+                model: "stg".into(),
+                partitions: partitions.iter().map(|p| p.to_string()).collect(),
+                include_cost: false,
+                include_queue: false,
+            })
+        };
+        let plan = match restate(&["2026-06-20"]) {
+            Response::Plan { plan, .. } => plan,
+            other => panic!("{other:?}"),
+        };
+        let unit = |name: &str| {
+            let m = plan.models.iter().find(|m| m.name == name).expect(name);
+            serde_json::to_value(&m.unit).unwrap()
+        };
+        assert_eq!(unit("stg"), json!({"partitions": ["2026-06-20"]}));
+        let days = json!({"partitions": ["2026-06-20", "2026-06-21", "2026-06-22"]});
+        assert_eq!(unit("mart_a"), days, "the window runs forward");
+
+        for bad in [&[][..], &["2026-13-45"][..]] {
+            match restate(bad) {
+                Response::Error { message } => assert!(message.contains("stg"), "{message}"),
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// A state store a test can move under the daemon, as another writer would, and
+    /// take down.
+    #[derive(Default)]
+    struct FakeStore {
+        state: Mutex<(Option<i64>, StateSnapshot)>,
+        summaries: Mutex<Vec<serde_json::Value>>,
+        down: std::sync::atomic::AtomicBool,
+        /// Run once inside the next commit, before it answers: what happens on the
+        /// daemon while it waits on the store.
+        during_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl FakeStore {
+        fn up(&self) -> anyhow::Result<()> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("connection refused");
+            }
+            Ok(())
+        }
+
+        fn version_now(&self) -> Option<i64> {
+            self.state.lock().unwrap().0
+        }
+
+        fn snapshot_now(&self) -> StateSnapshot {
+            self.state.lock().unwrap().1.clone()
+        }
+
+        fn commits(&self) -> usize {
+            self.summaries.lock().unwrap().len()
+        }
+    }
+
+    impl StateStore for FakeStore {
+        fn load(&self) -> anyhow::Result<(Option<i64>, StateSnapshot)> {
+            self.up()?;
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        fn version(&self) -> anyhow::Result<Option<i64>> {
+            self.up()?;
+            Ok(self.version_now())
+        }
+
+        fn commit(&self, expected: Option<i64>, snapshot: &StateSnapshot, summary: serde_json::Value)
+            -> anyhow::Result<Landed> {
+            let during = self.during_commit.lock().unwrap().take();
+            if let Some(during) = during {
+                during();
+            }
+            self.up()?;
+            let mut state = self.state.lock().unwrap();
+            if state.0 != expected {
+                return Ok(Landed::Moved { found: state.0 });
+            }
+            let version = state.0.map_or(1, |v| v + 1);
+            *state = (Some(version), snapshot.clone());
+            self.summaries.lock().unwrap().push(summary);
+            Ok(Landed::At(version))
+        }
+    }
+
+    fn on(store: &Arc<FakeStore>) -> ProjectCache {
+        let cache = ProjectCache::new().with_store(store.clone()).unwrap();
+        reloaded(load(&cache, CHAIN));
+        cache
+    }
+
+    fn committed(response: Response) -> Option<i64> {
+        match response {
+            Response::Committed { state_version, .. } => state_version,
+            other => panic!("expected Committed, got {other:?}"),
+        }
+    }
+
+    fn all_four() -> BTreeSet<String> {
+        CHAIN.iter().map(|(name, _)| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_daemon_on_a_store_commits_to_it_and_a_restarted_one_plans_warm() {
+        let store = Arc::new(FakeStore::default());
+        let first = on(&store);
+        let (token, models) = planned(&first);
+        assert_eq!(models, all_four(), "nothing committed yet: cold");
+        assert_eq!(committed(first.handle(Request::Commit { token })), Some(1));
+        assert_eq!(store.version_now(), Some(1));
+        assert_eq!(store.snapshot_now().fingerprints.len(), 4, "the commit wrote through");
+        let summary = store.summaries.lock().unwrap()[0].clone();
+        assert_eq!(summary["command"], "commit");
+        assert_eq!(summary["models_rebuilt"], 4);
+        assert!(summary["client"].as_str().unwrap().starts_with("freshet-serve/"), "{summary}");
+
+        // A restart: a new process, the same store.
+        let second = on(&store);
+        assert_eq!((second.state_version(), second.committed_models()), (Some(1), 4));
+        match second.handle(Request::Plan { include_cost: false, include_queue: false }) {
+            Response::Plan { token: Some(token), plan, .. } => {
+                assert!(plan.models.is_empty() && !plan.cold, "warm from the store: {:?}", plan.models);
+                // Nothing new to write, so nothing is written.
+                assert_eq!(committed(second.handle(Request::Commit { token })), Some(1));
+                assert_eq!(store.commits(), 1, "no empty commit in the store's history");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A store 0.4 committed holds AstV2 fingerprints and no shapes. The daemon re-keys
+    /// each unchanged model, as `freshet plan` does, rather than planning it as edited,
+    /// which without a shape to narrow against would rebuild every column it has.
+    #[test]
+    fn a_daemon_on_a_state_0_4_committed_re_keys_it_and_rebuilds_nothing() {
+        use freshet_fingerprint::FingerprintScheme;
+        let project = build_project_with_hints(&owned(CHAIN), &raw(), &BTreeMap::new()).unwrap();
+        let as_0_4_wrote = AstFingerprinter::with_scheme(FingerprintScheme::AstV2).fingerprint_project(&project);
+        let as_0_5_writes = AstFingerprinter::new().fingerprint_project(&project);
+        assert!(as_0_4_wrote.iter().all(|(name, fp)| as_0_5_writes[name] != *fp), "the schemes differ");
+        let store = Arc::new(FakeStore::default());
+        *store.state.lock().unwrap() =
+            (Some(1), StateSnapshot { fingerprints: as_0_4_wrote, ..StateSnapshot::default() });
+
+        let cache = on(&store);
+        let (token, models) = planned(&cache);
+        assert_eq!(models, BTreeSet::new(), "re-keyed, not rebuilt");
+        assert_eq!(committed(cache.handle(Request::Commit { token })), Some(2), "the re-key is written");
+        assert_eq!(store.snapshot_now().fingerprints, as_0_5_writes);
+
+        // A real edit still rebuilds, and only what it reaches.
+        reloaded(load(&cache, &edit(CHAIN, "mart_a", "select a from stg where a > 0")));
+        assert_eq!(planned(&cache).1, names(&["mart_a"]));
+    }
+
+    #[test]
+    fn a_plan_catches_up_with_another_writer_and_one_from_before_is_refused() {
+        let store = Arc::new(FakeStore::default());
+        let (a, b) = (on(&store), on(&store));
+        let (early, _) = planned(&a);
+        let (token, _) = planned(&b);
+        assert_eq!(committed(b.handle(Request::Commit { token })), Some(1));
+
+        // `a` planned before `b` committed: the store refuses it, and says why.
+        let message = commit_error(&a, early);
+        assert!(message.starts_with("state moved:"), "{message}");
+        assert!(message.contains("version none") && message.contains("version 1"), "{message}");
+        assert_eq!(store.commits(), 1);
+
+        // Another writer forgets `mart_b`; `a`'s next plan reads that, not its own.
+        let mut theirs = store.snapshot_now();
+        theirs.fingerprints.remove("mart_b");
+        *store.state.lock().unwrap() = (Some(2), theirs);
+        let (token, models) = planned(&a);
+        assert_eq!(models, BTreeSet::from(["mart_b".to_string()]), "planned against version 2");
+        assert_eq!(committed(a.handle(Request::Commit { token })), Some(3));
+        assert_eq!(a.state_version(), Some(3));
+        assert_eq!(store.snapshot_now().fingerprints.len(), 4);
+    }
+
+    #[test]
+    fn a_commit_the_store_could_not_take_stays_staged() {
+        let store = Arc::new(FakeStore::default());
+        let cache = on(&store);
+        let (token, _) = planned(&cache);
+        store.down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let message = commit_error(&cache, token);
+        assert!(message.contains("connection refused") && message.contains("still staged"), "{message}");
+        match cache.handle(Request::Plan { include_cost: false, include_queue: false }) {
+            Response::Error { message } => assert!(message.contains("nothing was planned"), "{message}"),
+            other => panic!("a plan against a store it cannot read: {other:?}"),
+        }
+        assert!(ProjectCache::new().with_store(store.clone()).is_err(), "a daemon cannot start on it");
+
+        store.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(committed(cache.handle(Request::Commit { token })), Some(1), "the retry lands");
+        assert_eq!(cache.state_version(), Some(1));
+    }
+
+    #[test]
+    fn a_reload_while_the_store_writes_does_not_undo_the_commit() {
+        let store = Arc::new(FakeStore::default());
+        let cache = Arc::new(on(&store));
+        let (token, _) = planned(&cache);
+        let before = cache.inner.read().unwrap().revision;
+        let edit = cache.clone();
+        *store.during_commit.lock().unwrap() = Some(Box::new(move || {
+            let edited = [("stg", "select a, b, 1 as c from raw"), CHAIN[1], CHAIN[2], CHAIN[3]];
+            reloaded(load(&edit, &edited));
+        }));
+
+        // It lands, and says for which revision: the one its plan was checked against.
+        match cache.handle(Request::Commit { token }) {
+            Response::Committed { revision, state_version } => {
+                assert_eq!((revision, state_version), (before, Some(1)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(cache.inner.read().unwrap().revision > before, "the reload moved the daemon on");
+        assert_eq!(cache.state_version(), Some(1));
+        // The next plan compares the reloaded project with what landed: the edit, no more.
+        let (_, models) = planned(&cache);
+        assert!(models.contains("stg") && !models.contains("other"), "{models:?}");
+    }
+
+    #[test]
+    fn a_plan_put_back_after_a_failed_commit_keeps_within_the_cap() {
+        let store = Arc::new(FakeStore::default());
+        let cache = Arc::new(on(&store));
+        let tokens: Vec<u64> = (0..MAX_STAGED_PLANS).map(|_| planned(&cache).0).collect();
+        // While the store is called, another client stages a plan in the slot the commit
+        // freed, and then the store goes down.
+        let (other, down) = (cache.clone(), store.clone());
+        *store.during_commit.lock().unwrap() = Some(Box::new(move || {
+            planned(&other);
+            down.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        let message = commit_error(&cache, tokens[0]);
+        assert!(message.contains("still staged"), "{message}");
+        let st = cache.inner.read().unwrap();
+        assert_eq!(st.staged.len(), MAX_STAGED_PLANS, "at the cap, not over it");
+        assert!(st.staged.contains_key(&tokens[0]), "the failed commit's plan is still staged");
+        assert!(matches!(st.evicted.get(&tokens[1]), Some(Eviction::Capacity)), "the oldest other made room");
+    }
+
+    #[test]
+    fn a_daemon_without_a_store_answers_as_it_did() {
+        let cache = ProjectCache::new();
+        reloaded(load(&cache, CHAIN));
+        let (token, _) = planned(&cache);
+        let answer = serde_json::to_value(cache.handle(Request::Commit { token })).unwrap();
+        assert_eq!(answer, json!({"status": "committed", "revision": 1}), "no state_version without a store");
     }
 }

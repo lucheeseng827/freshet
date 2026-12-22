@@ -886,6 +886,7 @@ fn render_plan_reports_every_failing_model_at_once() {
             ("events".to_string(), parts(&["2026-06-20"])),
             ("other".to_string(), parts(&["2026-06-20"])),
         ]),
+        ..Default::default()
     };
     let errs = render_plan(
         &project,
@@ -918,6 +919,7 @@ fn render_plan_resolves_declarations_from_the_config_like_the_wire_does() {
         models: vec!["events".into()],
         reasons: BTreeMap::new(),
         unit: BTreeMap::from([("events".to_string(), parts(&["2026-06-20"]))]),
+        ..Default::default()
     };
     let out = render_plan(
         &project,
@@ -982,6 +984,7 @@ fn plan_of(models: &[&str]) -> BackfillPlan {
         models: models.iter().map(|m| m.to_string()).collect(),
         reasons: BTreeMap::new(),
         unit: BTreeMap::new(),
+        ..Default::default()
     }
 }
 

@@ -68,6 +68,7 @@ CASES = {
     "captured v2 fan-in": (fixture("captured_v2_fan_in.json"), None),
     "v2 edges beat a stale graph": (fixture("captured_v2_fan_in.json"), {"mart_revenue": ["stg_orders"]}),
     "captured v3 widening": (fixture("captured_v3_with_a_widening.json"), None),
+    "captured v11 owed re-plan": (fixture("captured_v11_owed_replan.json"), None),
     "handwritten v4": (fixture("handwritten_v4_sql.json"), None),
     "v1 fan-in, attribution only": ({"models": [direct("a"), direct("b"), downstream("mart", "a")]}, None),
     "v1 fan-in with a graph": ({"models": [direct("a"), direct("b"), downstream("mart", "a")]}, {"mart": ["a", "b"]}),

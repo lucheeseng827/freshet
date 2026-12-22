@@ -66,6 +66,23 @@ for task in tasks:
   the rule `freshet submit` and dagron-state take links by. `freshet-airflow` and
   `freshet-dagster` take it as `links=`.
 
+* **In a notebook**: a cell whose value is a `Plan` shows it as a table (`Plan._repr_html_`):
+  each model in plan order, why it is in the plan, how much of it rebuilds, what it
+  writes and what it waits for, with a cold plan, the planner's warnings and any
+  widened write said under it, in `explain`'s words. `Plan.rows()` is the same plan
+  as data, one dict per model (`model`, `reason`, `because_of`, `via_columns`,
+  `unit`, `partitions`, `depends_on`, `writes`, `widened`), for
+  `pandas.DataFrame(plan.rows())`. Neither imports pandas or Jupyter.
+
+  ```python
+  from freshet_planner import plan_dict
+  from freshet_plan import parse_plan
+
+  plan = parse_plan(plan_dict(request))
+  plan                      # a table, in Jupyter
+  [r["model"] for r in plan.rows() if r["because_of"] == "stg_customers"]
+  ```
+
 `next_state` rides along opaquely on `parse_plan(...).next_state`. Committing it
 after a successful run belongs to whatever owns the state file.
 

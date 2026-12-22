@@ -9,5 +9,9 @@
     "id",
     "name",
     "region"
+  ],
+  "elsewhere.stg_orders": [
+    "id",
+    "amount_cents"
   ]
 }

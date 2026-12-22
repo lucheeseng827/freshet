@@ -95,7 +95,7 @@ __all__ = [
     "unknown_placeholders",
 ]
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 #: The contract revision this package reads — the planner's own
 #: ``freshet_embed::WIRE_CONTRACT_VERSION``, which dagron-state stamps too. Bump it
@@ -105,8 +105,12 @@ __version__ = "0.4.1"
 #: ``cost.measured``, which this package does not read either; v8 added ``warnings``,
 #: which :class:`Plan` carries and each :class:`Task` its own model's; v9 added
 #: ``volatile_functions`` on the request, which a caller sends in its request dict,
-#: and v10 ``set_returning_functions``, the same way.)
-WIRE_CONTRACT_VERSION = "planner-embed/10"
+#: and v10 ``set_returning_functions``, the same way; v11 added ``changed_columns`` and
+#: ``owed`` on each model, which :class:`PlanModel` carries; v12 added
+#: ``scalar_functions`` and ``schema`` on the request, which a caller sends in its
+#: request dict, and the ``unknown_function`` warning, whose ``function``
+#: :class:`PlanWarning` carries.)
+WIRE_CONTRACT_VERSION = "planner-embed/12"
 
 #: The replace strategies, spelled as the wire (and the project's config) spells them.
 REPLACE_STRATEGIES = ("insert_overwrite", "delete_insert", "merge", "replace_where", "full_refresh")
@@ -285,6 +289,13 @@ class PlanModel:
     depends_on: Optional[Tuple[str, ...]] = None
     replace: Optional[Replace] = None
     sql: Optional[Sql] = None
+    #: Contract v11: every column of this model the plan moves, from every change that
+    #: reaches it, where ``via_columns`` names one cause's. Empty for a model with no
+    #: known columns, and from a producer that predates the field.
+    changed_columns: Tuple[str, ...] = ()
+    #: Contract v11: rebuilt because the ledger owes it partitions, from a restatement
+    #: not yet settled or a run that died, whether or not it also changed.
+    owed: bool = False
 
     @property
     def reason(self) -> str:
@@ -309,17 +320,26 @@ class PlanFailure:
 class PlanWarning:
     """What the planner wants read before a plan runs (contract v8).
 
-    ``code`` says which kind; today only ``undeclared_table``: a table ``model`` reads
-    that is neither a model nor a declared source but is one edit from one of
-    ``candidates``. It was planned as external, so ``model`` lost its edge and runs
-    beside the model it most likely meant. ``message`` is the sentence to show.
+    ``code`` says which kind, and ``message`` is the sentence to show:
+
+    * ``undeclared_table``: a table ``model`` reads that is neither a model nor a
+      declared source but is one edit from one of ``candidates``. It was planned as
+      external, so ``model`` lost its edge and runs beside the model it most likely
+      meant.
+    * ``unknown_function`` (contract v12): ``model`` calls ``function`` in a select
+      list, a function the planner neither has built in nor was told about. It was read
+      as returning one value; if it returns rows, the plan can leave out a model whose
+      rows it changed.
+
+    A field a kind does not have is empty.
     """
 
     code: str
     message: str
     model: str
-    table: str
+    table: str = ""
     candidates: Tuple[str, ...] = ()
+    function: str = ""
 
 
 @dataclass(frozen=True)
@@ -340,6 +360,21 @@ class Plan:
     #: Contract v8: what the planner wants read first, about the whole project, not
     #: only the models in this plan. Absent on the wire when there is none.
     warnings: Tuple[PlanWarning, ...] = ()
+
+    def rows(self) -> List[Dict[str, Any]]:
+        """One plain dict per model, in plan order: ``pandas.DataFrame(plan.rows())``.
+
+        See :func:`freshet_plan.notebook.rows` for the keys.
+        """
+        from .notebook import rows
+
+        return rows(self)
+
+    def _repr_html_(self) -> str:
+        """The plan as a table, which Jupyter shows when a cell's value is a plan."""
+        from .notebook import html
+
+        return html(self)
 
 
 # ── parsing ────────────────────────────────────────────────────────────────────
@@ -386,8 +421,10 @@ def warnings_elsewhere(plan: PlanInput) -> Tuple[str, ...]:
 
 
 def _parse_warnings(raw: Any) -> Tuple[PlanWarning, ...]:
-    """``warnings`` as serde reads it: an array of objects with every field present.
-    An unknown ``code`` is read, not refused: a warning is to be shown, whatever its kind."""
+    """``warnings`` as serde reads it: an array of objects, each with ``code``,
+    ``message`` and ``model``; the fields of one kind (``table``, ``candidates``,
+    ``function``) are read when present. An unknown ``code`` is read, not refused: a
+    warning is to be shown, whatever its kind."""
     if not isinstance(raw, list):
         raise ContractViolation(f"plan.warnings: expected an array, got {_kind(raw)}")
     out = []
@@ -399,8 +436,9 @@ def _parse_warnings(raw: Any) -> Tuple[PlanWarning, ...]:
                 code=_string(_required(obj, "code", where), f"{where}.code"),
                 message=_string(_required(obj, "message", where), f"{where}.message"),
                 model=_string(_required(obj, "model", where), f"{where}.model"),
-                table=_string(_required(obj, "table", where), f"{where}.table"),
-                candidates=_strings(_required(obj, "candidates", where), f"{where}.candidates"),
+                table=_string(obj.get("table", ""), f"{where}.table"),
+                candidates=_strings(obj.get("candidates", []), f"{where}.candidates"),
+                function=_string(obj.get("function", ""), f"{where}.function"),
             )
         )
     return tuple(out)
@@ -428,7 +466,16 @@ def _parse_model(raw: Any, where: str) -> PlanModel:
         depends_on=depends_on,
         replace=_parse_replace(obj.get("replace"), f"{where}.replace"),
         sql=_parse_sql(obj.get("sql"), f"{where}.sql"),
+        changed_columns=_strings(obj.get("changed_columns", []), f"{where}.changed_columns"),
+        owed=_owed(obj.get("owed", False), f"{where}.owed"),
     )
+
+
+def _owed(raw: Any, where: str) -> bool:
+    """``owed`` as serde reads it: a JSON boolean, or a violation."""
+    if not isinstance(raw, bool):
+        raise ContractViolation(f"{where}: expected a boolean, got {_kind(raw)}")
+    return raw
 
 
 def _parse_reason(value: Any, where: str) -> Tuple[Optional[str], Tuple[str, ...]]:

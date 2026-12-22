@@ -191,6 +191,25 @@ fn two_relations_sharing_a_name_leave_their_readers_on_model_level_lineage() {
 }
 
 #[test]
+fn a_qualified_name_reads_as_dbt_drew_the_edges() {
+    // dbt draws a model's edges from its ref() and source() calls, so a table named as
+    // written, `elsewhere.stg_orders`, is no edge whatever its last name: the dbt
+    // reading needs no models' schema. And a model compiled SQL names by another
+    // schema, as `--defer` names one it takes from production, is still that model.
+    let dbt = Dbt::default()
+        .source("app", "orders", &["id", "amount"])
+        .model(
+            M::new("stg_orders", "select id, amount from \"raw\".\"app\".\"orders\"").reads(&["source.pkg.app.orders"]),
+        )
+        .model(M::new("report", "select id, amount from elsewhere.stg_orders"))
+        .model(
+            M::new("deferred", "select id, amount from \"prod\".\"analytics\".\"stg_orders\"")
+                .reads(&[&uid("stg_orders")]),
+        );
+    assert_eq!(plan(&dbt.project(), "stg_orders", &["amount"]), ["stg_orders", "deferred"]);
+}
+
+#[test]
 fn an_ephemeral_model_dbt_inlined_as_a_cte_still_carries_its_changes_to_its_reader() {
     let flags_sql = "select id, kind = 'x' as is_x from \"raw\".\"app\".\"events\"";
     let dbt = Dbt::default()

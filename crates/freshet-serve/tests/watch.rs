@@ -207,3 +207,98 @@ fn project_json_s_set_returning_functions_are_watched() {
         other => panic!("{other:?}"),
     }
 }
+
+/// And its scalar functions: declaring one changes which calls are warned of, so it
+/// reloads as a full rebuild, and the answer names it back.
+#[test]
+fn project_json_s_scalar_functions_are_watched() {
+    let d = dir("scalar");
+    let (_cache, rx, _watching) = watched(&d);
+    write(&d, "project.json", r#"{"scalar_functions": ["fiscal_quarter"]}"#);
+    match next(&rx) {
+        Response::Reloaded { full_rebuild_reason: Some(why), scalar_functions, .. } => {
+            assert!(why.contains("scalar"), "{why}");
+            assert_eq!(scalar_functions, ["fiscal_quarter"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// And the models' schema: naming it decides which tables are models, so it reloads as
+/// a full rebuild, and the answer names it back.
+#[test]
+fn project_json_s_schema_is_watched() {
+    let d = dir("schema");
+    let (_cache, rx, _watching) = watched(&d);
+    write(&d, "project.json", r#"{"schema": "analytics"}"#);
+    match next(&rx) {
+        Response::Reloaded { full_rebuild_reason: Some(why), schema, .. } => {
+            assert!(why.contains("schema"), "{why}");
+            assert_eq!(schema.as_deref(), Some("analytics"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// One update of a folder laid out as the kubelet mounts a ConfigMap: `files` written
+/// to a new hidden directory, `..data` swapped to it, a link for each file in the
+/// folder (`stg.sql -> ..data/stg.sql`), and the previous hidden directory removed.
+/// The links the daemon reads stay the same paths through every update.
+#[cfg(unix)]
+fn configmap_update(dir: &Path, generation: u32, files: &[(&str, &str)]) {
+    let hidden = format!("..2026_12_16_00_00_0{generation}.000000001");
+    std::fs::create_dir(dir.join(&hidden)).unwrap();
+    for (name, body) in files {
+        write(&dir.join(&hidden), name, body);
+    }
+    std::os::unix::fs::symlink(&hidden, dir.join("..data_tmp")).unwrap();
+    std::fs::rename(dir.join("..data_tmp"), dir.join("..data")).unwrap();
+    for (name, _) in files {
+        let link = dir.join(name);
+        if std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(Path::new("..data").join(name), &link).unwrap();
+        }
+    }
+    if generation > 1 {
+        std::fs::remove_dir_all(dir.join(format!("..2026_12_16_00_00_0{}.000000001", generation - 1))).unwrap();
+    }
+}
+
+/// A mounted ConfigMap's update is a reload, the first and every one after it, whether
+/// or not its config files are named on the command line: the daemon wakes on the
+/// `..data` swap, and reads each config file through the link it was given.
+#[cfg(unix)]
+#[test]
+fn every_update_of_a_mounted_configmap_is_a_reload() {
+    for with_configs in [false, true] {
+        let d = dir(if with_configs { "configmap-configs" } else { "configmap" });
+        let sources = |cols: &str| format!(r#"{{"raw": [{cols}]}}"#);
+        configmap_update(&d, 1, &[("stg.sql", "select a, b from raw"), ("sources.json", &sources(r#""a", "b""#))]);
+        let files = ProjectFiles {
+            dir: d.clone(),
+            sources: with_configs.then(|| d.join("sources.json")),
+            materializations: None,
+            incremental: None,
+            costs: None,
+        };
+        let cache = Arc::new(ProjectCache::new());
+        assert!(matches!(cache.handle(files.reload_request().unwrap()), Response::Reloaded { .. }));
+        let (tx, rx) = mpsc::channel();
+        let _watching = watch::start(cache.clone(), files, Duration::from_millis(50), move |r| {
+            let _ = tx.send(r.clone());
+        })
+        .unwrap();
+        let before = cache.revision();
+
+        configmap_update(&d, 2, &[("stg.sql", "select a from raw"), ("sources.json", &sources(r#""a", "b""#))]);
+        assert!(matches!(next(&rx), Response::Reloaded { .. }), "the first update");
+        assert_eq!(cache.revision(), before + 1);
+
+        let update = [("stg.sql", "select a from raw"), ("mart.sql", "select a from stg")];
+        configmap_update(&d, 3, &[update[0], update[1], ("sources.json", &sources(r#""a", "b", "c""#))]);
+        let reloaded = next(&rx);
+        assert!(matches!(reloaded, Response::Reloaded { .. }), "the next update: {reloaded:?}");
+        while rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
+        assert_eq!(graph(&cache), ["stg", "mart"], "with configs named: {with_configs}");
+    }
+}

@@ -27,12 +27,15 @@ from freshet_sdk import (
     PlannerError,
     Queue,
     UndeclaredTableWarning,
+    UnknownFunctionWarning,
     WorkItem,
     load_costs,
     load_project,
     load_warehouse,
+    load_schema,
     load_volatile_functions,
     load_set_returning_functions,
+    load_scalar_functions,
 )
 
 
@@ -227,12 +230,15 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length).decode("utf-8")
         self.server.requests.append(
             {"path": self.path, "method": "POST", "body": json.loads(raw) if raw else None,
-             "content_type": self.headers.get("Content-Type")}
+             "content_type": self.headers.get("Content-Type"),
+             "authorization": self.headers.get("Authorization")}
         )
         self._reply(self.server.next_response)
 
     def do_GET(self):  # noqa: N802
-        self.server.requests.append({"path": self.path, "method": "GET", "body": None})
+        self.server.requests.append(
+            {"path": self.path, "method": "GET", "body": None, "authorization": self.headers.get("Authorization")}
+        )
         self._reply(self.server.next_response)
 
     def _reply(self, body):
@@ -285,6 +291,45 @@ class ClientConstructionTests(unittest.TestCase):
 
     def test_strips_a_trailing_slash_so_paths_do_not_double_up(self):
         self.assertEqual(Client("http://h:1/").base_url, "http://h:1")
+
+
+class ClientTokenTests(DaemonTestCase):
+    """A daemon with ``FRESHET_SERVE_TOKEN`` answers 401 to ``/rpc`` without it."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved = os.environ.pop(Client.TOKEN_ENV, None)
+
+    def tearDown(self):
+        os.environ.pop(Client.TOKEN_ENV, None)
+        if self.saved is not None:
+            os.environ[Client.TOKEN_ENV] = self.saved
+        super().tearDown()
+
+    def test_a_token_is_sent_as_a_bearer_header_on_every_request(self):
+        client = Client(self.client.base_url, timeout=5, token="dev-token")
+        client.plan()
+        self.assertEqual(self.last["authorization"], "Bearer dev-token")
+        client.health()
+        self.assertEqual((self.last["method"], self.last["authorization"]), ("GET", "Bearer dev-token"))
+
+    def test_the_token_is_read_from_the_daemons_variable_when_none_is_given(self):
+        os.environ[Client.TOKEN_ENV] = "from-env"
+        Client(self.client.base_url, timeout=5).plan()
+        self.assertEqual(self.last["authorization"], "Bearer from-env")
+        Client(self.client.base_url, timeout=5, token="").plan()
+        self.assertIsNone(self.last["authorization"], "an empty token sends none")
+
+    def test_no_token_sends_no_header_and_none_leaks_into_an_error(self):
+        self.client.plan()
+        self.assertIsNone(self.last["authorization"])
+        self.server.next_response = {"status": "error", "message": "unauthorized"}
+        self.server.http_status = 401
+        client = Client(self.client.base_url, timeout=5, token="s3cret")
+        with self.assertRaises(PlannerError) as ctx:
+            client.plan()
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertNotIn("s3cret", str(ctx.exception) + repr(client))
 
 
 class ClientPlanTests(DaemonTestCase):
@@ -400,6 +445,53 @@ class ClientPlanTests(DaemonTestCase):
         }
         self.client.reload({"a": "select 1"}, set_returning_functions=("analytics.spread",))
         self.assertEqual(self.last["body"]["set_returning_functions"], ["analytics.spread"])
+
+    def test_scalar_functions_are_sent_only_when_declared_and_checked(self):
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        self.client.reload({"a": "select 1"}, scalar_functions=[])
+        self.assertNotIn("scalar_functions", self.last["body"])
+        with self.assertRaises(ValueError):
+            self.client.reload({"a": "select 1"}, scalar_functions="fiscal_quarter")
+        # A daemon older than the field answers without it.
+        with self.assertRaises(PlannerError) as caught:
+            self.client.reload({"a": "select 1"}, scalar_functions=["fiscal_quarter"])
+        self.assertIn("did not confirm scalar_functions ['fiscal_quarter']", caught.exception.message)
+        self.server.next_response = {
+            "status": "reloaded", "revision": 1, "models": 1, "strict_refs": False,
+            "scalar_functions": ["fiscal_quarter"],
+        }
+        self.client.reload({"a": "select 1"}, scalar_functions=("fiscal_quarter",))
+        self.assertEqual(self.last["body"]["scalar_functions"], ["fiscal_quarter"])
+
+    def test_the_models_schema_is_sent_only_when_given_and_checked(self):
+        self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
+        self.client.reload({"a": "select 1"})
+        self.assertNotIn("schema", self.last["body"])
+        with self.assertRaises(ValueError):
+            self.client.reload({"a": "select 1"}, schema=["analytics"])
+        # A daemon older than the field answers without it.
+        with self.assertRaises(PlannerError) as caught:
+            self.client.reload({"a": "select 1"}, schema="analytics")
+        self.assertIn("did not confirm schema 'analytics'", caught.exception.message)
+        self.server.next_response = {
+            "status": "reloaded", "revision": 1, "models": 1, "strict_refs": False, "schema": "analytics",
+        }
+        self.client.reload({"a": "select 1"}, schema="analytics")
+        self.assertEqual(self.last["body"]["schema"], "analytics")
+
+    def test_an_unknown_function_is_raised_as_its_own_warning(self):
+        near = "model `mart` reads `stgg`, which is neither a model nor a declared source: did you mean `stg`?"
+        unknown = (
+            "model `mart` calls `explode_tags` in a select list, a function Freshet does not know, and reads it "
+            "as returning one value. If it returns rows, declare it in set_returning_functions, or the plan can "
+            "leave out a model whose rows it changes; if it returns one value, declare it in scalar_functions."
+        )
+        self.server.next_response = {"status": "reloaded", "revision": 3, "models": 2, "warnings": [near, unknown]}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.client.reload({"stg": "select 1", "mart": "select explode_tags(a) from stgg"})
+        self.assertEqual([(w.category, str(w.message)) for w in caught],
+                         [(UndeclaredTableWarning, near), (UnknownFunctionWarning, unknown)])
 
     def test_strict_refs_is_sent_only_when_asked_for(self):
         self.server.next_response = {"status": "reloaded", "revision": 1, "models": 1, "strict_refs": False}
@@ -552,6 +644,17 @@ class LoadProjectTests(unittest.TestCase):
 
 
 class PlanWarningTest(unittest.TestCase):
+    def test_a_v12_warning_names_its_function(self):
+        warning = {"code": "unknown_function", "message": "m", "model": "mart",
+                   "table": "", "candidates": [], "function": "explode_tags"}
+        bare = {"code": "c", "message": "m", "model": "x"}
+        body = {"status": "plan", "revision": 1, "token": 0, "plan": {"models": [], "warnings": [warning, bare]}}
+        (w, other) = Plan.from_wire(body).warnings
+        self.assertEqual((w.code, w.model, w.function, w.table, w.candidates),
+                         ("unknown_function", "mart", "explode_tags", "", []))
+        # A kind's own fields may be left out.
+        self.assertEqual((other.table, other.candidates, other.function), ("", [], ""))
+
     def test_a_plan_carries_the_planners_warnings(self):
         body = {
             "status": "plan",
@@ -653,6 +756,33 @@ class MeasuredCostTest(unittest.TestCase):
                     load_volatile_functions(d)
         finally:
             shutil.rmtree(d)
+
+    def test_load_schema_reads_project_json_beside_the_rest(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(load_schema(d))
+            with open(os.path.join(d, "project.json"), "w", encoding="utf-8") as fh:
+                json.dump({"warehouse": "postgres", "schema": "analytics"}, fh)
+            self.assertEqual(load_schema(d), "analytics")
+            self.assertEqual(load_warehouse(d), "postgres")
+            for body in [{"schema": 5}, {"schema": " "}, {"schemas": "analytics"}]:
+                with open(os.path.join(d, "project.json"), "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                with self.assertRaises(ValueError):
+                    load_schema(d)
+
+    def test_load_scalar_functions_reads_project_json_beside_the_rest(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(load_scalar_functions(d), [])
+            with open(os.path.join(d, "project.json"), "w", encoding="utf-8") as fh:
+                json.dump({"warehouse": "postgres", "set_returning_functions": ["spread"],
+                           "scalar_functions": ["fiscal_quarter"]}, fh)
+            self.assertEqual(load_scalar_functions(d), ["fiscal_quarter"])
+            self.assertEqual(load_set_returning_functions(d), ["spread"])
+            for body in [{"scalar_functions": "fiscal_quarter"}, {"scalar_functions": [" "]}]:
+                with open(os.path.join(d, "project.json"), "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                with self.assertRaises(ValueError):
+                    load_scalar_functions(d)
 
     def test_load_set_returning_functions_reads_project_json_beside_the_rest(self):
         d = tempfile.mkdtemp()

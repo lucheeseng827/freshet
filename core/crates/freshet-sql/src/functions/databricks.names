@@ -1,0 +1,96 @@
+# Databricks SQL's and Spark SQL's functions, from their references: each returns one
+# value. The generators (`explode`, `inline`, `posexplode`, `stack`) return rows and
+# are the set-returning list's. Names separated by whitespace; `#` starts a comment.
+# A built-in missing here plans with a warning until it is added, or the project
+# declares it in `scalar_functions`.
+
+# Aggregate and window
+aggregate any any_value approx_count_distinct approx_percentile approx_top_k
+array_agg avg bit_and bit_or bit_xor bitmap_construct_agg bitmap_or_agg bool_and
+bool_or collect_list collect_set corr count count_if count_min_sketch covar_pop
+covar_samp cume_dist dense_rank every first first_value histogram_numeric
+hll_sketch_agg hll_union_agg kurtosis lag last last_value lead max max_by mean median
+min min_by mode nth_value ntile percent_rank percentile percentile_approx
+percentile_cont percentile_disc rank regr_avgx regr_avgy regr_count regr_intercept
+regr_r2 regr_slope regr_sxx regr_sxy regr_syy row_number skewness some std stddev
+stddev_pop stddev_samp sum try_avg try_sum var_pop var_samp variance
+
+# Arrays, maps and structs
+array array_append array_compact array_contains array_distinct array_except
+array_insert array_intersect array_join array_max array_min array_position
+array_prepend array_remove array_repeat array_size array_sort array_union
+arrays_overlap arrays_zip cardinality element_at exists filter flatten forall get map
+map_concat map_contains_key map_entries map_filter map_from_arrays map_from_entries
+map_keys map_values map_zip_with named_struct reduce sequence shuffle size slice
+sort_array str_to_map struct transform transform_keys transform_values
+try_element_at zip_with
+
+# Conversion, conditional and semi-structured
+bigint binary boolean cast date decimal double float int smallint string timestamp
+tinyint to_binary to_char to_number to_varchar try_cast try_to_binary try_to_number
+assert_true coalesce decode equal_null if iff ifnull isnan isnotnull isnull nanvl
+nullifzero nvl nvl2 raise_error zeroifnull from_avro from_csv from_json from_protobuf
+from_xml get_json_object is_variant_null json_array_length json_object_keys
+parse_json schema_of_csv schema_of_json schema_of_variant schema_of_xml to_avro
+to_csv to_json to_protobuf to_variant_object to_xml try_parse_json try_variant_get
+variant_get xpath xpath_boolean xpath_double xpath_float xpath_int xpath_long
+xpath_number xpath_short xpath_string
+
+# Date and time
+add_months convert_timezone curdate current_timezone date_add date_diff date_format
+date_from_unix_date date_part date_sub date_trunc dateadd datediff datepart day
+dayofmonth dayofweek dayofyear extract from_unixtime from_utc_timestamp hour last_day
+make_date make_dt_interval make_interval make_timestamp make_timestamp_ltz
+make_timestamp_ntz make_ym_interval minute month months_between next_day now quarter
+second timediff timestamp_micros timestamp_millis timestamp_seconds timestampadd
+timestampdiff to_date to_timestamp to_timestamp_ltz to_timestamp_ntz to_unix_timestamp
+to_utc_timestamp trunc try_to_timestamp unix_date unix_micros unix_millis
+unix_seconds unix_timestamp weekday weekofyear window window_time year
+
+# Math and bits
+abs acos acosh asin asinh atan atan2 atanh bin bit_count bit_get bit_reverse
+bitmap_bit_position bitmap_bucket_number bitmap_count bround cbrt ceil ceiling conv
+cos cosh cot csc degrees div e exp expm1 factorial floor getbit greatest hex hypot
+least ln log log10 log1p log2 mod negative pi pmod positive pow power radians rand
+randn random rint round sec shiftleft shiftright shiftrightunsigned sign signum sin
+sinh sqrt tan tanh try_add try_divide try_multiply try_subtract unhex width_bucket
+
+# String, binary and hashing
+aes_decrypt aes_encrypt ascii base64 bit_length btrim char char_length
+character_length charindex chr concat concat_ws contains crc32 elt encode endswith
+find_in_set format_number format_string hash ilike initcap instr is_valid_utf8 lcase
+left len length levenshtein like locate lower lpad ltrim luhn_check make_valid_utf8
+mask md5 octet_length overlay parse_url position printf regexp regexp_count
+regexp_extract regexp_extract_all regexp_instr regexp_like regexp_replace
+regexp_substr repeat replace reverse right rlike rpad rtrim sentences sha sha1 sha2
+soundex space split split_part startswith substr substring substring_index
+to_binary translate trim try_aes_decrypt try_to_binary ucase unbase64 upper
+url_decode url_encode uuid xxhash64
+
+# Context, geospatial and AI
+current_catalog current_database current_metastore current_recipient current_schema
+current_user current_version input_file_block_length input_file_block_start
+input_file_name is_account_group_member is_member java_method
+monotonically_increasing_id reflect session_user spark_partition_id typeof user
+version h3_boundaryasgeojson h3_boundaryaswkb h3_boundaryaswkt h3_centerasgeojson
+h3_centeraswkb h3_centeraswkt h3_compact h3_distance h3_h3tostring h3_hexring
+h3_ischildof h3_ispentagon h3_isvalid h3_kring h3_kringdistances h3_longlatash3
+h3_longlatash3string h3_maxchild h3_minchild h3_pointash3 h3_pointash3string
+h3_polyfillash3 h3_polyfillash3string h3_resolution h3_stringtoh3 h3_tochildren
+h3_toparent h3_try_polyfillash3 h3_uncompact h3_validate st_area st_asbinary
+st_asgeojson st_astext st_aswkb st_aswkt st_buffer st_centroid st_contains
+st_distance st_geomfromgeojson st_geomfromtext st_geomfromwkb st_intersects
+st_length st_point st_setsrid st_srid st_transform st_x st_y ai_analyze_sentiment
+ai_classify ai_extract ai_fix_grammar ai_gen ai_mask ai_query ai_similarity
+ai_summarize ai_translate
+# Spatial (ST_) functions beyond those above
+st_addpoint st_asewkb st_asewkt st_azimuth st_boundary st_closestpoint st_concavehull
+st_convexhull st_covers st_difference st_dimension st_disjoint st_distancesphere
+st_distancespheroid st_dwithin st_endpoint st_envelope st_equals st_exteriorring
+st_flipcoordinates st_geogfromgeojson st_geogfromtext st_geogfromwkb st_geogfromwkt
+st_geohash st_geometryn st_geometrytype st_geomfromewkb st_geomfromgeohash
+st_geomfromwkt st_interiorringn st_intersection st_isempty st_isvalid st_m
+st_makeline st_makepolygon st_multi st_ndims st_npoints st_numgeometries
+st_numinteriorrings st_perimeter st_pointfromgeohash st_pointn st_rotate st_scale
+st_simplify st_startpoint st_touches st_translate st_union st_within st_xmax
+st_xmin st_ymax st_ymin st_z st_zmax st_zmin

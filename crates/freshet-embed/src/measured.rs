@@ -190,6 +190,7 @@ pub fn estimate(project: &Project, plan: &BackfillPlan, costs: &Costs) -> Option
         models: estimate_unpruned(project, plan, &rate).per_model.into_iter().map(|m| m.model).collect(),
         reasons: BTreeMap::new(),
         unit: BTreeMap::new(),
+        ..Default::default()
     };
     let (unpruned, _, _) = priced(&unpruned_plan);
     Some(MeasuredEstimate { unit: costs.unit.clone(), total, measured, per_cu, unpruned, per_model })
@@ -209,6 +210,7 @@ fn per_cu(project: &Project, costs: &Costs, rate: &CostModel) -> Option<f64> {
             models: vec![name.clone()],
             reasons: BTreeMap::new(),
             unit: BTreeMap::new(),
+            ..Default::default()
         };
         let full_cu = whole(estimate_compute_units(project, &whole_plan, rate).total);
         if let (Some(v), true) = (median(&runs.full), full_cu > 0.0) {

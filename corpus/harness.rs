@@ -38,8 +38,21 @@ pub struct Case {
     pub must: BTreeMap<String, String>,
     /// Planner -> model -> why that planner rebuilds it anyway.
     pub over: BTreeMap<String, BTreeMap<String, String>>,
-    /// `code model table` of each warning the after-plan carries.
+    /// `code model subject` of each warning the after-plan carries.
     pub warnings: BTreeSet<String>,
+    /// What the after-plan does once the functions `project.json` declares are left
+    /// out of both sides, for a case that declares some.
+    pub without_declarations: Option<WithoutDeclarations>,
+}
+
+/// A case planned with neither side's function declarations, by the planners that
+/// report warnings: what it warns of, and which `must` models it leaves out because of
+/// what it no longer knows. The record of what a declaration is for.
+pub struct WithoutDeclarations {
+    /// `code model subject` of each warning.
+    pub warnings: BTreeSet<String>,
+    /// Model -> why the plan leaves it out, though it must rebuild.
+    pub leaves_out: BTreeMap<String, String>,
 }
 
 impl Case {
@@ -61,11 +74,32 @@ impl Case {
 }
 
 /// One side of a case, as a project: its models (sorted by name), its sources, and
-/// the warehouse its `project.json` names.
+/// the warehouse, the models' schema and the functions its `project.json` names.
 pub struct Side {
     pub models: Vec<(String, String)>,
     pub sources: BTreeMap<String, Vec<String>>,
     pub warehouse: Option<String>,
+    pub schema: Option<String>,
+    pub volatile_functions: Vec<String>,
+    pub set_returning_functions: Vec<String>,
+    pub scalar_functions: Vec<String>,
+}
+
+impl Side {
+    /// This side with no function declared, as a project that does not say.
+    pub fn undeclared(mut self) -> Side {
+        self.volatile_functions.clear();
+        self.set_returning_functions.clear();
+        self.scalar_functions.clear();
+        self
+    }
+
+    /// Whether `project.json` declares any function.
+    pub fn declares_functions(&self) -> bool {
+        !(self.volatile_functions.is_empty()
+            && self.set_returning_functions.is_empty()
+            && self.scalar_functions.is_empty())
+    }
 }
 
 /// What a planner planned for the after side.
@@ -130,20 +164,31 @@ fn case(dir: &Path) -> Case {
             over.insert(planner.clone(), models);
         }
     }
-    let warnings = match spec.get("warnings") {
+    let warnings_in = |list: Option<&Value>, what: &str| match list {
         None => BTreeSet::new(),
         Some(list) => list
             .as_array()
-            .unwrap_or_else(|| panic!("{name}: warnings is a list"))
+            .unwrap_or_else(|| panic!("{name}: {what} is a list"))
             .iter()
-            .map(|w| w.as_str().unwrap_or_else(|| panic!("{name}: a warning is `code model table`")).to_string())
+            .map(|w| w.as_str().unwrap_or_else(|| panic!("{name}: a warning is `code model subject`")).to_string())
             .collect(),
     };
+    let warnings = warnings_in(spec.get("warnings"), "warnings");
     for side in ["before", "after"] {
         assert!(dir.join(side).is_dir(), "{name}: no {side}/ project");
     }
     assert!(dir.join("seed.sql").is_file(), "{name}: no seed.sql for the oracle");
-    Case { name, dir: dir.to_path_buf(), edit, must, over, warnings }
+    let declares = side(&dir.join("before")).declares_functions() || side(&dir.join("after")).declares_functions();
+    let without_declarations = spec.get("without_declarations").map(|w| {
+        assert!(declares, "{name}: without_declarations, but project.json declares no function");
+        let what = format!("{name}: without_declarations.leaves_out");
+        let leaves_out = w.get("leaves_out").map(|l| reasons(l, &what)).unwrap_or_default();
+        for model in leaves_out.keys() {
+            assert!(must.contains_key(model), "{what}.{model}: a model it leaves out is one that must rebuild");
+        }
+        WithoutDeclarations { warnings: warnings_in(w.get("warnings"), "without_declarations.warnings"), leaves_out }
+    });
+    Case { name, dir: dir.to_path_buf(), edit, must, over, warnings, without_declarations }
 }
 
 /// A side's models (`*.sql`, named by file stem), `sources.json` and `project.json`.
@@ -162,19 +207,79 @@ pub fn side(dir: &Path) -> Side {
         BTreeMap::new()
     };
     let settings_path = dir.join("project.json");
-    let warehouse = if settings_path.is_file() {
-        let settings: Value =
-            serde_json::from_str(&read(&settings_path)).unwrap_or_else(|e| panic!("{}: {e}", settings_path.display()));
-        settings["warehouse"].as_str().map(str::to_string)
+    let settings: Value = if settings_path.is_file() {
+        serde_json::from_str(&read(&settings_path)).unwrap_or_else(|e| panic!("{}: {e}", settings_path.display()))
     } else {
-        None
+        Value::Null
     };
-    Side { models, sources, warehouse }
+    let functions = |field: &str| -> Vec<String> {
+        settings[field].as_array().into_iter().flatten().map(|f| f.as_str().expect("a function name").into()).collect()
+    };
+    Side {
+        models,
+        sources,
+        warehouse: settings["warehouse"].as_str().map(str::to_string),
+        schema: settings["schema"].as_str().map(str::to_string),
+        volatile_functions: functions("volatile_functions"),
+        set_returning_functions: functions("set_returning_functions"),
+        scalar_functions: functions("scalar_functions"),
+    }
 }
 
-/// `code model table`, the form a case lists its warnings in.
-pub fn warning(code: &str, model: &str, table: &str) -> String {
-    format!("{code} {model} {table}")
+/// `code model subject`, the form a case lists its warnings in: the subject is an
+/// `undeclared_table`'s table, an `unknown_function`'s function.
+pub fn warning(code: &str, model: &str, subject: &str) -> String {
+    format!("{code} {model} {subject}")
+}
+
+/// A plan's warnings, as a case lists them, from the wire's `warnings`.
+pub fn warnings_of(plan: &Value) -> BTreeSet<String> {
+    let field = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    plan["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            let subject = if field(w, "table").is_empty() { field(w, "function") } else { field(w, "table") };
+            warning(&field(w, "code"), &field(w, "model"), &subject)
+        })
+        .collect()
+}
+
+/// What is wrong with `planned`, a plan of `case` with no function declared; empty
+/// when nothing is, or when the case records nothing for it.
+pub fn judge_undeclared(case: &Case, planner: &str, planned: &Planned) -> Vec<String> {
+    let Some(without) = &case.without_declarations else { return Vec::new() };
+    let mut wrong = Vec::new();
+    let left_out: BTreeSet<&String> = case.must.keys().filter(|m| !planned.models.contains(*m)).collect();
+    let recorded: BTreeSet<&String> = without.leaves_out.keys().collect();
+    if left_out != recorded {
+        wrong.push(format!(
+            "UNDECLARED {planner} {}: with no function declared, the plan leaves out {left_out:?}; the case \
+             records {recorded:?}",
+            case.name
+        ));
+    }
+    if planned.warnings != without.warnings {
+        wrong.push(format!(
+            "UNDECLARED {planner} {}: with no function declared, the plan warns {:?}; the case lists {:?}",
+            case.name, planned.warnings, without.warnings
+        ));
+    }
+    wrong
+}
+
+/// Plan every case that records `without_declarations` with `plan`, given the case
+/// and whether to leave its declarations out, and judge it. Fails with every problem.
+pub fn run_undeclared(planner: &str, mut plan: impl FnMut(&Case) -> Planned) {
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for case in cases().into_iter().filter(|c| c.without_declarations.is_some()) {
+        checked += 1;
+        wrong.extend(judge_undeclared(&case, planner, &plan(&case)));
+    }
+    assert!(checked > 0, "no case records without_declarations");
+    assert!(wrong.is_empty(), "the {planner} corpus without declarations failed:\n  {}", wrong.join("\n  "));
 }
 
 /// What is wrong with `planned` for `case`, one line per problem; empty when nothing is.

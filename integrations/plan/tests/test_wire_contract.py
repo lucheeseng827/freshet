@@ -31,6 +31,8 @@ COPIED_FROM_DAGRON_STATE = {
     "captured_v3_with_a_widening.json": "CAPTURED_V3_WITH_A_WIDENING",
     "captured_from_planner_cli.json": "CAPTURED_FROM_PLANNER_CLI",
     "captured_v8_warned_plan.json": "CAPTURED_V8_WARNED_PLAN",
+    "captured_v11_owed_replan.json": "CAPTURED_V11_OWED_REPLAN",
+    "captured_v12_unknown_function.json": "CAPTURED_V12_UNKNOWN_FUNCTION",
 }
 
 # A dagron checkout, when there is one to compare against (CI sets it); the check
@@ -163,7 +165,20 @@ def test_the_golden_plan_compiles_end_to_end():
 
 
 def test_the_contract_version_is_stamped():
-    assert WIRE_CONTRACT_VERSION == "planner-embed/10"
+    assert WIRE_CONTRACT_VERSION == "planner-embed/12"
+
+
+def test_changed_columns_and_owed_are_read_and_default_for_older_producers():
+    # Contract v11: both optional; a v10 producer writes neither.
+    plan = parse_plan(fixture("captured_v11_owed_replan.json"))
+    rolling = {m.name: m for m in plan.models}["rolling"]
+    assert rolling.changed_columns == ("dt", "n") and rolling.owed is True
+    old = parse_plan('{"models":[{"name":"a","reason":"directly_changed","unit":"full_model"}]}').models[0]
+    assert old.changed_columns == () and old.owed is False
+    with pytest.raises(ContractViolation, match=r"models\[0\]\.owed"):
+        parse_plan('{"models":[{"name":"a","reason":"directly_changed","unit":"full_model","owed":"yes"}]}')
+    with pytest.raises(ContractViolation, match="changed_columns"):
+        parse_plan('{"models":[{"name":"a","reason":"directly_changed","unit":"full_model","changed_columns":"a"}]}')
 
 
 def test_a_cold_plan_says_so_and_a_warm_one_is_unchanged():
@@ -318,6 +333,25 @@ def test_the_captured_v8_plan_reads_with_its_warning_on_its_task():
     assert w.message.endswith("It is planned as an external table; strict_refs (--strict-refs) refuses it.")
     tasks = {t.model.name: t for t in compile_plan(plan)}
     assert tasks["daily"].warnings == (w.message,)
+
+
+def test_the_captured_v12_plan_reads_its_unknown_function_on_its_task():
+    # What the CLI printed for a model calling a function nothing declared (dagron-state's copy).
+    from freshet_plan import PlanWarning
+
+    plan = parse_plan(fixture("captured_v12_unknown_function.json"))
+    (w,) = plan.warnings
+    assert (w.code, w.model, w.function, w.table, w.candidates) == ("unknown_function", "tags", "explode_tags", "", ())
+    assert "declare it in set_returning_functions" in w.message
+    tasks = {t.model.name: t for t in compile_plan(plan)}
+    assert tasks["tags"].warnings == (w.message,)
+    assert tasks["events"].warnings == ()
+    # A kind's own fields may be left out: only code, message and model are required.
+    raw = json.loads(fixture("captured_v12_unknown_function.json"))
+    for key in ("table", "candidates"):
+        del raw["warnings"][0][key]
+    assert parse_plan(raw).warnings == (w,)
+    assert PlanWarning(code="c", message="m", model="x").function == ""
 
 
 def test_a_warning_about_a_model_the_plan_does_not_rebuild_is_said_elsewhere():

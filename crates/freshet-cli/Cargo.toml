@@ -19,7 +19,6 @@ path = "src/main.rs"
 [dependencies]
 freshet-embed = { workspace = true }
 freshet-dbt = { workspace = true } # `freshet explain --against <dbt project>`
-freshet-api = { workspace = true }
 freshet-sql = { workspace = true }
 freshet-state = { workspace = true }
 freshet-core = { workspace = true }
@@ -36,14 +35,23 @@ anyhow = { workspace = true }
 # a local state file wants. On by default because this is a binary, not an embeddable
 # library — there is no downstream to protect, and a demo subcommand missing from
 # `--help` is a worse default than a slightly larger binary. One client for both
-# features: hosted state reuses this dependency rather than adding another.
+# features: hosted state speaks through freshet-state-server's client, which is built
+# on this same ureq.
 ureq = { version = "3", optional = true }
+# The hosted-state client, from the crate that serves the protocol (its `client`
+# feature alone: no server, no async runtime). freshet-serve --state speaks it too.
+freshet-state-server = { workspace = true, features = ["client"], optional = true }
+
+# A closed pipe ends `freshet` the way it ends `cat`: `freshet plan | head` stops quietly
+# rather than panicking on the next write (see `main`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 default = ["submit", "hosted"]
 submit = ["dep:ureq"]
 # `--state` may name a hosted state API (`freshet-state-server`'s `/v1/<name>`) instead of a file.
-hosted = ["dep:ureq"]
+hosted = ["dep:freshet-state-server"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

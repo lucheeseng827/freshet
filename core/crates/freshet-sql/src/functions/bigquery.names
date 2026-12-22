@@ -1,0 +1,70 @@
+# BigQuery's functions, from its SQL reference: each returns one value. A dotted name
+# (`NET.HOST`, `HLL_COUNT.MERGE`, `SAFE.SUBSTR`) is listed by its last part, and a call
+# with a schema matches only when each part before its name is one of BigQuery's
+# namespaces (`SAFE`, `NET`, `HLL_COUNT`, `KEYS`, `AEAD`): `myproject.net.lower` is a
+# UDF. Names separated by whitespace; `#` starts a comment. A built-in missing
+# here plans with a warning until it is added, or the project declares it in
+# `scalar_functions`.
+
+# Aggregate and window
+any_value approx_count_distinct approx_quantiles approx_top_count approx_top_sum
+array_agg array_concat_agg avg bit_and bit_or bit_xor corr count countif covar_pop
+covar_samp cume_dist dense_rank extract first_value init lag last_value lead
+logical_and logical_or max max_by merge merge_partial min min_by nth_value ntile
+percent_rank percentile_cont percentile_disc rank row_number stddev stddev_pop
+stddev_samp string_agg sum var_pop var_samp variance
+
+# Arrays and ranges
+array_concat array_filter array_first array_includes array_includes_all
+array_includes_any array_is_distinct array_last array_length array_reverse
+array_slice array_to_string array_transform generate_array generate_date_array
+generate_range_array generate_timestamp_array offset ordinal safe_offset safe_ordinal
+range range_contains range_end range_intersect range_overlaps range_start
+
+# Conversion, conditional and JSON
+bool float64 int64 lax_bool lax_float64 lax_int64 lax_string parse_bignumeric
+parse_numeric safe_cast string ifnull nullifzero zeroifnull json_array_append
+json_array_insert json_extract json_extract_array json_extract_scalar
+json_extract_string_array json_keys json_query_array json_remove json_set
+json_strip_nulls json_type json_value_array parse_json to_json to_json_string
+
+# Date and time
+current_datetime date date_add date_bucket date_diff date_from_unix_date date_sub
+date_trunc datetime datetime_add datetime_bucket datetime_diff datetime_sub
+datetime_trunc format_date format_datetime format_time format_timestamp justify_days
+justify_hours justify_interval last_day make_interval parse_date parse_datetime
+parse_time parse_timestamp time time_add time_diff time_sub time_trunc timestamp
+timestamp_add timestamp_bucket timestamp_diff timestamp_micros timestamp_millis
+timestamp_seconds timestamp_sub timestamp_trunc unix_date unix_micros unix_millis
+unix_seconds
+
+# Math and hashing
+abs acos acosh asin asinh atan atan2 atanh bit_count cbrt ceil ceiling cos cosh
+cosine_distance cot coth csc csch div euclidean_distance exp floor ieee_divide is_inf
+is_nan ln log log10 mod pow power rand range_bucket round safe_add safe_divide
+safe_multiply safe_negate safe_subtract sec sech sign sin sinh sqrt tan tanh trunc
+farm_fingerprint md5 sha1 sha256 sha512
+
+# String
+ascii byte_length char_length character_length chr code_points_to_bytes
+code_points_to_string collate concat contains_substr edit_distance ends_with format
+from_base32 from_base64 from_hex initcap instr left length lower lpad ltrim normalize
+normalize_and_casefold octet_length regexp_contains regexp_extract regexp_extract_all
+regexp_instr regexp_replace regexp_substr repeat replace reverse right rpad rtrim
+safe_convert_bytes_to_string soundex split starts_with strpos substr substring
+to_base32 to_base64 to_code_points to_hex translate trim unicode upper
+
+# Net, encryption, geography and utility
+host ip_from_string ip_net_mask ip_to_string ip_trunc ipv4_from_int64 ipv4_to_int64
+public_suffix reg_domain safe_ip_from_string add_key_from_raw_bytes decrypt_bytes
+decrypt_string deterministic_decrypt_bytes deterministic_decrypt_string
+deterministic_encrypt encrypt keyset_chain keyset_from_json keyset_length
+keyset_to_json new_keyset rotate_keyset st_angle st_area st_asbinary st_asgeojson
+st_astext st_azimuth st_boundary st_buffer st_centroid st_closestpoint st_contains
+st_convexhull st_coveredby st_covers st_difference st_dimension st_disjoint
+st_distance st_dwithin st_endpoint st_equals st_geogfromgeojson st_geogfromtext
+st_geogfromwkb st_geogpoint st_geogpointfromgeohash st_geohash st_intersection
+st_intersects st_isclosed st_isempty st_length st_makeline st_makepolygon
+st_maxdistance st_npoints st_numpoints st_perimeter st_pointn st_simplify
+st_snaptogrid st_startpoint st_touches st_union st_union_agg st_within st_x st_y
+error generate_uuid session_user

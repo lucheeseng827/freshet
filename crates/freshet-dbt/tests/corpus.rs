@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 use freshet_dbt::{explain, Artifacts, Manifest};
-use freshet_sql::{build_project_taking, Folding, Undeclared};
+use freshet_sql::{build_project_taking, Folding, Reading, Undeclared};
 use serde_json::{json, Map, Value};
 
 const PKG: &str = "corpus";
@@ -33,8 +33,15 @@ fn digest(sql: &str) -> String {
 
 fn manifest(case: &str, side: &harness::Side) -> Manifest {
     // The warehouse is the adapter's, and it reads the names `depends_on` is made of.
+    // The models are built in the schema `project.json` names, `s` when it names none:
+    // dbt writes it on every node, and resolves only a `ref()` to a model.
     let folding = side.warehouse.as_deref().and_then(Folding::of_warehouse).unwrap_or_default();
-    let built = build_project_taking(&side.models, &side.sources, Some(Undeclared::External), folding, |_, _| {})
+    let reading = match &side.schema {
+        Some(schema) => Reading::new(folding).with_schema(schema),
+        None => Reading::new(folding),
+    };
+    let schema = side.schema.as_deref().unwrap_or("s");
+    let built = build_project_taking(&side.models, &side.sources, Some(Undeclared::External), reading, |_, _| {})
         .unwrap_or_else(|e| panic!("{case}: {e:#}"));
     let source_id = |table: &str| format!("source.{PKG}.raw.{table}");
     let mut nodes = Map::new();
@@ -58,13 +65,36 @@ fn manifest(case: &str, side: &harness::Side) -> Manifest {
             uid.clone(),
             json!({
                 "unique_id": uid, "resource_type": "model", "name": name, "package_name": PKG,
-                "alias": name, "database": "db", "schema": "s",
-                "relation_name": format!("\"db\".\"s\".\"{name}\""),
+                "alias": name, "database": "db", "schema": schema,
+                "relation_name": format!("\"db\".\"{schema}\".\"{name}\""),
                 "raw_code": sql, "compiled_code": sql, "language": "sql",
                 "config": {"materialized": "table"},
                 "depends_on": {"macros": [], "nodes": depends_on},
                 "columns": {},
                 "checksum": {"name": "sha256", "checksum": digest(sql)},
+            }),
+        );
+    }
+    // The functions `project.json` declares, as dbt 1.11 writes a project's own: a
+    // set-returning one is of type `table`, a volatile one says nothing of its
+    // volatility, and a scalar one is deterministic.
+    let mut functions = Map::new();
+    let declared = side
+        .set_returning_functions
+        .iter()
+        .map(|f| (f, "table", None))
+        .chain(side.volatile_functions.iter().map(|f| (f, "scalar", None)))
+        .chain(side.scalar_functions.iter().map(|f| (f, "scalar", Some("deterministic"))));
+    for (name, ty, volatility) in declared {
+        let uid = format!("function.{PKG}.{name}");
+        functions.insert(
+            uid.clone(),
+            json!({
+                "unique_id": uid, "resource_type": "function", "name": name, "package_name": PKG,
+                "alias": name, "database": "db", "schema": "s", "relation_name": null, "language": "sql",
+                "raw_code": "", "config": {"volatility": volatility, "type": ty},
+                "depends_on": {"macros": [], "nodes": []},
+                "checksum": {"name": "sha256", "checksum": name},
             }),
         );
     }
@@ -85,7 +115,7 @@ fn manifest(case: &str, side: &harness::Side) -> Manifest {
             "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
             "adapter_type": side.warehouse,
         },
-        "nodes": nodes, "sources": sources, "macros": {},
+        "nodes": nodes, "sources": sources, "macros": {}, "functions": functions,
     }))
     .expect("a manifest")
 }

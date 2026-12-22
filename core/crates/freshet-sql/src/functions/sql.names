@@ -1,0 +1,14 @@
+# SQL's own function syntax: calls the parser reads as functions that no warehouse
+# lists in its catalog, because the grammar defines them. Each returns one value.
+# Names separated by whitespace; `#` starts a comment.
+
+coalesce nullif greatest least
+grouping grouping_id
+current_catalog current_date current_role current_schema current_time
+current_timestamp current_user localtime localtimestamp session_user system_user user
+array row if
+json json_array json_arrayagg json_exists json_object json_objectagg json_query
+json_scalar json_serialize json_value
+xmlattributes xmlconcat xmlelement xmlexists xmlforest xmlparse xmlpi xmlroot
+xmlserialize
+treat merge_action

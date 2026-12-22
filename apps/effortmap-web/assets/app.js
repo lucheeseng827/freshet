@@ -20,8 +20,10 @@ const state = {
   materializations: {},
   costs: null,         // costs.json, parsed: what the team's runs cost, in its own unit
   warehouse: null,     // project.json's: how the planner reads the project's names
+  schema: null,        // project.json's: the schema the models are built in
   volatileFunctions: [], // project.json's: the project's own volatile functions
   setReturningFunctions: [], // project.json's: its own functions that return rows
+  scalarFunctions: [], // project.json's: its own functions that return one value
   plan: null,          // the parsed PlanResponse
   folder: null,        // a directory handle to re-read, where the browser gives one
   priorState: null,    // RAW TEXT — stored and sent as text; see planner.js
@@ -147,8 +149,9 @@ async function loadFromDirectoryHandle(handle) {
  *  it, each plan is also priced in the team's own unit. One the planner would refuse
  *  (not JSON, no unit, a negative run) refuses the folder, as it fails `freshet
  *  plan`, rather than fail every plan after it. `settingsText` is its `project.json`,
- *  which names the warehouse whose reading of names the plan uses and the project's
- *  own volatile and set-returning functions; refused the same way. */
+ *  which names the warehouse whose reading of names the plan uses, the schema the
+ *  models are built in, and the project's own volatile, set-returning and scalar
+ *  functions; refused the same way. */
 function applyProject(models, sourcesText, materializationsText, seen, costsText = null, settingsText = null) {
   const names = Object.keys(models);
   if (!names.length) {
@@ -170,8 +173,10 @@ function applyProject(models, sourcesText, materializationsText, seen, costsText
     }
   }
   let warehouse = null;
+  let schema = null;
   let volatileFunctions = [];
   let setReturningFunctions = [];
+  let scalarFunctions = [];
   // An empty project.json is a broken one, not an absent one: parse it and refuse it.
   if (settingsText != null) {
     let problem;
@@ -179,8 +184,10 @@ function applyProject(models, sourcesText, materializationsText, seen, costsText
       const settings = parseExact(settingsText);
       problem = em.settingsProblem(settings);
       warehouse = settings.warehouse ?? null;
+      schema = settings.schema ?? null;
       volatileFunctions = settings.volatile_functions ?? [];
       setReturningFunctions = settings.set_returning_functions ?? [];
+      scalarFunctions = settings.scalar_functions ?? [];
     } catch (e) {
       problem = e.message;
     }
@@ -192,8 +199,10 @@ function applyProject(models, sourcesText, materializationsText, seen, costsText
   state.models = models;
   state.costs = costs;
   state.warehouse = warehouse;
+  state.schema = schema;
   state.volatileFunctions = volatileFunctions;
   state.setReturningFunctions = setReturningFunctions;
+  state.scalarFunctions = scalarFunctions;
   if (sourcesText) $("sources").value = sourcesText.trim();
   if (materializationsText) $("materializations").value = materializationsText.trim();
 
@@ -201,8 +210,10 @@ function applyProject(models, sourcesText, materializationsText, seen, costsText
   $("project-status").textContent =
     `${names.length} model(s): ${names.slice(0, 4).join(", ")}${names.length > 4 ? "…" : ""}` +
     (warehouse ? ` · names read as ${warehouse} reads them` : "") +
+    (schema ? ` · models in schema ${schema}` : "") +
     (volatileFunctions.length ? ` · ${volatileFunctions.length} function(s) declared volatile` : "") +
     (setReturningFunctions.length ? ` · ${setReturningFunctions.length} declared set-returning` : "") +
+    (scalarFunctions.length ? ` · ${scalarFunctions.length} declared scalar` : "") +
     (costs ? ` · costs.json: runs of ${recorded} model(s), in ${costs.unit}` : "");
   $("run").disabled = false;
   refreshRestateModels();
@@ -245,12 +256,18 @@ function buildRequest() {
   // The folder's project.json: names compared as its warehouse reads them.
   // Even an empty name goes, so the planner refuses it rather than plan as written.
   if (state.warehouse != null) request.warehouse = state.warehouse;
+  // Contract v12: the schema the models are built in, so a table named with another
+  // schema is not the model of its name. Even an empty one goes, to be refused.
+  if (state.schema != null) request.schema = state.schema;
   // Contract v9: its own volatile functions, so what reads a column calling one
   // rebuilds with its model. Sent only when it declares some, like the rest.
   if (state.volatileFunctions.length) request.volatile_functions = state.volatileFunctions;
   // Contract v10: its own functions that return rows, so the columns beside a call to
   // one read what it reads.
   if (state.setReturningFunctions.length) request.set_returning_functions = state.setReturningFunctions;
+  // Contract v12: its own functions that return one value, which the plan then does
+  // not warn of as functions it does not know.
+  if (state.scalarFunctions.length) request.scalar_functions = state.scalarFunctions;
   if (state.mode === "restate") {
     const partitions = $("restate-partitions").value.split("\n").map((s) => s.trim()).filter(Boolean);
     if (!partitions.length) throw new Error("a restatement needs at least one partition");
@@ -383,9 +400,10 @@ function render() {
   selectTab("effort");
 }
 
-/** The planner's warnings (contract v8), above everything else: today each table one
- *  edit from a model or source, planned as external, so the model that misspelled it
- *  lost its edge. About the project, so shown whatever the plan rebuilds. */
+/** The planner's warnings (contract v8), above everything else: each table one edit
+ *  from a model or source, planned as external, so the model that misspelled it lost
+ *  its edge; and (v12) each call in a select list to a function the planner does not
+ *  know. About the project, so shown whatever the plan rebuilds. */
 function renderWarnings(plan) {
   $("plan-warnings").innerHTML = (plan.warnings ?? [])
     .map((w) => `<div class="note warn">${escapeHtml(w.message)}</div>`)

@@ -18,7 +18,11 @@
 //! https://host/v1/analytics` names one. The snapshot is the exact document a state
 //! file holds, stored as received, so u64 fingerprints and ledger strings are exact.
 
+#[cfg(feature = "client")]
+pub mod client;
+#[cfg(feature = "server")]
 pub mod console;
+#[cfg(feature = "server")]
 pub mod http;
 pub mod store;
 

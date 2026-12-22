@@ -115,7 +115,7 @@ impl DbtProject {
     /// [`DbtProject::build`], with the functions `declared` names declared too, beside
     /// the manifest's own.
     pub fn build_declaring(manifest: &Manifest, declared: &Declarations) -> Self {
-        Self::build_with(manifest, &default_basis, &declared.reading(manifest.folding()))
+        Self::build_with(manifest, &default_basis, &declared.reading(manifest.reading()))
     }
 
     /// Build with the basis decided per model and as `reading` reads it, the

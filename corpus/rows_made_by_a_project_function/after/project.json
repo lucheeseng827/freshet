@@ -1,0 +1,4 @@
+{
+  "warehouse": "postgres",
+  "set_returning_functions": ["copies_of"]
+}

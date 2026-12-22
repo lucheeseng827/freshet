@@ -351,6 +351,7 @@ mod tests {
                 .iter()
                 .filter_map(|(n, u)| u.clone().map(|u| (n.to_string(), u)))
                 .collect(),
+            ..Default::default()
         }
     }
 

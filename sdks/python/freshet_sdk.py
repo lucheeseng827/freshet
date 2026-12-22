@@ -52,6 +52,7 @@ __all__ = [
     "Client",
     "PlannerError",
     "UndeclaredTableWarning",
+    "UnknownFunctionWarning",
     "Plan",
     "PlanModel",
     "CostEstimate",
@@ -64,12 +65,14 @@ __all__ = [
     "load_project",
     "load_costs",
     "load_warehouse",
+    "load_schema",
     "load_volatile_functions",
     "load_set_returning_functions",
+    "load_scalar_functions",
     "MILLICU_PER_CU",
     "__version__",
 ]
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 #: The planner stores cost as an integer in thousandths of a compute unit, so that
 #: sums and comparisons stay exact and a `view` (50 mCU) is not rounded to zero.
@@ -82,6 +85,22 @@ class UndeclaredTableWarning(UserWarning):
     Most likely a typo, planned as an external table, so the model loses its edge to
     the model it meant. ``reload(..., strict_refs=True)`` refuses it instead.
     """
+
+
+class UnknownFunctionWarning(UserWarning):
+    """A model calls, in a select list, a function the planner neither has built in
+    nor was told about (contract v12).
+
+    It is read as returning one value. If it returns rows, the plan can leave out a
+    model whose rows it changes: declare it in ``set_returning_functions``. If it
+    returns one value, declare it in ``scalar_functions`` and the warning goes.
+    ``strict_refs`` does not refuse it.
+    """
+
+
+#: How the daemon words an unknown function in a reload's answer, which carries each
+#: warning as its sentence alone (freshet-embed's ``unknown_function_warnings``).
+_UNKNOWN_FUNCTION = "in a select list, a function Freshet does not know"
 
 
 class PlannerError(Exception):
@@ -341,15 +360,22 @@ class Queue:
 
 @dataclass(frozen=True)
 class PlanWarning:
-    """What the planner wants read before a plan runs (contract v8): today a table
-    ``model`` reads that is one edit from one of ``candidates``, planned as external,
-    so ``model`` lost its edge. ``message`` is the sentence to show."""
+    """What the planner wants read before a plan runs (contract v8). ``message`` is
+    the sentence to show; ``code`` says which kind:
+
+    * ``undeclared_table``: a table ``model`` reads that is one edit from one of
+      ``candidates``, planned as external, so ``model`` lost its edge;
+    * ``unknown_function`` (contract v12): ``model`` calls ``function`` in a select
+      list, a function the planner does not know (:class:`UnknownFunctionWarning`).
+
+    A field a kind does not have is empty."""
 
     code: str
     message: str
     model: str
-    table: str
+    table: str = ""
     candidates: List[str] = field(default_factory=list)
+    function: str = ""
 
     @classmethod
     def from_wire(cls, d: Mapping[str, Any]) -> "PlanWarning":
@@ -357,8 +383,9 @@ class PlanWarning:
             code=d["code"],
             message=d["message"],
             model=d["model"],
-            table=d["table"],
+            table=d.get("table", ""),
             candidates=list(d.get("candidates", [])),
+            function=d.get("function", ""),
         )
 
 
@@ -425,12 +452,31 @@ class Client:
     server holds no request vocabulary it has to keep in sync with a REST surface.
     """
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8788", timeout: float = 30.0) -> None:
+    #: The environment variable ``freshet-serve`` reads its token from, and this
+    #: client too when it is given none.
+    TOKEN_ENV = "FRESHET_SERVE_TOKEN"
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8788",
+        timeout: float = 30.0,
+        token: Optional[str] = None,
+    ) -> None:
+        """``token`` is the daemon's ``FRESHET_SERVE_TOKEN``: with it, every request
+        carries ``Authorization: Bearer <token>``, which a daemon that has a token
+        requires on ``/rpc`` (it answers 401 without). ``None`` reads the same variable
+        from this process's environment, as a pod given the daemon's Secret has it; an
+        empty string sends none. Either way it goes to ``base_url``, whatever that is:
+        a client for some other daemon, in a process that holds the variable, should be
+        given that daemon's token or ``""``.
+        """
         scheme = urllib.parse.urlparse(base_url).scheme
         if scheme not in ("http", "https"):
             raise ValueError("base_url must use http or https")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        # Kept off `repr` and every error message: a token is a password.
+        self._token = (os.environ.get(self.TOKEN_ENV) if token is None else token) or None
 
     # --- operations ---
 
@@ -444,6 +490,8 @@ class Client:
         warehouse: Optional[str] = None,
         volatile_functions: Optional[Sequence[str]] = None,
         set_returning_functions: Optional[Sequence[str]] = None,
+        scalar_functions: Optional[Sequence[str]] = None,
+        schema: Optional[str] = None,
     ) -> int:
         """Replace the daemon's project. Returns the new revision.
 
@@ -464,7 +512,9 @@ class Client:
         nor in ``sources``: :class:`PlannerError` names each one and the models and
         sources one edit from it, and the daemon keeps serving its previous project.
         Without it such a table is planned as external, and one a single edit from a
-        model or source is raised as an :class:`UndeclaredTableWarning`. A daemon
+        model or source is raised as an :class:`UndeclaredTableWarning`; a call in a
+        select list to a function the planner does not know, as an
+        :class:`UnknownFunctionWarning`, which ``strict_refs`` never refuses. A daemon
         started with ``--strict-refs`` refuses either way. A daemon older than the
         field would accept it and plan leniently, so its answer is checked: one that
         does not confirm ``strict_refs`` raises :class:`PlannerError` rather than pass
@@ -503,6 +553,22 @@ class Client:
         it): called in a select list, one decides how many rows its model has, so the
         columns beside it read what it reads. Matched, replaced, refused, sent and
         checked as ``volatile_functions`` are.
+
+        ``scalar_functions`` names the project's own functions that return one value, as
+        ``project.json`` declares them (:func:`load_scalar_functions` reads it): a call
+        to one is then not raised as an :class:`UnknownFunctionWarning`. Matched,
+        replaced, refused, sent and checked as ``volatile_functions`` are.
+
+        ``schema`` names the schema the models are built in, as ``project.json`` names
+        it (:func:`load_schema` reads it). A table named with another schema
+        (``elsewhere.orders``) is then that schema's table, not the model ``orders``,
+        and ``sources`` can declare it under its schema (``"elsewhere.orders"``).
+        Schemas compare without case. Without it a table resolves by its last name, as
+        before. Every reload replaces it, and an empty one is refused with a
+        :class:`PlannerError`. Sent only when given. A daemon older than the field
+        would ignore it and read such a table as the model, which only over-plans, but
+        its answer is checked all the same: one that does not name the schema back
+        raises :class:`PlannerError`.
         """
         payload: Dict[str, Any] = {
             "op": "reload",
@@ -524,6 +590,13 @@ class Client:
         returning_rows = _function_names(set_returning_functions, "set_returning_functions")
         if returning_rows:
             payload["set_returning_functions"] = returning_rows
+        scalar = _function_names(scalar_functions, "scalar_functions")
+        if scalar:
+            payload["scalar_functions"] = scalar
+        if schema is not None:
+            if not isinstance(schema, str):
+                raise ValueError(f"schema must be a string, not {type(schema).__name__}")
+            payload["schema"] = schema
         body = self._rpc(payload)
         if strict_refs and body.get("strict_refs") is not True:
             # Fail closed: a daemon that ignored the field reloaded leniently, and a
@@ -553,8 +626,24 @@ class Client:
                 f"the daemon did not confirm set_returning_functions {returning_rows!r}, so "
                 "it reads a call to them as one value: upgrade freshet-serve"
             )
+        if scalar and body.get("scalar_functions") != scalar:
+            # Fail closed, as for the others: the reload is a different reading from
+            # the one asked for, though only its warnings differ.
+            raise PlannerError(
+                f"the daemon did not confirm scalar_functions {scalar!r}, so it warns of "
+                "each call to them: upgrade freshet-serve"
+            )
+        if schema is not None and body.get("schema") != schema:
+            # Fail closed, as for the others: the reload reads every table by its last
+            # name, a different reading from the one asked for.
+            raise PlannerError(
+                f"the daemon did not confirm schema {schema!r}, so it reads a table in "
+                "another schema as the model of its name: upgrade freshet-serve"
+            )
         for warning in body.get("warnings") or []:
-            warnings.warn(str(warning), UndeclaredTableWarning, stacklevel=2)
+            text = str(warning)
+            kind = UnknownFunctionWarning if _UNKNOWN_FUNCTION in text else UndeclaredTableWarning
+            warnings.warn(text, kind, stacklevel=2)
         return int(body["revision"])
 
     def plan(self, include_cost: bool = True, include_queue: bool = False) -> Plan:
@@ -632,12 +721,15 @@ class Client:
             self.base_url + path,
             data=data,
             method="POST",
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **self._auth()},
         )
         return self._send(req)
 
     def _get(self, path: str) -> Dict[str, Any]:
-        return self._send(urllib.request.Request(self.base_url + path, method="GET"))
+        return self._send(urllib.request.Request(self.base_url + path, method="GET", headers=self._auth()))
+
+    def _auth(self) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {self._token}"} if self._token else {}
 
     def _send(self, req: urllib.request.Request) -> Dict[str, Any]:
         try:
@@ -728,7 +820,7 @@ def load_costs(directory: str) -> Optional[Dict[str, Any]]:
 
 
 #: The fields ``project.json`` has; the CLI and the daemon refuse any other.
-_PROJECT_FIELDS = ("warehouse", "volatile_functions", "set_returning_functions")
+_PROJECT_FIELDS = ("warehouse", "schema", "volatile_functions", "set_returning_functions", "scalar_functions")
 
 
 def _load_project_settings(directory: str) -> Tuple[str, Dict[str, Any]]:
@@ -761,6 +853,22 @@ def load_warehouse(directory: str) -> Optional[str]:
     return warehouse
 
 
+def load_schema(directory: str) -> Optional[str]:
+    """Read the schema ``project.json`` in ``directory`` names the models' schema, for
+    :meth:`Client.reload`, or ``None`` when it names none or there is no file.
+
+    Refused as :func:`load_warehouse` refuses: a field the file should not have, or a
+    schema that is not a string or is empty.
+    """
+    path, settings = _load_project_settings(directory)
+    schema = settings.get("schema")
+    if schema is not None and not isinstance(schema, str):
+        raise ValueError(f"{path}: schema must be a string, not {type(schema).__name__}")
+    if schema is not None and not schema.strip():
+        raise ValueError(f"{path}: an empty schema")
+    return schema
+
+
 def _load_function_names(directory: str, field: str) -> List[str]:
     """The functions ``project.json`` in ``directory`` lists under ``field``."""
     path, settings = _load_project_settings(directory)
@@ -787,6 +895,13 @@ def load_set_returning_functions(directory: str) -> List[str]:
     :meth:`Client.reload`: ``[]`` when it declares none or there is no file. Refused as
     :func:`load_volatile_functions` refuses."""
     return _load_function_names(directory, "set_returning_functions")
+
+
+def load_scalar_functions(directory: str) -> List[str]:
+    """Read the functions ``project.json`` in ``directory`` declares scalar, for
+    :meth:`Client.reload`: ``[]`` when it declares none or there is no file. Refused as
+    :func:`load_volatile_functions` refuses."""
+    return _load_function_names(directory, "scalar_functions")
 
 
 def load_project(directory: str) -> Dict[str, str]:

@@ -15,8 +15,11 @@
 //!
 //! 2. **[`StateBackend`].** Where fingerprints (and, later, materialized-partition
 //!    watermarks) are persisted between runs. The OSS [`FileStateBackend`] writes
-//!    JSON to local disk. A hosted backend (such as `freshet-state-server`)
-//!    implements this same trait.
+//!    JSON to local disk; an embedder can keep state anywhere else by implementing
+//!    the trait. Hosted state (`freshet-state-server`) is not a `StateBackend`: it
+//!    stores this crate's [`StateSnapshot`] behind compare-and-swap commits and a
+//!    history, which a load-and-save trait cannot express, and `freshet --state URL`
+//!    and `freshet-serve --state URL` reach it through that crate's `client` module.
 //!
 //! A fingerprint is a frozen format: [`hash`] spells out the hash and every byte a
 //! value contributes, so neither moves with the compiler that built Freshet or the
@@ -98,7 +101,8 @@ pub fn fingerprint_project_v1(project: &Project) -> BTreeMap<String, Fingerprint
     fingerprint_each(project, fingerprint_model_v1)
 }
 
-fn fingerprint_model_v1(model: &Model) -> Fingerprint {
+/// One model's [`fingerprint_project_v1`] fingerprint: it reads that model alone.
+pub fn fingerprint_model_v1(model: &Model) -> Fingerprint {
     let mut hasher = FingerprintHasher::new();
     hasher.write_str(&model.sql.split_whitespace().collect::<Vec<_>>().join(" "));
     finish(hasher, model)

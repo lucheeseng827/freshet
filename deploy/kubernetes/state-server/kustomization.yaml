@@ -1,0 +1,7 @@
+# The state server alone: a StatefulSet with its volume, and a Service on 8790.
+# Clients plan against http://freshet-state-server:8790/v1/<project>.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - statefulset.yaml
+  - service.yaml

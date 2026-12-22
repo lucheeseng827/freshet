@@ -1,0 +1,21 @@
+# Flux builds the shop example with kustomize and applies it. With wait, the
+# Kustomization is Ready only once the servers are ready and the plan Job has
+# finished: a model that reads an undeclared table fails the Job, and the
+# Kustomization says so.
+#
+# Not named kustomization.yaml: kustomize would read a file by that name as its own.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: freshet-shop
+  namespace: flux-system
+spec:
+  interval: 10m
+  sourceRef:
+    kind: GitRepository
+    name: freshet
+  path: ./deploy/kubernetes/examples/shop
+  # Delete what Git no longer has, the previous hash's ConfigMap included.
+  prune: true
+  wait: true
+  timeout: 5m

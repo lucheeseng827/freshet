@@ -1,0 +1,95 @@
+# freshet-state-server: the state of record, one directory on one volume.
+#
+# One replica, always. The server takes a lock on <dir>/.lock and a second server on
+# the same directory refuses to start, so two pods could never both commit. A
+# StatefulSet stops the old pod before it starts the new one, which a Deployment
+# with a ReadWriteOnce volume does not promise. The lock is the kernel's: a pod that
+# is killed releases it, and its replacement takes it.
+#
+# The tokens come from the Secret `freshet-state-server-tokens` (keys `write-token`
+# and `read-token`), which you bring: `kubectl create secret`, External Secrets,
+# Sealed Secrets or SOPS. Nothing here holds a token.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: freshet-state-server
+  labels:
+    app.kubernetes.io/name: freshet-state-server
+    app.kubernetes.io/component: state
+spec:
+  serviceName: freshet-state-server
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: freshet-state-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: freshet-state-server
+        app.kubernetes.io/component: state
+    spec:
+      automountServiceAccountToken: false
+      # SIGTERM lets it finish the requests in flight; it exits 0.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: state-server
+          image: mancube/freshet:0.5.0
+          command: ["/usr/local/bin/freshet-state-server"]
+          # 0.0.0.0 so the Service reaches it (`::` on an IPv6-only cluster). It is
+          # plain HTTP: terminate TLS in front of it for anything outside the cluster.
+          args: ["--dir", "/work/state", "--host", "0.0.0.0", "--port", "8790"]
+          env:
+            - name: FRESHET_STATE_SERVER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: freshet-state-server-tokens
+                  key: write-token
+            - name: FRESHET_STATE_SERVER_READ_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: freshet-state-server-tokens
+                  key: read-token
+          ports:
+            - name: http
+              containerPort: 8790
+          # /healthz needs no token and answers {"status":"ok"}.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: state
+              mountPath: /work/state
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

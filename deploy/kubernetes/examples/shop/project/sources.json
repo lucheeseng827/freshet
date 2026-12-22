@@ -1,0 +1,1 @@
+{"raw_orders": ["order_id", "customer_id", "amount", "order_day"], "raw_customers": ["customer_id", "region", "signup_day"]}

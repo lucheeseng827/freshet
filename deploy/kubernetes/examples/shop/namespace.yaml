@@ -1,0 +1,8 @@
+# Every pod here meets the `restricted` Pod Security Standard: non-root, no
+# privilege escalation, every capability dropped, the runtime's seccomp profile.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: freshet
+  labels:
+    pod-security.kubernetes.io/enforce: restricted

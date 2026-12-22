@@ -1,0 +1,69 @@
+# The shop project on Kubernetes: the state server, the warm planner, and a Job that
+# plans each change against the state of record. Copy this directory next to your
+# own models, replace project/ with them, and point Argo CD or Flux at it.
+#
+#   kustomize build .                  # what the cluster will get
+#   kubectl apply -k .                 # or let Git deploy it (deploy/gitops)
+#
+# Bring two Secrets into the namespace first (never commit them):
+#   freshet-state-server-tokens   write-token, read-token
+#   freshet-serve-token           token
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: freshet
+resources:
+  - namespace.yaml
+  - ../../state-server
+  - ../../serve
+  - plan-job.yaml
+# The project, as one ConfigMap. Its name gets a hash of these files, and every
+# reference to it follows: change a model and the planner rolls and the Job reruns.
+configMapGenerator:
+  - name: freshet-project
+    files:
+      - project/stg_orders.sql
+      - project/stg_customers.sql
+      - project/customer_ltv.sql
+      - project/daily_revenue.sql
+      - project/orders_by_region.sql
+      - project/customer_features.sql
+      - project/sources.json
+      - project/materializations.json
+      - project/incremental.json
+# The 0.5.0 image, pinned to the digest of its multi-arch index (amd64, arm64).
+images:
+  - name: mancube/freshet
+    newTag: 0.5.0
+    digest: sha256:a13ecfa01828e0a8efedba20525a8eda5d6e0d00055e19717b4043ba88d5f58e
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: freshet
+# The CLI reads sources.json, materializations.json and incremental.json from the
+# project directory by itself; freshet-serve is told where they are, and which state
+# is the record. It reads that state with the read token: it plans warm from the
+# last commit, and cannot commit (the Job's rule, below).
+patches:
+  - target:
+      kind: Deployment
+      name: freshet-serve
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --sources=/work/project/sources.json
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --materializations=/work/project/materializations.json
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --incremental=/work/project/incremental.json
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --state=http://freshet-state-server:8790/v1/shop
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: FRESHET_STATE_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: freshet-state-server-tokens
+              key: read-token

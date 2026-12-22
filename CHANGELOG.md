@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Kubernetes manifests (`deploy/`).** The state server, the warm planner and a Job that
+  plans each change, on the 0.5.0 image pinned by digest, built with kustomize, and the
+  Argo CD and Flux objects that deploy them from Git. No token is in a manifest, and every
+  pod meets the `restricted` Pod Security Standard.
+
 ## [0.5.0] — 2026-12-21
 
 A fingerprint Freshet writes itself, and fewer rebuilds after an edit. A model's

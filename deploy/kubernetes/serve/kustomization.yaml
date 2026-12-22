@@ -1,0 +1,7 @@
+# The warm planner alone: a Deployment reading the ConfigMap `freshet-project`, and a
+# Service on 8788. An overlay brings the ConfigMap (see examples/shop).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml

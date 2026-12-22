@@ -1,0 +1,17 @@
+# Flux fetches the repository every minute. Point url at your own repository.
+#
+#   kubectl apply -f gitrepository.yaml -f freshet-shop.yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: freshet
+  namespace: flux-system
+spec:
+  interval: 1m
+  url: https://github.com/lucheeseng827/freshet
+  ref:
+    branch: main
+  # Fetch the deploy directory only.
+  ignore: |
+    /*
+    !/deploy/kubernetes

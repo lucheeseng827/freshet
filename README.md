@@ -149,6 +149,7 @@ executes. One CU is one full rebuild of one table model; a partition is 0.1.
 | `freshet-airflow` | Turns a plan into an Airflow DAG with one task per model, wired from the plan's own edges. |
 | `freshet-dagster` | Turns a plan into a Dagster job with one op per model, by the same rules (`freshet-plan`). |
 | `freshet-translate` | Translates a project's SQL to another warehouse with sqlglot, and has Freshet name the models the translation changed in substance. |
+| [`deploy/`](deploy/README.md) | Kubernetes manifests for the state server, the warm planner and a Job that plans each change, with Argo CD and Flux objects to deploy them from Git. |
 | `apps/effortmap-web` | The planner compiled to WebAssembly behind a static page: what will this PR rebuild, with no server. |
 
 ## State a team can share
@@ -239,6 +240,7 @@ sdks/python   freshet-sdk          integrations/plan      freshet-plan (the read
                                    integrations/translate freshet-translate
 apps/         freshet-console (the state server's web page); effort map (Streamlit,
               and a WebAssembly page)
+deploy/       Kubernetes manifests, and Argo CD and Flux objects
 docs/         CONFIG, API, OPERATIONS, BENCHMARKS
 ```
 
@@ -255,6 +257,7 @@ cargo build --release --locked -p freshet-cli    # target/release/freshet
 - [docs/API.md](docs/API.md): the wire contract, the daemon API, hosted state, bindings,
   and the frozen formats
 - [docs/OPERATIONS.md](docs/OPERATIONS.md): state and commit discipline, troubleshooting
+- [deploy/README.md](deploy/README.md): Freshet on Kubernetes
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): the measurements and how to reproduce them
 
 ## License

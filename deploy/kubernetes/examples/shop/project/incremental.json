@@ -1,0 +1,8 @@
+{"models": {
+  "stg_orders":       {"grain": "Day",
+                       "replace": {"strategy": "insert_overwrite", "partition_column": "order_day", "partition_type": "date"}},
+  "daily_revenue":    {"grain": "Day",
+                       "replace": {"strategy": "merge", "unique_key": ["order_day"]}},
+  "orders_by_region": {"grain": "Day",
+                       "replace": {"strategy": "delete_insert", "partition_column": "order_day", "partition_type": "date"}}
+}}

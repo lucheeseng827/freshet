@@ -1,0 +1,75 @@
+# Plan on every deploy: after the project in Git changes and the cluster has it, this
+# Job prints what that change would rebuild, against the state of record. It holds
+# the read token, so it can plan and can never commit: Freshet plans, something else
+# runs the plan, and whatever runs it commits with the write token afterwards.
+#
+# --strict-refs makes a model that reads an undeclared table (a typo) fail the Job,
+# so the sync that delivered it shows as failed.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: freshet-plan
+  labels:
+    app.kubernetes.io/name: freshet-plan
+    app.kubernetes.io/component: plan
+  annotations:
+    # Argo CD: run after each sync, once the servers are healthy; the previous run's
+    # Job is deleted when the next one is created.
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    # Flux: a Job's template cannot change in place. When the project changes (the
+    # ConfigMap's name carries a hash of it), recreate the Job, so it plans again.
+    # No ttlSecondsAfterFinished: Flux would put a deleted Job back, and run it again.
+    kustomize.toolkit.fluxcd.io/force: enabled
+spec:
+  # Retries cover a state server that is still starting on a first deploy.
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: freshet-plan
+        app.kubernetes.io/component: plan
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: plan
+          image: mancube/freshet:0.5.0
+          args:
+            - --strict-refs
+            - plan
+            - --project
+            - /work/project
+            - --state
+            - http://freshet-state-server:8790/v1/shop
+          env:
+            - name: FRESHET_STATE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: freshet-state-server-tokens
+                  key: read-token
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: project
+              mountPath: /work/project
+              readOnly: true
+      volumes:
+        - name: project
+          configMap:
+            name: freshet-project

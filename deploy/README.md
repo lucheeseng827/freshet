@@ -22,9 +22,22 @@ kubectl create namespace freshet
 kubectl -n freshet create secret generic freshet-state-server-tokens \
   --from-literal=write-token=… --from-literal=read-token=…
 kubectl -n freshet create secret generic freshet-serve-token --from-literal=token=…
-kubectl apply -k kubernetes/examples/shop
-kubectl -n freshet logs job/freshet-plan
+kubectl apply --force -k kubernetes/examples/shop
+kubectl -n freshet wait --for=condition=complete job/freshet-plan --timeout=5m
+kubectl -n freshet logs -l job-name=freshet-plan --tail=-1
 ```
+
+On the first deploy `freshet-serve`, and the Job too without Argo CD, may start before the
+state server answers. They retry on their own, so a failed first attempt or a restart or two is normal.
+
+A failed plan shows as the wait timing out; the log says why.
+
+Run the same three commands after every change. Kubernetes does not let a Job change in
+place, and `--force` makes `kubectl` delete and recreate any object whose update is
+refused. A change to the project meets that only in the plan Job. If you change a fixed
+field of the state server, such as its selector or volume claim, apply that without
+`--force`, or `kubectl` recreates the StatefulSet too. Argo CD and Flux recreate the Job
+alone, through its annotations.
 
 Or point Argo CD or Flux at your copy (one of them per namespace): edit `repoURL` /
 `url` and the path, then `kubectl apply` the files under `gitops/`.
@@ -45,12 +58,14 @@ URLs: the Job's, in `plan-job.yaml`, and `freshet-serve`'s, in `kustomization.ya
   included, so a replacement pod takes it.
 - **A model change rolls what reads the project.** The ConfigMap's name carries a hash of
   its files: a change renames it, the `freshet-serve` Deployment rolls and the plan Job
-  is recreated (Argo CD runs it as a `PostSync` hook; Flux recreates it through
-  `kustomize.toolkit.fluxcd.io/force: enabled`). The StatefulSet names no project and
-  stays put.
+  is recreated (by Argo CD on each sync, through its `Force=true,Replace=true` options; by
+  Flux through `kustomize.toolkit.fluxcd.io/force: enabled`). The StatefulSet names no
+  project and stays put.
 - **The plan Job plans and cannot commit.** It holds the read token and runs with
-  `--strict-refs`, so a model reading an undeclared table fails the Job, and with it the
-  Argo CD sync or the Flux Kustomization. Whatever runs the plan commits with the write
+  `--strict-refs`, so a model reading an undeclared table fails the Job: the Argo CD
+  application turns `Degraded`, and the Flux Kustomization is not ready. That takes the
+  Job's retries (`backoffLimit`), about three minutes. The Argo CD *sync* still says it succeeded, so
+  alert on the application's health. Whatever runs the plan commits with the write
   token afterwards.
 - **The warm planner reads the record.** `freshet-serve` runs with `--state` on the
   state server and the read token: it starts from the last commit, so a restart, a
@@ -82,5 +97,11 @@ kubelet mounts a ConfigMap: the Job planned, and `freshet-serve`, started after 
 commit, read that commit from the state server and had nothing to plan. Both servers
 exit 0 on `SIGTERM`, and a state server killed with `SIGKILL` gives up its lock to the
 next. On a first deploy `freshet-serve` starts with no commit yet and plans cold; if the
-state server is not up by then it exits, and the kubelet restarts it until it is. The
-manifests have not yet been applied to a live cluster.
+state server is not up by then it exits, and the kubelet restarts it until it is.
+
+On a live cluster (kind, Kubernetes 1.34, 2026-12-22) the shop example was deployed by
+hand with `kubectl apply --force -k`, with Argo CD 3.6.7 and with Flux: a first deploy, a model change, a
+typo and its revert. Every pod ran under the `restricted` standard, each change was
+planned again, and the typo turned the application `Degraded` and the Kustomization not
+ready until the revert. After a commit, a restarted planner and a killed state server
+both came back at the committed version.

@@ -3,7 +3,9 @@
 # own models, replace project/ with them, and point Argo CD or Flux at it.
 #
 #   kustomize build .                  # what the cluster will get
-#   kubectl apply -k .                 # or let Git deploy it (deploy/gitops)
+#   kubectl apply --force -k .         # or let Git deploy it (deploy/gitops)
+#
+# --force recreates the plan Job when the project changes; a Job cannot change in place.
 #
 # Bring two Secrets into the namespace first (never commit them):
 #   freshet-state-server-tokens   write-token, read-token

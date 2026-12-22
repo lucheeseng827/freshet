@@ -4,7 +4,8 @@
 # runs the plan, and whatever runs it commits with the write token afterwards.
 #
 # --strict-refs makes a model that reads an undeclared table (a typo) fail the Job,
-# so the sync that delivered it shows as failed.
+# so the deploy that delivered it shows as failed: the Argo CD application turns
+# Degraded, the Flux Kustomization is not ready.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -13,16 +14,19 @@ metadata:
     app.kubernetes.io/name: freshet-plan
     app.kubernetes.io/component: plan
   annotations:
-    # Argo CD: run after each sync, once the servers are healthy; the previous run's
-    # Job is deleted when the next one is created.
-    argocd.argoproj.io/hook: PostSync
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
-    # Flux: a Job's template cannot change in place. When the project changes (the
-    # ConfigMap's name carries a hash of it), recreate the Job, so it plans again.
+    # A Job's template cannot change in place. When the project changes (the ConfigMap's
+    # name carries a hash of it), Argo CD and Flux recreate the Job, so it plans again.
+    # Not an Argo CD PostSync hook: it can read the deleted Job's success as the new
+    # one's and report a failed plan as a good sync. An ordinary Job counts in the
+    # application's health for as long as it is there.
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
+    # Argo CD: create it once the servers (wave 0) are healthy.
+    argocd.argoproj.io/sync-wave: "1"
     # No ttlSecondsAfterFinished: Flux would put a deleted Job back, and run it again.
     kustomize.toolkit.fluxcd.io/force: enabled
 spec:
-  # Retries cover a state server that is still starting on a first deploy.
+  # Retries (after 10, 20, 40 and 80 s) cover a state server that is still starting on a
+  # first deploy with kubectl or Flux. A plan that cannot work fails after all of them.
   backoffLimit: 4
   template:
     metadata:

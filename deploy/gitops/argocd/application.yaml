@@ -1,6 +1,6 @@
 # Argo CD deploys the shop example from Git and keeps the cluster on it: a merged
-# change to a model syncs, the planner rolls, and the plan Job (a PostSync hook)
-# prints what the change would rebuild.
+# change to a model syncs, the planner rolls, and the plan Job prints
+# what the change would rebuild. If the Job fails, the application turns Degraded.
 #
 # Point repoURL at your own repository (and path at the directory with your
 # kustomization.yaml), and pin targetRevision to a tag or commit you trust.

@@ -12,6 +12,15 @@ All notable changes to this project are documented here. The format follows
   Argo CD and Flux objects that deploy them from Git. No token is in a manifest, and every
   pod meets the `restricted` Pod Security Standard.
 
+### Fixed
+- **A failed plan shows in Argo CD.** The plan Job was a `PostSync` hook, and Argo CD could
+  read the previous Job's success as the new one's, so a model with a typo was reported as
+  a good sync. It is now an ordinary Job that Argo CD recreates on each change, and a
+  failed plan turns the application `Degraded`. If you copied `plan-job.yaml`, take the
+  new annotations and alert on the application's health.
+- **One command deploys every change.** A second `kubectl apply -k` failed, because a Job
+  cannot change in place; `kubectl apply --force -k` recreates it.
+
 ## [0.5.0] — 2026-12-21
 
 A fingerprint Freshet writes itself, and fewer rebuilds after an edit. A model's
